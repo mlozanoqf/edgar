@@ -14,3 +14,6 @@ distribution_cache.partial.csv
 distribution_cache.checkpoint.csv
 distribution_cache.state.json
 coverage_diagnostic_fy2025.csv
+
+.annual_data/
+.streamlit/secrets.toml

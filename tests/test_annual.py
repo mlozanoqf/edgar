@@ -1,0 +1,124 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+import zipfile
+
+import requests
+
+from annual_data import ACCOUNTS, annual_filings, extract_annual
+from annual_sources import current_snapshot, live_rows, snapshot_rows
+from build_annual_snapshot import build
+
+
+class AnnualTests(unittest.TestCase):
+    def setUp(self):
+        sample = json.loads(Path(__file__).with_name("fixtures").joinpath("apple_annual.json").read_text())
+        self.sub = sample["submissions"]
+        self.block = self.sub["filings"]["recent"]
+        self.facts = sample["companyfacts"]
+        self.us = self.facts["facts"]["us-gaap"]
+        self.tag = ACCOUNTS["revenue"][2][0]
+        self.cutoff = "2026-02-01"
+
+    def extract(self, accounts=("revenue",), years=(2025,)):
+        return extract_annual(320193, self.facts, annual_filings(self.block), years, accounts, self.cutoff)
+
+    def test_filing_comparatives_and_view_invariance(self):
+        row, = self.extract()
+        self.assertEqual((row["value"], row["start"], row["end"], row["accession"]),
+                         ("416161000000", "2024-09-29", "2025-09-27", "0000320193-25-000079"))
+        panel = self.extract(("assets", "revenue"), (2024, 2025))
+        self.assertEqual([r for r in panel if r["account"] == "revenue" and r["fiscal_year"] == 2025], [row])
+        self.assertEqual(panel[1]["value"], "391035000000")
+
+    def test_foreign_unit_missing_zero_and_ambiguity(self):
+        units = self.us[self.tag]["units"]
+        units["EUR"] = units.pop("USD")
+        self.assertEqual(self.extract()[0]["status"], "unidad_incompatible")
+        self.assertIsNone(self.extract()[0]["value"])
+        self.assertEqual(self.extract(("cash",))[0]["status"], "cuenta_ausente")
+        fact = next(f for f in units["EUR"] if f.get("val") == 416161000000)
+        units["USD"] = [fact | {"val": 0}]
+        self.assertEqual(self.extract()[0]["value"], "0")
+        units["USD"].append(fact)
+        self.assertEqual(self.extract()[0]["status"], "valor_ambiguo")
+
+    def test_amendments_and_cutoff(self):
+        accession = "0000320193-26-000001"
+        for key, val in zip(("accessionNumber", "form", "reportDate", "filingDate"),
+                            (accession, "10-K/A", "2025-09-27", "2026-01-01")):
+            self.block[key].append(val)
+        self.assertEqual(self.extract()[0]["form"], "10-K")
+        facts = self.us[self.tag]["units"]["USD"]
+        fact = next(f for f in facts if f.get("val") == 416161000000)
+        facts.append(fact | {"accn": accession, "form": "10-K/A", "filed": "2026-01-01", "val": 10})
+        revenue, assets = self.extract(("revenue", "assets"))
+        self.assertEqual((revenue["accession"], revenue["value"]), (accession, "10"))
+        self.assertEqual(assets["status"], "cuenta_ausente")
+        self.cutoff = "2025-12-31"
+        self.assertEqual(self.extract()[0]["value"], "416161000000")
+
+    def test_fiscal_year_label_can_differ_from_closing_calendar_year(self):
+        for f in self.us[self.tag]["units"]["USD"] + self.us["Assets"]["units"]["USD"]:
+            f["fy"] -= 1
+        self.assertEqual(self.extract(years=(2024,))[0]["end"], "2025-09-27")
+
+    def test_missing_issuer_identity_in_official_bulk(self):
+        del self.facts["cik"]
+        row, = self.extract()
+        self.assertEqual(row["status"], "cik_no_verificable")
+        self.assertIsNone(row["value"])
+
+    def test_no_prior_report_and_shorter_duration(self):
+        del self.us[self.tag]["units"]["USD"][:]
+        self.us[self.tag]["units"]["USD"].append({
+            "accn": "0000320193-25-000079", "form": "10-K", "fp": "FY", "fy": 2025,
+            "filed": "2025-10-31", "start": "2025-06-29", "end": "2025-09-27", "val": 100
+        })
+        self.assertEqual(self.extract()[0]["status"], "periodo_incompatible")
+        for values in self.block.values():
+            del values[1:]
+        rows = self.extract(("revenue", "assets"))
+        self.assertEqual([r["status"] for r in rows], ["inicio_anual_no_verificado", "observado"])
+
+    def test_api_failures_preserve_grid(self):
+        def offline(url, contact):
+            raise requests.ConnectionError()
+        rows = live_rows("0000320193", (2024, 2025), ACCOUNTS, self.cutoff, "", load=offline)
+        self.assertEqual(len(rows), 2 * len(ACCOUNTS))
+        self.assertEqual({r["status"] for r in rows}, {"error_consulta_red"})
+
+    def test_submissions_history_and_paths_match(self):
+        previous = {k: v[1:] for k, v in self.block.items()}
+        self.sub["filings"]["recent"] = {k: v[:1] for k, v in self.block.items()}
+        page = "CIK0000320193-submissions-001.json"
+        self.sub["filings"]["files"] = [{"name": page, "filingTo": "2024-12-01"}]
+
+        def load(url, contact):
+            if url.endswith(page):
+                return previous
+            return self.facts if "companyfacts" in url else self.sub
+
+        live = live_rows("0000320193", (2025,), ("revenue",), self.cutoff, "", load)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            facts, subs, tickers = [root / n for n in ("f.zip", "s.zip", "t.json")]
+            for archive, payload in [(facts, self.facts), (subs, self.sub)]:
+                with zipfile.ZipFile(archive, "w") as z:
+                    z.writestr("CIK0000320193.json", json.dumps(payload))
+                    if archive == subs:
+                        z.writestr(page, json.dumps(previous))
+            tickers.write_text(json.dumps({i: {"cik_str": 320193, "ticker": t, "title": "Apple"}
+                                           for i, t in enumerate(("AAPL", "SECOND_CLASS"))}))
+            info = build(root, facts, subs, tickers, 2024, 2025, self.cutoff)
+            folder, _ = current_snapshot(root)
+            stored = snapshot_rows(folder, ["0000320193"], [2025], ["revenue"])
+            self.assertEqual(len(live[0].pop("source_sha256")), 64)
+            self.assertEqual(stored.to_dict("records"), live)
+            self.assertEqual(info["issuers"], 1)
+            with zipfile.ZipFile(facts, "w") as z:
+                z.writestr("CIK0000320193.json", "{")
+            with self.assertRaises(ValueError):
+                build(root, facts, subs, tickers, 2024, 2025, self.cutoff)
+            self.assertEqual(current_snapshot(root)[0], folder)

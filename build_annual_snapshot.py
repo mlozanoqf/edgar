@@ -1,0 +1,115 @@
+"""Build and atomically activate an immutable Parquet version from official SEC archives."""
+import argparse
+import hashlib
+import json
+import os
+import tempfile
+import uuid
+import zipfile
+from collections import Counter
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from annual_data import ACCOUNTS, CATALOG_VERSION, FIELDS, extract_annual, missing_rows
+from annual_sources import DEFAULT_ROOT, TICKERS, get_json, history, issuer_catalog, valid_contact
+from build_sec_sic_cache import download_file
+
+BULK = "https://www.sec.gov/Archives/edgar/daily-index/xbrl/companyfacts.zip"
+SUBS = "https://www.sec.gov/Archives/edgar/daily-index/bulkdata/submissions.zip"
+SCHEMA = pa.schema([(k, pa.int32() if k == "fiscal_year" else pa.string()) for k in FIELDS])
+
+
+def content_hash(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def build(root, facts_path, subs_path, ticker_path, first, last, as_of):
+    if first > last or last > int(as_of[:4]) + 1:
+        raise ValueError("Intervalo fiscal incompatible")
+    root.mkdir(parents=True, exist_ok=True)
+    version = uuid.uuid4().hex
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        stage = Path(tmp) / version
+        stage.mkdir()
+        tickers = json.loads(ticker_path.read_bytes())
+        ciks = sorted({int(item["cik_str"]) for item in tickers.values()})
+        years = range(first, last + 1)
+        metadata, batch = [], []
+        statuses = Counter()
+        with (zipfile.ZipFile(facts_path) as facts_zip, zipfile.ZipFile(subs_path) as subs_zip,
+              pq.ParquetWriter(stage / "annual.parquet", SCHEMA, compression="zstd") as writer):
+            for i, cik in enumerate(ciks, start=1):
+                name = f"CIK{cik:010}.json"
+                if name in subs_zip.NameToInfo:
+                    sub = json.loads(subs_zip.read(name))
+                    if int(sub["cik"]) != cik:
+                        raise ValueError(f"Submissions incompatible para CIK {cik}")
+                else:
+                    sub = {}
+                metadata.append({"cik_str": cik, "sic": sub.get("sic"), "sicDescription": sub.get("sicDescription")})
+                if not sub:
+                    rows = missing_rows(cik, years, ACCOUNTS, as_of, "sin_submissions")
+                elif name not in facts_zip.NameToInfo:
+                    rows = missing_rows(cik, years, ACCOUNTS, as_of, "sin_companyfacts")
+                else:
+                    facts = json.loads(facts_zip.read(name))
+                    filings = history(sub["filings"], first, lambda page: json.loads(subs_zip.read(page)))
+                    rows = extract_annual(cik, facts, filings, years, ACCOUNTS, as_of)
+                statuses.update(row["status"] for row in rows)
+                if i % 1000 == 0:
+                    print(f"{i:,} / {len(ciks):,} emisores procesados", flush=True)
+                batch.extend(rows)
+                if len(batch) >= 8192:
+                    writer.write_table(pa.Table.from_pylist(batch, schema=SCHEMA))
+                    batch.clear()
+            if batch:
+                writer.write_table(pa.Table.from_pylist(batch, schema=SCHEMA))
+        if not statuses["observado"]:
+            raise ValueError("Carga sin valores observados. Se conserva la versión anterior.")
+        issuer_catalog(tickers, pd.DataFrame(metadata)).to_parquet(stage / "issuers.parquet", index=False)
+        manifest = {
+            "version": version, "catalog_version": CATALOG_VERSION, "as_of": as_of,
+            "built_at": datetime.now(timezone.utc).isoformat(), "first_year": first, "last_year": last,
+            "issuers": len(ciks), "observed": statuses["observado"], "statuses": dict(statuses),
+            "expected": len(ciks) * len(years) * len(ACCOUNTS),
+            "sources_sha256": {k: content_hash(p) for k, p in
+                               [("companyfacts", facts_path), ("submissions", subs_path), ("tickers", ticker_path)]},
+        }
+        (stage / "manifest.json").write_text(json.dumps(manifest, indent=2))
+        stage.rename(root / version)
+        pointer = Path(tmp) / "current.json"
+        pointer.write_text(json.dumps({"version": version}))
+        os.replace(pointer, root / "current.json")
+    return manifest
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
+    parser.add_argument("--archives", type=Path, help="Carpeta con companyfacts.zip, submissions.zip y tickers.json")
+    parser.add_argument("--first-year", type=int, default=2009)
+    parser.add_argument("--last-year", type=int)
+    parser.add_argument("--as-of", type=date.fromisoformat, default=date.today())
+    args = parser.parse_args()
+    last = args.last_year or args.as_of.year
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = args.archives or Path(tmp)
+        if not args.archives:
+            contact = os.getenv("SEC_USER_AGENT") or os.getenv("SEC_CONTACT_EMAIL")
+            if not valid_contact(contact):
+                parser.error("Configure SEC_USER_AGENT o SEC_CONTACT_EMAIL.")
+            for url, filename in [(BULK, "companyfacts.zip"), (SUBS, "submissions.zip")]:
+                download_file(url, contact, str(folder / filename))
+            (folder / "tickers.json").write_text(json.dumps(get_json(TICKERS, contact)))
+        result = build(args.root, folder / "companyfacts.zip", folder / "submissions.zip",
+                       folder / "tickers.json", args.first_year, last, args.as_of.isoformat())
+        print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()

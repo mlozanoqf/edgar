@@ -3550,6 +3550,7 @@ def render_cross_section(ticker_options: list[str], ticker_map: pd.DataFrame, us
 
 def render_account_distribution(ticker_map: pd.DataFrame, selection_mode: str) -> None:
     st.subheader("Account Distribution")
+    st.warning("Vista histórica. Este caché incluye periodos comparativos bajo FY 2025. Para rankings por ejercicio usa Descarga anual.")
     st.caption("Pick one simplified account and inspect its cross-sectional distribution across the current issuer universe.")
     st.caption(f"Units: {USD_MM_LABEL}")
     st.caption(
@@ -4112,8 +4113,7 @@ def render_panel(ticker_options: list[str], ticker_map: pd.DataFrame, user_agent
         )
 
 
-def main() -> None:
-    st.set_page_config(page_title="EDGAR Explorer", layout="wide")
+def legacy_explorer() -> None:
     st.title("EDGAR Explorer")
     st.caption("Financial data extraction from SEC EDGAR in Cross-Section, Account Distribution, Time-Series, Panel, and Debt Distribution formats.")
     st.caption(f"Unit standard across the app: {USD_MM_LABEL}.")
@@ -4253,6 +4253,16 @@ def main() -> None:
 
     with tab5:
         render_debt_distribution(ticker_options, filtered_ticker_map, user_agent)
+
+
+def main() -> None:
+    from annual_ui import render_annual
+
+    st.set_page_config(page_title="EDGAR Explorer", layout="wide")
+    st.navigation([
+        st.Page(render_annual, title="Descarga anual", default=True),
+        st.Page(legacy_explorer, title="Explorador anterior", url_path="explorador-anterior"),
+    ]).run()
 
 
 if __name__ == "__main__":
