@@ -15,8 +15,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import requests
 
-from annual_data import ACCOUNTS, CATALOG_VERSION, FIELDS, PERIODS, extract_statements, missing_rows
-from annual_sources import DEFAULT_ROOT, TICKERS, get_json, history, issuer_catalog, issuer_history, valid_contact
+from ifrs_data import IFRS_FORMS, extract_ifrs
+from annual_data import ACCOUNTS, FORMS, CATALOG_VERSION, FIELDS, PERIODS, extract_statements, missing_rows
+from annual_sources import DEFAULT_ROOT, TICKERS, foreign_history, get_json, history, issuer_catalog, issuer_history, valid_contact
 
 BULK = "https://www.sec.gov/Archives/edgar/daily-index/xbrl/companyfacts.zip"
 SUBS = "https://www.sec.gov/Archives/edgar/daily-index/bulkdata/submissions.zip"
@@ -48,9 +49,11 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of):
         tickers = json.loads(ticker_path.read_bytes())
         ciks = sorted({int(item["cik_str"]) for item in tickers.values()})
         years = range(first, last + 1)
-        metadata, batch = [], []
+        metadata, batch, international = [], [], []
+        ifrs_count = 0
         statuses = Counter()
         with (zipfile.ZipFile(facts_path) as facts_zip, zipfile.ZipFile(subs_path) as subs_zip,
+              pq.ParquetWriter(stage / "ifrs.parquet", SCHEMA, compression="zstd") as foreign_writer,
               pq.ParquetWriter(stage / "annual.parquet", SCHEMA, compression="zstd") as writer):
             for i, cik in enumerate(ciks, start=1):
                 name = f"CIK{cik:010}.json"
@@ -68,7 +71,16 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of):
                     rows = missing_rows(cik, years, ACCOUNTS, as_of, "sin_companyfacts", PERIODS)
                 else:
                     facts = json.loads(facts_zip.read(name))
-                    filings = history(sub["filings"], first, lambda page: json.loads(subs_zip.read(page)))
+                    filings = history(sub["filings"], first, lambda page: json.loads(subs_zip.read(page)),
+                                      FORMS | IFRS_FORMS)
+                    metadata[-1]["foreign_forms"] = foreign_history(filings, as_of)
+                    if metadata[-1]["foreign_forms"]:
+                        extra = extract_ifrs(cik, facts, filings, years, as_of)
+                        international.extend(extra)
+                        ifrs_count += len(extra)
+                        if len(international) >= 8192:
+                            foreign_writer.write_table(pa.Table.from_pylist(international, schema=SCHEMA))
+                            international.clear()
                     rows = extract_statements(cik, facts, filings, years, ACCOUNTS, as_of)
                 statuses.update(row["status"] for row in rows)
                 if i % 1000 == 0:
@@ -77,6 +89,8 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of):
                 if len(batch) >= 8192:
                     writer.write_table(pa.Table.from_pylist(batch, schema=SCHEMA))
                     batch.clear()
+            if international:
+                foreign_writer.write_table(pa.Table.from_pylist(international, schema=SCHEMA))
             if batch:
                 writer.write_table(pa.Table.from_pylist(batch, schema=SCHEMA))
         if not statuses["observado"]:
@@ -86,7 +100,7 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of):
             "version": version, "catalog_version": CATALOG_VERSION, "as_of": as_of,
             "built_at": datetime.now(timezone.utc).isoformat(), "first_year": first, "last_year": last,
             "periods": PERIODS, "issuers": len(ciks), "observed": statuses["observado"], "statuses": dict(statuses),
-            "expected": len(ciks) * len(years) * len(ACCOUNTS) * len(PERIODS),
+            "ifrs_rows": ifrs_count, "expected": len(ciks) * len(years) * len(ACCOUNTS) * len(PERIODS),
             "sources_sha256": {k: content_hash(p) for k, p in
                                [("companyfacts", facts_path), ("submissions", subs_path), ("tickers", ticker_path)]},
         }

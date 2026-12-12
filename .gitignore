@@ -12,4 +12,4 @@ SESSION_NOTES.md
 .streamlit/secrets.toml
 annual-snapshot/
 /current.json
-/statements-usgaap-*.zip
+/statements-*.zip

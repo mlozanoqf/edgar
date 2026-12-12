@@ -10,7 +10,8 @@ import duckdb
 import pandas as pd
 import requests
 
-from annual_data import CATALOG_VERSION, extract_statements, missing_rows, statement_filings
+from ifrs_data import IFRS_FORMS, extract_ifrs
+from annual_data import CATALOG_VERSION, FORMS, extract_statements, missing_rows, statement_filings
 
 TICKERS = "https://www.sec.gov/files/company_tickers.json"
 SUBMISSIONS = "https://data.sec.gov/submissions/"
@@ -81,20 +82,20 @@ def issuer_history(sub, as_of):
     return {"first_sec_filing": first, "foreign_forms": ", ".join(sorted(foreign)) or None}
 
 
-def history(filing_data, first_year, load_page):
+def history(filing_data, first_year, load_page, forms=FORMS):
     # Include the previous fiscal closing date, including January year ends.
-    filings = list(statement_filings(filing_data["recent"]))
+    filings = list(statement_filings(filing_data["recent"], forms))
     for page in filing_data["files"]:
         if page.get("filingTo", "9999") < f"{first_year-2:04d}-01-01":
             continue
         name = page["name"]
         if not re.fullmatch(r"CIK\d{10}-submissions-\d+\.json", name):
             raise ValueError("Nombre de archivo histórico SEC inesperado")
-        filings.extend(statement_filings(load_page(name)))
+        filings.extend(statement_filings(load_page(name), forms))
     return filings
 
 
-def live_rows(cik, years, accounts, as_of, contact, load=get_json, periods=("FY",)):
+def live_rows(cik, years, accounts, as_of, contact, load=get_json, periods=("FY",), *, include_ifrs=False):
     try:
         try:
             sub = load(f"{SUBMISSIONS}CIK{cik}.json", contact)
@@ -106,7 +107,10 @@ def live_rows(cik, years, accounts, as_of, contact, load=get_json, periods=("FY"
             raise ValueError("CIK inconsistente en Submissions")
         metadata = issuer_history(sub, as_of)
         metadata.update(sic=str(sub["sic"]) if sub.get("sic") else None, sicDescription=sub.get("sicDescription"))
-        filings = history(sub["filings"], min(years), lambda name: load(SUBMISSIONS + name, contact))
+        filings = history(sub["filings"], min(years), lambda name: load(SUBMISSIONS + name, contact),
+                          FORMS | IFRS_FORMS if include_ifrs else FORMS)
+        if include_ifrs:
+            metadata["foreign_forms"] = foreign_history(filings, as_of)
         try:
             facts = load(f"{COMPANYFACTS}CIK{cik}.json", contact)
         except requests.HTTPError as exc:
@@ -114,6 +118,8 @@ def live_rows(cik, years, accounts, as_of, contact, load=get_json, periods=("FY"
                 return [row | metadata for row in missing_rows(cik, years, accounts, as_of, "sin_companyfacts", periods)]
             raise
         rows = extract_statements(cik, facts, filings, years, accounts, as_of, periods)
+        if include_ifrs and metadata["foreign_forms"]:
+            rows.extend(extract_ifrs(cik, facts, filings, years, as_of))
         # Fingerprint the exact facts and filing index used by this live query.
         digest = hashlib.sha256(json.dumps([facts, sorted(filings)], sort_keys=True,
                                            separators=(",", ":")).encode()).hexdigest()
@@ -130,6 +136,12 @@ def live_rows(cik, years, accounts, as_of, contact, load=get_json, periods=("FY"
     return missing_rows(cik, years, accounts, as_of, reason, periods)
 
 
+def foreign_history(filings, cutoff):
+    forms = {form.split("/")[0] for _, form, end, filed in filings
+             if form in IFRS_FORMS and end <= filed <= cutoff}
+    return ", ".join(sorted(forms)) or None
+
+
 def current_snapshot(root):
     pointer = root / "current.json"
     if not pointer.is_file():
@@ -140,11 +152,20 @@ def current_snapshot(root):
     folder = root / version
     info = json.loads((folder / "manifest.json").read_text())
     if info["version"] != version or any(not (folder / name).is_file()
-                                         for name in ("issuers.parquet", "annual.parquet")):
+                                         for name in ("issuers.parquet", "annual.parquet", "ifrs.parquet")):
         raise ValueError("La versión local está incompleta.")
     if info["catalog_version"] != CATALOG_VERSION:
         raise ValueError("La versión del catálogo requiere una carga nueva.")
     return folder, info
+
+
+def snapshot_ifrs(folder, ciks, years):
+    with duckdb.connect(config={"threads": 2, "memory_limit": "192MB"}) as db:
+        return db.execute("""
+            SELECT * FROM read_parquet(?)
+            WHERE cik IN (SELECT unnest(?)) AND fiscal_year IN (SELECT unnest(?))
+            ORDER BY cik, fiscal_year, account
+        """, [str(folder / "ifrs.parquet"), list(ciks), list(years)]).to_arrow_table().to_pandas(types_mapper=pd.ArrowDtype)
 
 
 def snapshot_batches(folder, ciks, years, accounts, periods=("FY",)):

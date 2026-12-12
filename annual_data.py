@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
 
-CATALOG_VERSION = "statements-usgaap-6"
+CATALOG_VERSION = "statements-7"
 TAX_INCLUSIVE = "RevenueFromContractWithCustomerIncludingAssessedTax"
 REVENUE_BASES = {
     "RevenueFromContractWithCustomerExcludingAssessedTax": "Ingresos de contratos sin impuestos cobrados",
@@ -62,10 +62,10 @@ FIELDS = ("cik", "fiscal_year", "period", "account", "value", "unit", "status", 
           "ytd_end", "ytd_accession", "ytd_filed", "ytd_filing_url", "reported_fp", "period_evidence")
 
 
-def statement_filings(block):
+def statement_filings(block, forms=FORMS):
     keys = ("accessionNumber", "form", "reportDate", "filingDate")
     for accession, form, end, filed in zip(*(block[k] for k in keys), strict=True):
-        if form in FORMS and end and filed and accession:
+        if form in forms and end and filed and accession:
             yield accession, form, end, filed
 
 

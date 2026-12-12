@@ -13,9 +13,10 @@ import requests
 
 from annual_data import ACCOUNTS, CATALOG_VERSION, FIELDS, PERIODS
 from annual_sources import current_snapshot
+from ifrs_data import IFRS_ACCOUNTS
 
 BASE = "https://github.com/mlozanoqf/edgar/releases"
-FILES = ("issuers.parquet", "annual.parquet", "manifest.json")
+FILES = ("issuers.parquet", "annual.parquet", "ifrs.parquet", "manifest.json")
 BUNDLE = CATALOG_VERSION + ".zip"
 
 
@@ -33,6 +34,7 @@ def validate(folder, info):
         ("issuers.parquet", info["issuers"], ("cik", "company", "ticker", "sic", "sicDescription",
                                              "first_sec_filing", "foreign_forms")),
         ("annual.parquet", expected, FIELDS),
+        ("ifrs.parquet", info["ifrs_rows"], FIELDS),
     ]:
         with pq.ParquetFile(folder / file) as parquet:
             if parquet.metadata.num_rows != rows or set(columns) - set(parquet.schema.names):
@@ -67,13 +69,41 @@ def audit_statements(folder):
         """).fetchall()
 
 
+def audit_ifrs(folder):
+    with duckdb.connect(config={"threads": 2}) as db:
+        db.read_parquet(str(folder / "ifrs.parquet")).create_view("international")
+        bad = db.execute("""
+            SELECT count(*) FROM (
+                SELECT cik, fiscal_year FROM international GROUP BY cik, fiscal_year
+                HAVING count(*) <> ? OR count(DISTINCT account) <> ?
+                    OR count(DISTINCT unit) > 1 OR count(DISTINCT accession) > 1
+                    OR bool_or(period <> 'FY' OR taxonomy IS DISTINCT FROM 'ifrs-full'
+                        OR (value IS NOT NULL) <> (status = 'observado_ifrs')
+                        OR (value IS NOT NULL AND (
+                            accession IS NULL OR "end" IS NULL OR filed IS NULL OR filed > as_of
+                            OR form IS NULL OR form NOT IN ('20-F','40-F','20-F/A','40-F/A')
+                            OR tag IS DISTINCT FROM account OR unit IS NULL OR NOT regexp_full_match(unit, '[A-Z]{3}')
+                            OR (account IN (SELECT unnest(?))) <> ("start" IS NOT NULL))))
+            )
+        """, [len(IFRS_ACCOUNTS), len(IFRS_ACCOUNTS),
+              [tag for tag, (_, kind) in IFRS_ACCOUNTS.items() if kind == "duration"]]).fetchone()[0]
+        if bad:
+            raise ValueError(f"Hay {bad} ejercicios IFRS con fuentes, unidades o periodos incompatibles.")
+        return db.execute("""
+            SELECT count(DISTINCT cik), count(value), count(DISTINCT unit)
+            FROM international WHERE value IS NOT NULL
+        """).fetchone()
+
+
 def package(root, destination):
     folder, info = current_snapshot(root)
     validate(folder, info)
     coverage = audit_statements(folder)
+    companies, values, currencies = audit_ifrs(folder)
     summary = os.getenv("GITHUB_STEP_SUMMARY")
     if summary:
         with Path(summary).open("a", encoding="utf-8") as output:
+            output.write(f"IFRS anual · {companies:,} emisores · {values:,} importes · {currencies} monedas\n\n")
             output.write("### Ingresos trimestrales por etiqueta SEC\n\n")
             output.write("| Etiqueta | Estado | Emisores | Filas |\n|---|---|---:|---:|\n")
             for tag, status, issuers, rows in coverage:
@@ -107,21 +137,36 @@ def install(root, bundle, pointer):
             raise ValueError("La versión recibida difiere del manifiesto.")
         validate(folder, info)
         target = root / info["version"]
-        if not target.exists():
+        if target.exists():
+            # A download for an already installed version means its local copy failed validation.
+            # Keep the previous copy until the replacement is in place.
+            backup = stage / "previous"
+            target.rename(backup)
+            try:
+                folder.rename(target)
+            except OSError:
+                backup.rename(target)
+                raise
+        else:
             folder.rename(target)
         os.replace(marker, root / "current.json")
 
 
 def refresh(root):
-    response = requests.get(f"{BASE}/latest/download/current.json", timeout=(5, 15))
+    response = requests.get(f"{BASE}/latest/download/current.json", params={"catalog": CATALOG_VERSION},
+                            headers={"Cache-Control": "no-cache"}, timeout=(5, 15))
     response.raise_for_status()
     pointer = response.json()
     version = pointer["version"]
     if pointer["catalog_version"] != CATALOG_VERSION or not re.fullmatch("[a-f0-9]{32}", version):
         raise ValueError("Versión remota incompatible.")
-    local = root / "current.json"
-    if local.exists() and json.loads(local.read_text()).get("version") == version:
-        return
+    try:
+        local = current_snapshot(root)
+        if local and local[1]["version"] == version:
+            validate(*local)
+            return
+    except (OSError, KeyError, ValueError):
+        pass  # An obsolete or damaged cache must never prevent a verified install.
     with tempfile.TemporaryDirectory() as temp:
         bundle = Path(temp) / BUNDLE
         url = f"{BASE}/download/sec-{version}/{BUNDLE}"
