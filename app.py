@@ -17,7 +17,7 @@ from annual_sources import (
 )
 from snapshot_release import refresh
 from financial_query import (
-    KEYS, SCALES, apply_policy, csv_for, period_label, reconciliations,
+    KEYS, account_coverage, apply_policy, csv_for, live_coverage, period_label, reconciliations,
     select_periods, status_label, table_for, zipped_csv,
 )
 
@@ -34,20 +34,16 @@ def sync_release(root):
     refresh(root)
 
 
-def sec_contact():
+def configured_contact():
     try:
         agent = st.secrets.get("SEC_USER_AGENT") or st.secrets.get("SEC_CONTACT_EMAIL")
     except StreamlitSecretNotFoundError:
         agent = None
     agent = agent or os.getenv("SEC_USER_AGENT") or os.getenv("SEC_CONTACT_EMAIL")
-    if not valid_contact(agent):
-        agent = st.text_input("Correo de contacto para la SEC", type="password",
-                              help="Se envía a la SEC para identificar las solicitudes.").strip()
-    return agent
+    return agent if valid_contact(agent) else None
 
 
-def pick_issuers(issuers, default_sample):
-    mode = st.radio("Seleccionar por", ["Empresa", "Industria SIC"], horizontal=True)
+def pick_issuers(issuers, mode, default_sample):
     if mode == "Industria SIC":
         sectors = issuers.dropna(subset=["sic"]).drop_duplicates("sic")
         labels = {r.sic: f"{r.sic} · {r.sicDescription}" for r in sectors.itertuples() if r.sic != "0"}
@@ -62,8 +58,9 @@ def pick_issuers(issuers, default_sample):
         st.caption(f"{len(issuers):,} empresas · clasificación SIC actual")
     names = {r.cik: f"{r.ticker} · {r.company}" for r in issuers.itertuples()}
     defaults = []
-    if mode == "Empresa" and default_sample:
-        defaults = [c for c in ("0000320193", "0000789019") if c in names]
+    if mode == "Empresa":
+        ticker = st.query_params.get("ticker", "AMZN" if default_sample else "").upper()
+        defaults = [r.cik for r in issuers.itertuples() if ticker in r.ticker.split(" / ")]
     industry = mode == "Industria SIC"
     ciks = st.multiselect("Limitar a empresas" if industry else "Empresas", list(names),
                           format_func=names.get, default=defaults,
@@ -84,31 +81,33 @@ def pick_issuers(issuers, default_sample):
 
 
 def choose_periods(first, last):
-    frequency = st.radio("Frecuencia", ["Anual", "Trimestral"], horizontal=True)
+    frequency = st.radio("Frecuencia", ["Anual", "Trimestral"], horizontal=True,
+                         index=int(st.query_params.get("frecuencia") == "trimestral"))
     left, right = st.columns(2)
-    end = min(last, max(first, date.today().year - 1))
     years = list(range(last, first - 1, -1))
-    start_year = left.selectbox("Desde", years, index=years.index(max(first, end - 2)))
+    end = min(last, max(first, date.today().year - 1))
+    if st.query_params.get("hasta") in {str(y) for y in years}:
+        end = int(st.query_params["hasta"])
+    start = max(first, end - 2)
+    if st.query_params.get("desde") in {str(y) for y in years}:
+        start = int(st.query_params["desde"])
+    start_year = left.selectbox("Desde", years, index=years.index(start))
     end_year = right.selectbox("Hasta", years, index=years.index(end))
-    periods = ("FY",)
-    cumulative = calculated = False
+    periods, cumulative = ("FY",), False
     if frequency == "Trimestral":
-        selected = st.multiselect("Trimestres fiscales", QUARTERS, default=QUARTERS,
-                                  format_func=lambda p: p.replace("Q", "T"))
-        cumulative = st.toggle("Resultados acumulados", help="Del inicio del ejercicio al cierre de cada trimestre. El balance siempre es al cierre.")
-        bases = CUMULATIVE if cumulative else QUARTERS
-        periods = tuple(p for q, p in zip(QUARTERS, bases) if q in selected)
-        if "Q4" in selected and not cumulative:
-            calculated = st.toggle("Permitir T4 por diferencia", help="Usa el año menos los nueve meses reportados si coinciden la cuenta, la moneda y el ejercicio. Cada cálculo queda marcado.")
-            if not calculated:
-                st.caption("Muchas empresas solo publican el resultado anual. T4 queda vacío si falta el trimestre directo.")
-    return tuple(range(start_year, end_year + 1)), periods, cumulative, calculated
+        with st.expander("Ajustar trimestres"):
+            selected = st.multiselect("Trimestres fiscales", QUARTERS, default=QUARTERS,
+                                      format_func=lambda p: p.replace("Q", "T"))
+            cumulative = st.checkbox("Resultados acumulados desde el inicio del ejercicio")
+            bases = CUMULATIVE if cumulative else QUARTERS
+            periods = tuple(p for q, p in zip(QUARTERS, bases) if q in selected)
+    return tuple(range(start_year, end_year + 1)), periods, cumulative
 
 
 def read_live(selected, years, contact, cutoff):
     signature = (tuple(selected.cik), years, cutoff)
     if len(selected) > 20:
-        st.caption(f"Esta consulta puede requerir {2 * len(selected):,} solicitudes o más. Para grupos grandes, la carga mensual suele ser más rápida.")
+        st.caption(f"Esta consulta en vivo puede requerir {2 * len(selected):,} solicitudes o más.")
     if st.button("Consultar la SEC", type="primary"):
         bar = st.progress(0)
         batches = []
@@ -123,38 +122,67 @@ def read_live(selected, years, contact, cutoff):
     return result[1] if result and result[0] == signature else None
 
 
-def apply_preset(visible):
-    preset = st.session_state.pop("preset", None)
-    if preset:
-        chosen = {"Básicas": BASIC, "Todas las visibles": visible, "Limpiar": ()}[preset]
-        for kind in ("instant", "duration"):
-            st.session_state[f"selection_{kind}"] = [
-                a for a in chosen if a in visible and ACCOUNTS[a][1] == kind]
+def select_accounts(accounts):
+    st.session_state["selected_accounts"] = list(accounts)
+    for key in ACCOUNTS:
+        st.session_state[f"pick_{key}"] = key in accounts
 
 
-def account_pickers(coverage, companies, total):
-    counts = coverage.set_index("account").reindex(ACCOUNTS).fillna(0).astype(int)
-    scope = st.radio("Disponibilidad de cuentas", ["Todas", "En cada empresa", "En cada empresa y periodo"],
-                     horizontal=True, help="En cada empresa exige al menos un periodo disponible por empresa. La última opción exige cobertura completa.")
-    if scope == "En cada empresa":
-        counts = counts[counts.issuers.eq(companies)]
-    elif scope == "En cada empresa y periodo":
-        counts = counts[counts.available.eq(total)]
-    if counts.empty:
-        st.warning("Ninguna cuenta cumple ese filtro. Elige Todas para revisar los faltantes.")
-        return []
-    st.caption(f"Cada cuenta muestra las observaciones disponibles de {total:,} solicitadas.")
-    st.pills("Selección rápida", ["Básicas", "Todas las visibles", "Limpiar"],
-             label_visibility="collapsed", key="preset", on_change=apply_preset, args=(tuple(counts.index),))
-    chosen = []
-    for column, kind, label in zip(st.columns(2), ("instant", "duration"), ("Balance general", "Estado de resultados")):
-        options = [a for a in counts.index if ACCOUNTS[a][1] == kind]
-        key = f"selection_{kind}"
-        previous = st.session_state.get(key, list(BASIC))
-        st.session_state[key] = [a for a in previous if a in options]
-        def display(a):
-            return f"{ACCOUNTS[a][0]} · {counts.at[a, 'available']:,}/{total:,}"
-        chosen += column.multiselect(label, options, format_func=display, key=key, placeholder="Elegir cuentas")
+def change_account(key):
+    chosen = set(st.session_state["selected_accounts"])
+    if st.session_state[f"pick_{key}"]:
+        chosen.add(key)
+    else:
+        chosen.discard(key)
+    st.session_state["selected_accounts"] = [a for a in ACCOUNTS if a in chosen]
+
+
+def account_pickers(coverage, total):
+    counts, alias = account_coverage(coverage, total)
+    chosen = st.session_state.setdefault("selected_accounts", list(BASIC))
+    # Preserve an explicitly chosen tag across queries. Do not export it twice.
+    duplicate = "revenue" if alias in chosen else alias
+    visible = [a for a in ACCOUNTS if a != duplicate]
+    chosen = [a for a in visible if a in chosen]
+    st.session_state["selected_accounts"] = chosen
+    complete = [a for a in visible if counts.at[a, "available"] == total]
+    head, action = st.columns([2, 1], vertical_alignment="center")
+    head.caption(f"{len(complete)} cuentas con cobertura completa · {total:,} observaciones por cuenta")
+    with action.container(horizontal=True, horizontal_alignment="right"):
+        if chosen and chosen == complete:
+            st.button("Volver a las básicas", on_click=select_accounts, args=(BASIC,))
+        else:
+            st.button("Elegir las completas", disabled=not complete, on_click=select_accounts,
+                      args=(complete,), help="Selecciona todas las cuentas con datos en cada empresa y periodo.")
+
+    def account_row(key):
+        widget = f"pick_{key}"
+        if widget not in st.session_state:
+            st.session_state[widget] = key in chosen
+        n = counts.at[key, "available"]
+        color = "green" if n == total else "orange" if n else "gray"
+        label = ACCOUNTS[key][0]
+        with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center", gap="xsmall"):
+            st.checkbox(label, key=widget, on_change=change_account, args=(key,))
+            st.markdown(f":{color}-badge[{n:,}/{total:,}]")
+
+    for col, kind, title in zip(st.columns(2), ("instant", "duration"), ("Balance general", "Estado de resultados")):
+        options = [a for a in visible if ACCOUNTS[a][1] == kind]
+        primary = [a for a in options if a in BASIC or a == "income_tax" or (a == alias and duplicate == "revenue")]
+        extra = sorted((a for a in options if a not in primary), key=lambda a: -counts.at[a, "available"])
+        with col.container(border=True, gap="xsmall"):
+            n = sum(a in chosen for a in options)
+            with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
+                st.markdown(f"**{title}**")
+                st.caption(f"{n} seleccionadas" if n != 1 else "1 seleccionada")
+            for key in primary:
+                account_row(key)
+            other = sum(a in chosen for a in extra)
+            with st.expander(f"Otras cuentas ({len(extra)})" + (f" · {other} en la selección" if other else "")):
+                for key in extra:
+                    account_row(key)
+    if alias:
+        st.caption(f"«Ingresos» y «{ACCOUNTS[alias][0]}» comparten la misma etiqueta en toda la consulta. Se incluyen una sola vez.")
     return chosen
 
 
@@ -183,7 +211,7 @@ def industry_download(full_export, name):
                                mime="application/zip", type="primary", on_click="ignore")
 
 
-def show_results(frame, accounts, periods, cumulative, calculated, years, full_export=None):
+def show_results(frame, accounts, periods, cumulative, years, full_export=None):
     data = select_periods(frame, periods, cumulative)
     if data.duplicated(KEYS).any():
         st.error("Hay más de una observación para la misma empresa, periodo y cuenta.")
@@ -192,7 +220,8 @@ def show_results(frame, accounts, periods, cumulative, calculated, years, full_e
     derived = data.status.eq("calculado_q4")
     direct = len(data) - missing.sum() - derived.sum()
     left, right = st.columns([2, 1], vertical_alignment="center")
-    left.write(f"**{direct:,} reportados** · {derived.sum():,} calculados · {missing.sum():,} faltantes")
+    count = f"{len(accounts)} cuentas" if len(accounts) > 1 else "1 cuenta"
+    left.write(f"**{count}** · {direct:,} reportados · {derived.sum():,} calculados · {missing.sum():,} faltantes")
     kind = "anual" if periods == ("FY",) and not cumulative else "acumulado" if cumulative else "trimestral"
     name = f"edgar_{kind}_{years[0]}_{years[-1]}"
     if full_export:
@@ -220,8 +249,8 @@ def show_results(frame, accounts, periods, cumulative, calculated, years, full_e
                                     "reported_units": "Unidades encontradas", "filing_url": st.column_config.LinkColumn("Informe", display_text="Ver"),
                                     "edgar": st.column_config.LinkColumn("Historial", display_text="EDGAR")})
     elif mode == "Conciliación":
-        st.caption("Por ejercicio completo. Balance: T4 y cierre anual comparten el saldo del 10-K. Resultados: suma de trimestres individuales menos el acumulado publicado, en USD.")
-        if calculated:
+        st.caption("Por ejercicio completo. El balance de T4 es el saldo del 10-K. En resultados se resta el acumulado publicado de la suma de trimestres, en USD.")
+        if frame.status.eq("calculado_q4").any():
             st.caption("Cuando T4 se obtiene por resta, la coincidencia anual depende de ese cálculo.")
         checks = reconciliations(frame)
         checks["cuenta"] = checks.account.map({a: ACCOUNTS[a][0] for a in accounts})
@@ -237,11 +266,13 @@ def show_results(frame, accounts, periods, cumulative, calculated, years, full_e
                      column_config={"filing_url": st.column_config.LinkColumn("Informe", display_text="Ver"),
                                     "ytd_filing_url": st.column_config.LinkColumn("9 meses", display_text="Ver")})
     else:
-        scale = st.radio("Escala en pantalla", SCALES.keys(), index=2, horizontal=True)
-        st.caption(f"{scale} en pantalla · CSV en dólares sin escalar · Las celdas con — indican faltantes.")
+        note = "Millones de USD en pantalla · CSV en USD sin escalar"
         if derived.any():
-            st.caption("* T4 calculado con el total anual y el acumulado de nueve meses.")
-        st.dataframe(table_for(data, accounts, scale), hide_index=True, height=395)
+            note += " · \\* T4 calculado como año menos nueve meses"
+        if missing.any():
+            note += " · — Dato faltante"
+        st.caption(note)
+        st.dataframe(table_for(data, accounts, "Millones de USD"), hide_index=True, height=395)
         if missing.any():
             st.caption("En Faltantes puedes consultar el motivo de cada celda vacía y el enlace al informe.")
 
@@ -250,54 +281,62 @@ def render_explorer():
     st.set_page_config(page_title="EDGAR Explorer", layout="wide", initial_sidebar_state="expanded")
     st.html("""<style>
         .stMainBlockContainer {padding-top: 3.5rem; padding-bottom: 2rem}
-        [data-testid="stSidebarUserContent"] {padding-top: 2.6rem}
+        [data-testid="stSidebarUserContent"] {padding-top: 0}
         [data-testid="stVerticalBlock"] {gap: .75rem}
         [data-testid="stHeadingWithActionElements"] h1 {font-size: 2rem; letter-spacing: -.04em}
-        .stMain [data-testid="stCaptionContainer"] p {color: #425864}
+        .stMain [data-testid="stCaptionContainer"] p, .stMain .stCaptionContainer p {color: #425864}
     </style>""")
     st.title("Estados financieros")
     st.sidebar.header("EDGAR Explorer")
-    use_live = st.sidebar.toggle("Consultar la SEC en vivo", value=st.query_params.get("fuente") == "sec",
-                                 help="Consulta por empresa sin descargar el paquete mensual. Para industrias y grupos grandes puedes usar la versión masiva.")
+    mode = st.sidebar.radio("Seleccionar por", ["Empresa", "Industria SIC"], horizontal=True)
+    contact = configured_contact()
+    use_live = mode == "Empresa" and (st.query_params.get("fuente") == "sec" or bool(contact))
     root = Path(os.getenv("EDGAR_SNAPSHOT_ROOT", DEFAULT_ROOT))
-    if not use_live and "EDGAR_SNAPSHOT_ROOT" not in os.environ:
+    dataset = None
+    if not use_live:
+        if "EDGAR_SNAPSHOT_ROOT" not in os.environ:
+            try:
+                sync_release(root)
+            except (OSError, ValueError, KeyError, BadZipFile):
+                st.caption("No se pudo actualizar la versión mensual. Revisa la fecha de corte.")
         try:
-            sync_release(root)
-        except (OSError, ValueError, KeyError, BadZipFile):
-            st.caption("No se pudo actualizar la versión masiva. Revisa la fecha de corte de la consulta.")
-    try:
-        dataset = current_snapshot(root)
-    except (KeyError, OSError, ValueError) as exc:
-        st.warning(str(exc))
-        dataset = None
+            dataset = current_snapshot(root)
+        except (KeyError, OSError, ValueError) as exc:
+            st.warning(str(exc))
+        if not dataset:
+            if mode == "Industria SIC":
+                st.warning("El catálogo mensual de industrias no está disponible. Puedes consultar por empresa.")
+                return
+            use_live = True
+
     with st.sidebar:
-        if not dataset and not use_live:
-            st.info("La versión masiva no está disponible. Activa la consulta en vivo para buscar empresas.")
-            return
-        folder = dataset[0] if dataset else None
         live = None
         if use_live:
-            contact = sec_contact()
+            if not contact:
+                contact = st.text_input("Correo de contacto para la SEC", type="password",
+                                        help="Se envía a la SEC para identificar las solicitudes.").strip()
             if not valid_contact(contact):
                 st.info("Introduce un correo de contacto para consultar la SEC.")
                 return
             try:
-                issuers = cached_catalog(contact, folder)
+                issuers = cached_catalog(contact, None)
             except (OSError, ValueError, KeyError):
                 st.error("No se pudo cargar el catálogo de la SEC. Revisa el contacto o vuelve a intentarlo.")
                 return
-            cutoff = st.date_input("Corte de publicación", max_value=date.today(),
-                                   min_value=date(2009, 1, 1)).isoformat()
+            with st.expander("Fecha de publicación"):
+                cutoff = st.date_input("Usar informes publicados hasta", max_value=date.today(),
+                                       min_value=date(2009, 1, 1)).isoformat()
             first, last = 2009, int(cutoff[:4]) + 1
         else:
-            info = dataset[1]
+            folder, info = dataset
             issuers = cached_issuers(folder / "issuers.parquet")
             cutoff = info["as_of"]
             first, last = info["first_year"], info["last_year"]
-        selected = pick_issuers(issuers, not use_live)
-        years, periods, cumulative, calculated = choose_periods(first, last)
+        selected = pick_issuers(issuers, mode, not use_live)
+        years, periods, cumulative = choose_periods(first, last)
         if use_live and not selected.empty and years and periods:
             live = read_live(selected, years, contact, cutoff)
+
     if selected.empty or not years or not periods:
         st.info("Selecciona empresas o una industria y un intervalo fiscal válido en el panel lateral.")
         return
@@ -307,16 +346,16 @@ def render_explorer():
     ciks = tuple(selected.cik)
     total = len(years) * len(periods) * len(ciks)
     span = str(years[0]) if len(years) == 1 else f"{years[0]}–{years[-1]}"
-    issuers_caption = "1 empresa" if len(ciks) == 1 else f"{len(ciks):,} empresas"
+    issuers_caption = selected.ticker.iloc[0] if len(ciks) == 1 else f"{len(ciks):,} empresas"
     source = "API de la SEC" if use_live else "Carga mensual SEC"
-    st.caption(f"{issuers_caption} · {span} · {source} al {cutoff} · US GAAP en USD")
+    basis = "Anual" if periods == ("FY",) and not cumulative else "Acumulado" if cumulative else "Trimestral"
+    st.caption(f"{issuers_caption} · {span} · {basis} · {source} al {cutoff} · US GAAP en USD")
     if use_live:
-        live = apply_policy(live, calculated)
-        available = live[live.period.isin(periods) & live.value.notna()]
-        coverage = available.groupby("account").agg(available=("cik", "size"), issuers=("cik", "nunique")).reset_index()
+        live = apply_policy(live)
+        coverage = live_coverage(live, periods)
     else:
-        coverage = cached_coverage(folder, ciks, years, periods, calculated)
-    accounts = account_pickers(coverage, len(ciks), total)
+        coverage = cached_coverage(folder, ciks, years, periods)
+    accounts = account_pickers(coverage, total)
     if not accounts:
         st.info("Selecciona una o más cuentas.")
         return
@@ -327,7 +366,7 @@ def render_explorer():
         if use_live:
             companies = selected[["cik", "ticker", "company"]]
         else:
-            rows = apply_policy(rows, calculated)
+            rows = apply_policy(rows)
             companies = selected
         rows = rows.merge(companies, on="cik", validate="many_to_one")
         rows["source"] = "SEC API" if use_live else "SEC bulk"
@@ -360,7 +399,7 @@ def render_explorer():
     if len(frame) != len(shown) * len(years) * len(query_periods) * len(accounts):
         st.error("La consulta devolvió una cuadrícula incompleta. Revisa la fuente seleccionada.")
         return
-    show_results(frame, accounts, periods, cumulative, calculated, years, full_export if paged else None)
+    show_results(frame, accounts, periods, cumulative, years, full_export if paged else None)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
-"""Offline end-to-end check of the live-only URL with a real SEC fixture."""
+"""Offline end-to-end checks with reduced SEC filings, including Amazon's Q4."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -11,39 +12,93 @@ from streamlit.testing.v1 import AppTest
 
 import annual_sources
 import snapshot_release
+from annual_data import ACCOUNTS, QUARTERS, extract_statements, statement_filings
+from financial_query import account_coverage, live_coverage
+
+
+SAMPLES = json.loads(Path(__file__).with_name("fixtures").joinpath("statement_periods.json").read_text())
+
+
+@contextmanager
+def direct_app(ticker):
+    samples = {str(s["companyfacts"]["cik"]).zfill(10): s for s in SAMPLES.values()}
+    issuers = pd.DataFrame([dict(cik=str(s["companyfacts"]["cik"]).zfill(10),
+                                 ticker=t, company=t, sic=None) for t, s in SAMPLES.items()])
+
+    def catalog(contact, folder):
+        assert folder is None
+        return issuers
+
+    def load(url, contact):
+        cik = url.split("CIK")[-1].split(".")[0]
+        sample = samples[cik]
+        if "companyfacts" in url:
+            return sample["companyfacts"]
+        return {"cik": cik, "filings": {"recent": sample["recent"], "files": []}}
+
+    with (tempfile.TemporaryDirectory() as tmp,
+          patch.dict(os.environ), patch.object(annual_sources, "DEFAULT_ROOT", Path(tmp)),
+          patch.object(annual_sources, "valid_contact", return_value=True),
+          patch.object(annual_sources, "live_catalog", catalog), patch.object(annual_sources, "get_json", load),
+          patch.object(snapshot_release, "refresh", side_effect=AssertionError("Unexpected download")) as fetch):
+        os.environ.pop("EDGAR_SNAPSHOT_ROOT", None)
+        app = AppTest.from_file(str(Path(__file__).parents[1] / "app.py"), default_timeout=15)
+        app.query_params.update(fuente="sec", ticker=ticker, desde="2025", hasta="2025")
+        app.run()
+        app.button[0].click().run()
+        yield app
+        fetch.assert_not_called()
+        assert not list(Path(tmp).iterdir())
 
 
 class AppTests(unittest.TestCase):
     def test_direct_url_never_requests_a_release(self):
-        sample = json.loads(Path(__file__).with_name("fixtures").joinpath("statement_periods.json").read_text())["WMT"]
-        cik = sample["companyfacts"]["cik"]
-
-        def catalog(contact, folder):
-            self.assertIsNone(folder)
-            return pd.DataFrame([dict(cik=str(cik).zfill(10), ticker="WMT", company="Walmart", sic=None)])
-
-        def load(url, contact):
-            if "companyfacts" in url:
-                return sample["companyfacts"]
-            return {"cik": cik, "filings": {"recent": sample["recent"], "files": []}}
-
-        with (tempfile.TemporaryDirectory() as tmp,
-              patch.dict(os.environ), patch.object(annual_sources, "DEFAULT_ROOT", Path(tmp)),
-              patch.object(annual_sources, "valid_contact", return_value=True),
-              patch.object(annual_sources, "live_catalog", catalog), patch.object(annual_sources, "get_json", load),
-              patch.object(snapshot_release, "refresh", side_effect=AssertionError("Unexpected download")) as fetch):
-            os.environ.pop("EDGAR_SNAPSHOT_ROOT", None)
-            app = AppTest.from_file(str(Path(__file__).parents[1] / "app.py"), default_timeout=15)
-            app.query_params["fuente"] = "sec"
-            app.run()
+        with direct_app("WMT") as app:
             self.assertFalse(app.exception)
-            self.assertTrue(app.sidebar.toggle[0].value)
-            app.text_area[0].input("WMT").run()
-            app.sidebar.selectbox[0].set_value(2025).run()
-            app.sidebar.selectbox[1].set_value(2025).run()
-            app.button[0].click().run()
-            self.assertFalse(app.exception)
+            self.assertFalse(app.toggle)
             row = app.dataframe[0].value.iloc[0]
             self.assertEqual((row["Empresa"], row["Ingresos"], row["Activos totales"]), ("WMT", "—", "260,823"))
-            fetch.assert_not_called()
-            self.assertFalse(list(Path(tmp).iterdir()))
+            labels = {c.label for c in app.checkbox}
+            for key in ("revenues_total", "contract_revenue"):
+                self.assertIn(ACCOUNTS[key][0], labels)
+
+    def test_amazon_all_four_distinct_income_accounts_are_visible(self):
+        with direct_app("AMZN") as app:
+            app.sidebar.radio[1].set_value("Trimestral").run()
+            self.assertFalse(app.exception)
+            labels = {c.label for c in app.checkbox}
+            for key in ("revenue", "income_tax", "operating_income", "net_income"):
+                self.assertIn(ACCOUNTS[key][0], labels)
+            self.assertNotIn(ACCOUNTS["contract_revenue"][0], labels)
+            data = app.dataframe[0].value
+            self.assertEqual(data.iloc[-1]["Ingresos"], "213,386 *")
+            self.assertEqual(data.iloc[-1]["Pasivos totales"], "—")
+            next(b for b in app.button if b.label == "Elegir las completas").click().run()
+            data = app.dataframe[0].value
+            self.assertNotIn("Pasivos totales", data)
+            self.assertEqual(data.iloc[-1]["Impuesto a las utilidades"], "4,946 *")
+            for key in ("revenue", "income_tax", "operating_income", "net_income"):
+                self.assertTrue(app.checkbox(key="pick_" + key).value)
+            app.checkbox(key="pick_income_tax").uncheck().run()
+            self.assertNotIn("Impuesto a las utilidades", app.dataframe[0].value)
+            app.checkbox(key="pick_liabilities").check().run()
+            self.assertIn("Pasivos totales", app.dataframe[0].value)
+            self.assertFalse(app.exception)
+
+    def test_bulk_and_live_collapse_only_the_same_complete_tag(self):
+        amzn = SAMPLES["AMZN"]
+        facts = amzn["companyfacts"]
+        data = pd.DataFrame(extract_statements(facts["cik"], facts, statement_filings(amzn["recent"]),
+                                               [2025], ACCOUNTS, "2026-12-10"))
+        direct = live_coverage(data, QUARTERS)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            data.to_parquet(path / "annual.parquet", index=False)
+            stored = annual_sources.snapshot_coverage(path, data.cik.unique(), [2025], QUARTERS)
+        for source in (direct, stored):
+            counts, alias = account_coverage(source, 4)
+            self.assertEqual(alias, "contract_revenue")
+            self.assertEqual(counts.at["revenue", "calculated"], 1)
+            self.assertEqual(counts.at["liabilities", "available"], 0)
+        data.loc[data.account.eq("revenue") & data.period.eq("Q1"), "tag"] = "Revenues"
+        self.assertIsNone(account_coverage(live_coverage(data, QUARTERS), 4)[1])

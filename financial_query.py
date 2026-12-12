@@ -40,7 +40,7 @@ def status_label(code):
     return REASONS.get(code, code)
 
 
-def apply_policy(frame, allow_calculated):
+def apply_policy(frame, allow_calculated=True):
     frame = frame.copy()
     if not allow_calculated:
         mask = frame.status.eq("calculado_q4")
@@ -53,6 +53,38 @@ def apply_policy(frame, allow_calculated):
         missing_report = frame.status.isin(["sin_10k_identificado", "sin_10q_identificado", "sin_companyfacts"])
         frame.loc[missing_report & (frame.fiscal_year < first), "status"] = "antes_del_historial_sec"
     return frame
+
+
+def live_coverage(frame, periods):
+    available = frame[frame.period.isin(periods) & frame.value.notna()].copy()
+    available["calculated"] = available.status.eq("calculado_q4")
+    grouped = available.groupby("account")
+    result = grouped.agg(available=("cik", "size"), issuers=("cik", "nunique"),
+                         calculated=("calculated", "sum"), single_tag=("tag", "first"))
+    result.loc[grouped.tag.nunique(dropna=False).ne(1), "single_tag"] = None
+    return result.reset_index()
+
+
+def account_coverage(coverage, total):
+    """Collapse a revenue alias only when it uses the same fact in every cell.
+
+    Both rows come from the same report and period in extract_statements. An
+    identical tag on a complete grid identifies the same source, including
+    both inputs to a derived Q4. Equal amounts alone are never sufficient.
+    """
+    counts = coverage.set_index("account").reindex(ACCOUNTS)
+    for col in ("available", "issuers", "calculated"):
+        counts[col] = counts[col].fillna(0).astype(int)
+    tag = counts.at["revenue", "single_tag"]
+    alias = None
+    if total and pd.notna(tag) and counts.at["revenue", "available"] == total:
+        for key in ("contract_revenue", "revenues_total", "net_sales"):
+            if (ACCOUNTS[key][2] == (tag,) and counts.at[key, "available"] == total
+                    and pd.notna(counts.at[key, "single_tag"]) and counts.at[key, "single_tag"] == tag
+                    and counts.at[key, "calculated"] == counts.at["revenue", "calculated"]):
+                alias = key
+                break
+    return counts, alias
 
 
 def period_label(frame):

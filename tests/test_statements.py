@@ -77,12 +77,12 @@ class StatementTests(unittest.TestCase):
         self.assertEqual((ytd.period, ytd.value, ytd.start), ("Q2", "219659000000", "2024-09-29"))
         self.assertEqual(q2.accession, ytd.accession)
 
-    def test_q4_is_opt_in_and_explained(self):
+    def test_q4_is_labeled_and_can_be_excluded(self):
         raw = sample("AAPL", ["revenue"])
         row = apply_policy(raw, False).iloc[4]
         self.assertTrue(pd.isna(row.value))
         self.assertEqual(row.status, "solo_reportados")
-        calc = apply_policy(raw, True).iloc[4]
+        calc = apply_policy(raw).iloc[4]
         self.assertEqual((calc.value, calc.annual_value, calc.ytd_value), ("102466000000", "416161000000", "313695000000"))
         self.assertNotEqual(calc.accession, calc.ytd_accession)
         self.assertEqual(calc.start, "2025-06-29")
