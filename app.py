@@ -10,19 +10,21 @@ import pyarrow as pa
 import streamlit as st
 from streamlit.errors import StreamlitSecretNotFoundError
 
-from annual_data import ACCOUNTS, BASIC, FIELDS, PERIODS, QUARTERS, REVENUE_BASES
+from annual_data import ACCOUNTS, BASIC, CATALOG_VERSION, FIELDS, PERIODS, QUARTERS, REVENUE_BASES
 from annual_sources import (
     DEFAULT_ROOT, current_snapshot, get_json, live_catalog, live_rows,
-    snapshot_batches, snapshot_coverage, snapshot_rows, valid_contact,
+    snapshot_batches, snapshot_coverage, snapshot_ifrs, snapshot_rows, valid_contact,
 )
+from coverage_audit import availability_notes, by_issuer, coverage_index
 from snapshot_release import refresh
 from financial_query import (
-    KEYS, account_coverage, apply_policy, csv_for, live_coverage, period_label, reconciliations,
+    KEYS, account_coverage, apply_policy, csv_for, ifrs_export, ifrs_table, live_coverage, period_label, reconciliations,
     select_periods, status_label, table_for, zipped_csv,
 )
 
 cached_json = st.cache_data(ttl=3600, max_entries=20, show_spinner=False)(get_json)
 cached_catalog = st.cache_data(ttl=86400, max_entries=4, show_spinner=False)(live_catalog)
+cached_index = st.cache_data(max_entries=2, show_spinner=False)(coverage_index)
 cached_coverage = st.cache_data(max_entries=64, show_spinner=False)(snapshot_coverage)
 cached_issuers = st.cache_data(max_entries=3, show_spinner=False)(pd.read_parquet)
 LIVE_FIELDS = (*FIELDS, "first_sec_filing", "foreign_forms", "sic", "sicDescription", "source_sha256")
@@ -30,8 +32,35 @@ LIVE_SCHEMA = pa.schema([(k, pa.int32() if k == "fiscal_year" else pa.string()) 
 
 
 @st.cache_resource(ttl=3600, show_spinner=False)
-def sync_release(root):
+def sync_release(root, catalog_version):
+    # Include the schema version in Streamlit's cache key across hot deployments.
     refresh(root)
+    dataset = current_snapshot(root)
+    if not dataset or dataset[1]["catalog_version"] != catalog_version:
+        raise ValueError("La actualización del catálogo no se ha completado.")
+    return dataset[1]["version"]
+
+
+def monthly_dataset(root):
+    if "EDGAR_SNAPSHOT_ROOT" in os.environ:
+        return current_snapshot(root)
+    try:
+        sync_release(root, CATALOG_VERSION)
+    except (OSError, ValueError, KeyError, BadZipFile):
+        local = current_snapshot(root)
+        if local:
+            st.caption("La actualización está pendiente. Se utiliza la última carga compatible disponible.")
+        return local
+    # Recover even if the local catalog changed or disappeared during the cache TTL.
+    try:
+        local = current_snapshot(root)
+    except (OSError, ValueError, KeyError):
+        local = None
+    if not local:
+        sync_release.clear(root, CATALOG_VERSION)
+        sync_release(root, CATALOG_VERSION)
+        local = current_snapshot(root)
+    return local
 
 
 def configured_contact():
@@ -43,7 +72,7 @@ def configured_contact():
     return agent if valid_contact(agent) else None
 
 
-def pick_issuers(issuers, mode, default_sample):
+def pick_issuers(issuers, mode, default_sample, notes):
     if mode == "Industria SIC":
         sectors = issuers.dropna(subset=["sic"]).drop_duplicates("sic")
         labels = {r.sic: f"{r.sic} · {r.sicDescription}" for r in sectors.itertuples() if r.sic != "0"}
@@ -56,14 +85,15 @@ def pick_issuers(issuers, mode, default_sample):
         if issuers.empty:
             return issuers
         st.caption(f"{len(issuers):,} empresas · clasificación SIC actual")
-    names = {r.cik: f"{r.ticker} · {r.company}" for r in issuers.itertuples()}
+    names = {r.cik: " · ".join(part for part in (r.ticker, notes.get(r.cik), r.company) if part)
+             for r in issuers.itertuples()}
     defaults = []
     if mode == "Empresa":
         ticker = st.query_params.get("ticker", "AMZN" if default_sample else "").upper()
         defaults = [r.cik for r in issuers.itertuples() if ticker in r.ticker.split(" / ")]
     industry = mode == "Industria SIC"
     ciks = st.multiselect("Limitar a empresas" if industry else "Empresas", list(names),
-                          format_func=names.get, default=defaults,
+                          format_func=names.get, default=defaults, key=f"companies_{mode}",
                           placeholder="Toda la industria" if industry else "Ticker o razón social")
     if industry:
         return issuers[issuers.cik.isin(ciks)] if ciks else issuers
@@ -82,7 +112,7 @@ def pick_issuers(issuers, mode, default_sample):
 
 def choose_periods(first, last):
     frequency = st.radio("Frecuencia", ["Anual", "Trimestral"], horizontal=True,
-                         index=int(st.query_params.get("frecuencia") == "trimestral"))
+                         index=int(st.query_params.get("frecuencia") == "trimestral"), key="frequency")
     left, right = st.columns(2)
     years = list(range(last, first - 1, -1))
     end = min(last, max(first, date.today().year - 1))
@@ -98,14 +128,14 @@ def choose_periods(first, last):
 
 
 def read_live(selected, years, contact, cutoff):
-    signature = (tuple(selected.cik), years, cutoff)
+    signature = (CATALOG_VERSION, tuple(selected.cik), years, cutoff)
     if len(selected) > 20:
         st.caption(f"Esta consulta en vivo puede requerir {2 * len(selected):,} solicitudes o más.")
     if st.button("Consultar la SEC", type="primary"):
         bar = st.progress(0)
         batches = []
         for i, cik in enumerate(selected.cik, 1):
-            rows = live_rows(cik, years, ACCOUNTS, cutoff, contact, cached_json, PERIODS)
+            rows = live_rows(cik, years, ACCOUNTS, cutoff, contact, cached_json, PERIODS, include_ifrs=True)
             batches.append(pa.RecordBatch.from_pylist(rows, schema=LIVE_SCHEMA))
             bar.progress(i / len(selected), text=f"{i} de {len(selected)} empresas")
         bar.empty()
@@ -244,14 +274,14 @@ def show_results(frame, accounts, periods, years, full_export=None):
         if absent.status.eq("cuenta_ausente").any():
             st.caption("Una cuenta puede estar agrupada, tener una etiqueta propia del emisor o no aplicar. Consulta el informe original.")
         if absent.foreign_forms.notna().any():
-            st.caption("Se detectaron emisores con 20-F o 40-F en su historial. Esta descarga cubre 10-K y 10-Q.")
+            st.caption("Esta descarga incluye US GAAP en USD. Las cifras IFRS disponibles en 20-F y 40-F se descargan en la vista anual por separado.")
         st.dataframe(absent[["ticker", "periodo", "cuenta", "motivo", "reported_units", "first_sec_filing",
                              "foreign_forms", "filing_url", "edgar"]], hide_index=True,
                      column_config={"first_sec_filing": "Primer filing SEC", "foreign_forms": "Otros formularios",
                                     "reported_units": "Unidades encontradas", "filing_url": st.column_config.LinkColumn("Informe", display_text="Ver"),
                                     "edgar": st.column_config.LinkColumn("Historial", display_text="EDGAR")})
     elif mode == "Conciliación":
-        st.caption("Por ejercicio completo. El balance de T4 es el saldo del 10-K. En resultados se resta el acumulado publicado de la suma de trimestres, en USD.")
+        st.caption("Por ejercicio completo. El balance de T4 usa el cierre del 10-K. Los informes 20-F y 40-F solo aportan cifras anuales. En resultados se resta el acumulado publicado de la suma de trimestres, en USD.")
         if frame.status.eq("calculado_q4").any():
             st.caption("Cuando T4 se obtiene por resta, la coincidencia anual depende de ese cálculo.")
         checks = reconciliations(frame)
@@ -284,6 +314,81 @@ def show_results(frame, accounts, periods, years, full_export=None):
             st.caption("En Faltantes puedes consultar el motivo de cada celda vacía y el enlace al informe.")
 
 
+def switch_to_annual():
+    st.session_state["frequency"] = "Anual"
+
+
+def show_ifrs(data, years):
+    export = ifrs_export(data)
+    reported = export.value.notna()
+    currencies = sorted(export.unit.dropna().unique())
+    label = currencies[0] if len(currencies) == 1 else "moneda por fila"
+    st.markdown("**Balance y resultados anuales · IFRS**")
+    st.caption(f"{reported.sum():,} importes reportados · {(~reported).sum():,} faltantes · "
+               "Millones en pantalla y unidades completas en el CSV. Sin conversión de moneda.")
+    if len(currencies) > 1:
+        st.info("Hay varias monedas. Usa la columna «unit» del CSV para separar los importes.")
+    st.download_button(f"Descargar CSV anual IFRS · {label}", export.to_csv(index=False).encode("utf-8-sig"),
+                       f"edgar_ifrs_anual_{years[0]}_{years[-1]}.csv", mime="text/csv",
+                       type="primary", on_click="ignore")
+    st.dataframe(ifrs_table(export), hide_index=True)
+    if (~reported).any():
+        st.caption("El guion identifica un faltante. El CSV incluye su motivo y conserva los ceros reportados.")
+    with st.expander("Fuentes y faltantes IFRS"):
+        st.dataframe(export[["ticker", "fiscal_year", "cuenta", "value", "unit", "motivo", "start", "end",
+                             "form", "filed", "account", "filing_url"]], hide_index=True, column_config={
+            "fiscal_year": "Ejercicio", "value": "Importe", "unit": "Moneda", "account": "Etiqueta buscada",
+            "filing_url": st.column_config.LinkColumn("Informe", display_text="Ver")})
+
+
+def foreign_panel(companies, annual, years, periods, only_foreign, has_us_annual):
+    """Explain foreign filing coverage without substituting annual observations for quarters."""
+    forms = sorted({form for entry in companies.foreign_forms for form in entry.split(", ")})
+    found = annual[annual.value.notna()]
+    annual_count = found[["cik", "fiscal_year"]].drop_duplicates().shape[0]
+    units = sorted(found.unit.unique())
+    form_label = " y ".join(forms)
+    if only_foreign:
+        if periods == QUARTERS:
+            st.subheader("Sin serie trimestral compatible")
+            st.write(f"La SEC registra informes anuales {form_label}. Para esta selección no hay cifras "
+                     "trimestrales compatibles de 10-Q y 10-K. Los comunicados 6-K pueden incluir resultados "
+                     "parciales y no se usan para construir trimestres.")
+        if has_us_annual and periods == QUARTERS:
+            st.caption("Hay cifras anuales US GAAP en USD para esta selección.")
+            st.button("Ver datos anuales", type="primary", on_click=switch_to_annual)
+        elif not annual_count:
+            if annual.status.eq("moneda_ifrs_incompatible").any():
+                st.info("Hay varias monedas en los estados IFRS y no se pudo determinar una moneda común "
+                        "para los importes. Consulta los informes de la SEC.")
+            else:
+                st.info(f"El historial contiene informes {form_label}. No se encontraron cifras anuales "
+                        "compatibles para las cuentas y ejercicios seleccionados en Company Facts.")
+        elif periods == QUARTERS:
+            currency = units[0] if len(units) == 1 else "moneda por fila"
+            available = sorted(found.fiscal_year.unique())
+            if len(companies) == 1:
+                st.caption(f"IFRS · {currency} · {annual_count} de {len(years)} ejercicios con datos. "
+                           "Disponibles en " + ", ".join(str(y) for y in available) + ".")
+            else:
+                st.caption(f"Hay datos anuales IFRS para {found.cik.nunique():,} empresas.")
+            st.button("Ver datos anuales IFRS", type="primary", on_click=switch_to_annual)
+        else:
+            show_ifrs(annual, years)
+        if len(companies) == 1:
+            cik = companies.cik.iloc[0]
+            st.link_button("Ver informes en la SEC", f"https://www.sec.gov/edgar/browse/?CIK={cik}")
+    elif annual_count:
+        if periods == QUARTERS:
+            st.caption(f"Emisores con datos IFRS anuales · {found.cik.nunique():,}. "
+                       "Para descargarlos por separado, elige Anual.")
+        else:
+            with st.expander(f"Descarga anual IFRS por separado · {found.cik.nunique():,} con datos"):
+                show_ifrs(annual, years)
+            st.caption("Las cuentas de abajo corresponden a US GAAP en USD. El panel conserva todas las "
+                       "empresas y marca los datos que faltan bajo esa norma.")
+
+
 def render_explorer():
     st.set_page_config(page_title="EDGAR Explorer", layout="wide", initial_sidebar_state="expanded")
     st.html("""<style>
@@ -301,19 +406,15 @@ def render_explorer():
     root = Path(os.getenv("EDGAR_SNAPSHOT_ROOT", DEFAULT_ROOT))
     dataset = None
     if not use_live:
-        if "EDGAR_SNAPSHOT_ROOT" not in os.environ:
-            try:
-                sync_release(root)
-            except (OSError, ValueError, KeyError, BadZipFile):
-                st.caption("No se pudo actualizar la versión mensual. Revisa la fecha de corte.")
         try:
-            dataset = current_snapshot(root)
-        except (KeyError, OSError, ValueError) as exc:
-            st.warning(str(exc))
+            dataset = monthly_dataset(root)
+        except (KeyError, OSError, ValueError, BadZipFile):
+            dataset = None
         if not dataset:
             if mode == "Industria SIC":
                 st.warning("El catálogo mensual de industrias no está disponible. Puedes consultar por empresa.")
                 return
+            st.info("La carga mensual no está disponible. La consulta por empresa usará la API de la SEC.")
             use_live = True
 
     with st.sidebar:
@@ -339,8 +440,14 @@ def render_explorer():
             issuers = cached_issuers(folder / "issuers.parquet")
             cutoff = info["as_of"]
             first, last = info["first_year"], info["last_year"]
-        selected = pick_issuers(issuers, mode, not use_live)
+        picker = st.container()
         years, periods = choose_periods(first, last)
+        notes = {}
+        if not use_live and years:
+            totals = by_issuer(cached_index(folder), issuers.cik, years)
+            notes = availability_notes(totals, periods == QUARTERS)
+        with picker:
+            selected = pick_issuers(issuers, mode, not use_live, notes)
         if use_live and not selected.empty and years and periods:
             live = read_live(selected, years, contact, cutoff)
 
@@ -356,18 +463,51 @@ def render_explorer():
     issuers_caption = selected.ticker.iloc[0] if len(ciks) == 1 else f"{len(ciks):,} empresas"
     source = "API de la SEC" if use_live else "Carga mensual SEC"
     basis = "Anual" if periods == ("FY",) else "Trimestres individuales"
-    st.caption(f"{issuers_caption} · {span} · {basis} · {source} al {cutoff} · US GAAP en USD")
     if use_live:
-        live = apply_policy(live)
+        is_ifrs = live.taxonomy.eq("ifrs-full").fillna(False)
+        native = live[is_ifrs]
+        live = apply_policy(live[~is_ifrs])
+        foreign = live.loc[live.foreign_forms.notna(), ["cik", "foreign_forms"]].drop_duplicates()
         coverage = live_coverage(live, periods)
     else:
+        foreign = selected[selected.foreign_forms.notna()]
         coverage = cached_coverage(folder, ciks, years, periods)
+        if not foreign.empty:
+            native = snapshot_ifrs(folder, foreign.cik, years)
+    only_foreign = coverage.empty and len(foreign) == len(ciks)
+    descriptor = f"{issuers_caption} · {span} · {basis} · {source} al {cutoff}"
+    st.caption(descriptor if only_foreign else f"{descriptor} · US GAAP en USD")
+    queried_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if not foreign.empty:
+        companies = selected[["cik", "ticker", "company"]] if use_live else selected
+        native = native.merge(companies, on="cik", validate="many_to_one")
+        native["source"] = "SEC API" if use_live else "SEC bulk"
+        native["source_version"] = None if use_live else dataset[1]["version"]
+        native["queried_at"] = queried_at
+        has_us_annual = (live.loc[live.period.eq("FY"), "value"].notna().any() if use_live
+                         else totals.loc[list(ciks), "us_years"].gt(0).any())
+        foreign_panel(foreign, native, years, periods, only_foreign, has_us_annual)
+        if only_foreign:
+            return
+    if coverage.empty and len(ciks) == 1:
+        rows = (live[live.period.isin(periods)] if use_live
+                else apply_policy(snapshot_rows(folder, ciks, years, ACCOUNTS, periods)
+                                  .merge(selected, on="cik", validate="many_to_one")))
+        st.subheader("Sin importes compatibles en este intervalo")
+        for code in sorted(rows.status.unique()):
+            st.write(status_label(code))
+        if periods == QUARTERS:
+            us_annual = (live.loc[live.period.eq("FY"), "value"].notna().any() if use_live
+                         else totals.at[ciks[0], "us_years"] > 0)
+            if us_annual:
+                st.button("Ver datos anuales", type="primary", on_click=switch_to_annual)
+        st.link_button("Ver informes en la SEC", f"https://www.sec.gov/edgar/browse/?CIK={ciks[0]}")
+        return
     accounts = account_pickers(coverage, total)
     if not accounts:
         st.info("Selecciona una o más cuentas.")
         return
     query_periods = PERIODS if st.session_state.get("review") == "Conciliación" else periods
-    queried_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
     def prepare(rows):
         if use_live:

@@ -10,7 +10,7 @@ import duckdb
 import pandas as pd
 import requests
 
-from ifrs_data import IFRS_FORMS, extract_ifrs
+from ifrs_data import IFRS_FORMS, extract_ifrs, include_foreign_us_annual
 from annual_data import CATALOG_VERSION, FORMS, extract_statements, missing_rows, statement_filings
 
 TICKERS = "https://www.sec.gov/files/company_tickers.json"
@@ -119,6 +119,7 @@ def live_rows(cik, years, accounts, as_of, contact, load=get_json, periods=("FY"
             raise
         rows = extract_statements(cik, facts, filings, years, accounts, as_of, periods)
         if include_ifrs and metadata["foreign_forms"]:
+            include_foreign_us_annual(cik, facts, filings, as_of, rows)
             rows.extend(extract_ifrs(cik, facts, filings, years, as_of))
         # Fingerprint the exact facts and filing index used by this live query.
         digest = hashlib.sha256(json.dumps([facts, sorted(filings)], sort_keys=True,

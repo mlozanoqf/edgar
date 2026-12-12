@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
 
-CATALOG_VERSION = "statements-7"
+CATALOG_VERSION = "statements-8"
 TAX_INCLUSIVE = "RevenueFromContractWithCustomerIncludingAssessedTax"
 REVENUE_BASES = {
     "RevenueFromContractWithCustomerExcludingAssessedTax": "Ingresos de contratos sin impuestos cobrados",

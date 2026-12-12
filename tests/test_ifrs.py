@@ -88,6 +88,25 @@ class ForeignReports(unittest.TestCase):
         self.assertEqual(self.extract()["Assets"]["status"], "moneda_ifrs_incompatible")
         self.assertFalse(any(r["value"] for r in self.extract().values()))
 
+    def test_form_does_not_imply_taxonomy_or_currency(self):
+        sub, _ = fixture()
+        us = {"Assets": {"units": {"USD": [fact(200)], "CAD": [fact(275)]}},
+              "Revenues": {"units": {"USD": [fact(123, start=START)]}},
+              "Liabilities": {"units": {"CAD": [fact(100)]}}}
+        facts = {"cik": CIK, "facts": {"us-gaap": us}}
+        def fetch():
+            return live_rows(CIK, [2025], ACCOUNTS, AS_OF, "", lambda url, _:
+                             facts if "companyfacts" in url else sub, PERIODS, include_ifrs=True)
+        result = fetch()
+        self.assertFalse(any(r["value"] for r in result if r["period"] != "FY" or r["taxonomy"] == "ifrs-full"))
+        annual = {r["account"]: r for r in result if r["period"] == "FY"}
+        self.assertEqual(annual["assets"]["value"], "200")
+        self.assertEqual(annual["liabilities"]["status"], "unidad_incompatible")
+        self.assertEqual((annual["revenue"]["form"], annual["revenue"]["value"]), ("20-F", "123"))
+        us["Revenues"]["units"]["USD"].append(fact(8, start=START))
+        self.assertEqual(next(r for r in fetch() if r["account"] == "revenue" and r["period"] == "FY")["status"],
+                         "valor_ambiguo")
+
     def test_same_closing_amendment_and_40f(self):
         for tag in self.tags.values():
             for row in tag["units"]["EUR"]:

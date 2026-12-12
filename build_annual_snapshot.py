@@ -15,7 +15,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import requests
 
-from ifrs_data import IFRS_FORMS, extract_ifrs
+from ifrs_data import IFRS_FORMS, extract_ifrs, include_foreign_us_annual
 from annual_data import ACCOUNTS, FORMS, CATALOG_VERSION, FIELDS, PERIODS, extract_statements, missing_rows
 from annual_sources import DEFAULT_ROOT, TICKERS, foreign_history, get_json, history, issuer_catalog, issuer_history, valid_contact
 
@@ -74,14 +74,15 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of):
                     filings = history(sub["filings"], first, lambda page: json.loads(subs_zip.read(page)),
                                       FORMS | IFRS_FORMS)
                     metadata[-1]["foreign_forms"] = foreign_history(filings, as_of)
+                    rows = extract_statements(cik, facts, filings, years, ACCOUNTS, as_of)
                     if metadata[-1]["foreign_forms"]:
+                        include_foreign_us_annual(cik, facts, filings, as_of, rows)
                         extra = extract_ifrs(cik, facts, filings, years, as_of)
                         international.extend(extra)
                         ifrs_count += len(extra)
                         if len(international) >= 8192:
                             foreign_writer.write_table(pa.Table.from_pylist(international, schema=SCHEMA))
                             international.clear()
-                    rows = extract_statements(cik, facts, filings, years, ACCOUNTS, as_of)
                 statuses.update(row["status"] for row in rows)
                 if i % 1000 == 0:
                     print(f"{i:,} / {len(ciks):,} emisores procesados", flush=True)

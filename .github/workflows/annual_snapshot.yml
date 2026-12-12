@@ -10,8 +10,8 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - run: python -m pip install -r requirements.txt
@@ -19,11 +19,20 @@ jobs:
       - run: python build_annual_snapshot.py --root annual-snapshot
         env:
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
-      - name: Publicar versión completa
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Verificar cobertura de todos los emisores
+        run: python coverage_audit.py annual-snapshot
+      - name: Empaquetar y comprobar integridad
+        id: bundle
         run: |
           version=$(python snapshot_release.py annual-snapshot)
-          gh release create "sec-$version" current.json statements-*.zip \
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Publicar versión completa
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.bundle.outputs.version }}
+        run: |
+          test -n "$VERSION"
+          gh release create "sec-$VERSION" current.json statements-*.zip \
             --target "$GITHUB_SHA" --title "Estados financieros SEC · $(date -u +%F)" \
             --notes "Balance y resultados US GAAP en USD y anuales IFRS separados en las monedas reportadas. Incluye el catálogo SIC de Submissions." --latest

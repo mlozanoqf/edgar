@@ -6,15 +6,20 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import pandas as pd
 
 from annual_data import ACCOUNTS, REVENUE_BASES
+from ifrs_data import IFRS_ACCOUNTS
 
-SCALES = {"USD": 1, "Miles de USD": 1_000, "Millones de USD": 1_000_000}
+SCALES = {"Millones": 1_000_000, "USD": 1, "Miles de USD": 1_000, "Millones de USD": 1_000_000}
 KEYS = ["cik", "fiscal_year", "period", "account"]
 REASONS = {
     "observado": "Reportado en USD",
+    "observado_ifrs": "Reportado en la moneda indicada",
+    "sin_anual_ifrs": "Sin cifras IFRS identificables del informe de ese ejercicio en Company Facts",
+    "sin_concepto_ifrs": "Sin importe IFRS de esta cuenta para las fechas del informe",
+    "moneda_ifrs_incompatible": "Sin moneda común inequívoca para esta cifra y los totales del informe",
     "calculado_q4": "T4 calculado · año menos nueve meses",
     "solo_reportados": "El T4 solo está disponible por diferencia",
     "antes_del_historial_sec": "Año anterior a la primera presentación de este CIK en EDGAR",
-    "sin_10k_identificado": "Sin 10-K identificable para ese ejercicio al corte",
+    "sin_10k_identificado": "Sin informe anual US GAAP identificable para ese ejercicio al corte",
     "sin_10q_identificado": "Sin 10-Q identificable para ese trimestre al corte",
     "cuenta_ausente": "Existe el informe. Falta la etiqueta de esta cuenta en Company Facts",
     "periodo_incompatible": "La etiqueta existe con otra duración o fecha de inicio",
@@ -50,7 +55,7 @@ def apply_policy(frame, allow_calculated=True):
         frame.loc[mask, "status"] = "solo_reportados"
     if "first_sec_filing" in frame:
         first = pd.to_numeric(frame.first_sec_filing.astype("string").str[:4], errors="coerce")
-        missing_report = frame.status.isin(["sin_10k_identificado", "sin_10q_identificado", "sin_companyfacts"])
+        missing_report = frame.status.isin(["sin_10k_identificado", "sin_10q_identificado", "sin_companyfacts", "sin_anual_ifrs"])
         frame.loc[missing_report & (frame.fiscal_year < first), "status"] = "antes_del_historial_sec"
     return frame
 
@@ -194,3 +199,31 @@ def select_periods(frame, periods, accumulated=False):
     subset["base"] = basis
     subset.loc[stocks, "base"] = "saldo_al_cierre"
     return subset.sort_values(["ticker", "fiscal_year", "period", "account"]).reset_index(drop=True)
+
+
+def ifrs_export(frame):
+    """Unscaled annual IFRS figures, including gaps and their evidence."""
+    data = apply_policy(frame).sort_values(["ticker", "fiscal_year", "account"]).copy()
+    data["cuenta"] = data.account.map({tag: name for tag, (name, _) in IFRS_ACCOUNTS.items()})
+    data["base"] = data.account.map({tag: "saldo_al_cierre" if kind == "instant" else "anual"
+                                    for tag, (_, kind) in IFRS_ACCOUNTS.items()})
+    data["motivo"] = data.status.map(status_label)
+    cols = ["ticker", "cik", "company", "fiscal_year", "period", "cuenta", "value", "unit", "motivo",
+            "account", "base", "status", "taxonomy", "tag", "reported_units", "start", "end", "form", "filed",
+            "accession", "filing_url", "as_of", "source", "source_version", "source_sha256", "queried_at",
+            "catalog_version", "sic", "sicDescription"]
+    return data[[c for c in cols if c in data]]
+
+
+def ifrs_table(data):
+    index = ["ticker", "fiscal_year"]
+    groups = data.groupby(index)
+    if groups.unit.nunique().gt(1).any():
+        raise ValueError("No se pueden combinar monedas de un mismo ejercicio.")
+    display = data.assign(importe=data.value.map(lambda v: display_value(v, "Millones")))
+    wide = display.pivot(index=index, columns="account", values="importe")
+    wide = wide.reindex(columns=IFRS_ACCOUNTS)
+    wide.insert(0, "Moneda", groups.unit.first().fillna("—"))
+    return wide.reset_index().rename(columns={
+        "ticker": "Empresa", "fiscal_year": "Ejercicio",
+        **{tag: spec[0] for tag, spec in IFRS_ACCOUNTS.items()}})
