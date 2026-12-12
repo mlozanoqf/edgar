@@ -13,13 +13,13 @@ from streamlit.errors import StreamlitSecretNotFoundError
 from annual_data import ACCOUNTS, BASIC, CATALOG_VERSION, FIELDS, PERIODS, QUARTERS, REVENUE_BASES
 from annual_sources import (
     DEFAULT_ROOT, current_snapshot, get_json, live_catalog, live_rows,
-    snapshot_batches, snapshot_coverage, snapshot_ifrs, snapshot_rows, valid_contact,
+    snapshot_coverage, snapshot_ifrs, snapshot_rows, valid_contact,
 )
 from coverage_audit import availability_notes, by_issuer, coverage_index, has_coverage, live_index, other_periods
 from snapshot_release import refresh
 from financial_query import (
     KEYS, account_coverage, apply_policy, csv_for, ifrs_export, ifrs_table, live_coverage, period_label, reconciliations,
-    select_periods, status_label, table_for, zipped_csv,
+    export_periods, status_label, table_for, zipped_csv,
 )
 
 cached_json = st.cache_data(ttl=3600, max_entries=20, show_spinner=False)(get_json)
@@ -280,10 +280,11 @@ def industry_download(full_export, name):
 
 
 def show_results(frame, accounts, periods, years, full_export=None):
-    data = select_periods(frame, periods)
-    if data.duplicated(KEYS).any():
+    if frame.duplicated(KEYS).any():
         st.error("Hay más de una observación para la misma empresa, periodo y cuenta.")
         return
+    checks = reconciliations(frame)
+    data = export_periods(frame, periods, checks)
     missing = data.value.isna()
     derived = data.status.eq("calculado_q4")
     direct = len(data) - missing.sum() - derived.sum()
@@ -297,6 +298,17 @@ def show_results(frame, accounts, periods, years, full_export=None):
             industry_download(full_export, name)
     else:
         right.download_button("Descargar CSV en USD", csv_for(data), f"{name}.csv", mime="text/csv", type="primary", on_click="ignore")
+    annual = checks[checks.referencia.eq("FY")]
+    gaps = annual.control.eq("Diferencia").sum()
+    changes = annual.cambio_etiqueta.sum()
+    if gaps or changes:
+        notes = []
+        if gaps:
+            notes.append(f"{gaps:,} con diferencia entre trimestres y anual")
+        if changes:
+            notes.append(f"{changes:,} con cambio de etiqueta")
+        st.caption("Controles por empresa, ejercicio y cuenta · " + " · ".join(notes) +
+                   ". Consulta Conciliación o las columnas de control del CSV.")
     mode = st.segmented_control("Revisar", ["Tabla", "Faltantes", "Conciliación", "Fuentes"], default="Tabla",
                                 label_visibility="collapsed", key="review")
     if mode == "Faltantes":
@@ -320,7 +332,6 @@ def show_results(frame, accounts, periods, years, full_export=None):
         st.caption("Por ejercicio completo. El balance de T4 usa el cierre del 10-K. Los informes 20-F y 40-F solo aportan cifras anuales. En resultados se resta el acumulado publicado de la suma de trimestres, en USD.")
         if frame.status.eq("calculado_q4").any():
             st.caption("Cuando T4 se obtiene por resta, la coincidencia anual depende de ese cálculo.")
-        checks = reconciliations(frame)
         checks["cuenta"] = checks.account.map({a: ACCOUNTS[a][0] for a in accounts})
         st.dataframe(checks.drop(columns=["account", "cik"]), hide_index=True)
         st.download_button("Controles de esta página" if full_export else "Descargar controles",
@@ -615,7 +626,7 @@ def render_explorer():
     if not accounts:
         st.info("Selecciona una o más cuentas.")
         return
-    query_periods = PERIODS if st.session_state.get("review") == "Conciliación" else periods
+    query_periods = PERIODS
 
     def prepare(rows):
         if use_live:
@@ -629,14 +640,21 @@ def render_explorer():
         rows["queried_at"] = queried_at
         return rows
 
-    def full_export(filename):
+    def read_page(companies):
         if use_live:
-            batches = (live[live.cik.isin(ciks[i:i + page_size]) & live.account.isin(accounts)
-                            & live.period.isin(periods)].copy() for i in range(0, len(ciks), page_size))
+            rows = live[live.cik.isin(companies) & live.account.isin(accounts) & live.period.isin(query_periods)]
         else:
-            batches = snapshot_batches(folder, ciks, years, accounts, periods)
-        export = (select_periods(prepare(rows), periods) for rows in batches)
-        return zipped_csv(export, filename, total * len(accounts))
+            rows = snapshot_rows(folder, companies, years, accounts, query_periods)
+        return prepare(rows)
+
+    def full_export(filename):
+        # Keep a complete fiscal year together even across Parquet batch boundaries.
+        def batches():
+            for offset in range(0, len(ciks), page_size):
+                rows = read_page(ciks[offset:offset + page_size])
+                yield export_periods(rows, periods, reconciliations(rows))
+
+        return zipped_csv(batches(), filename, total * len(accounts))
 
     page_size = max(1, 30000 // (len(years) * len(query_periods) * len(accounts)))
     paged = len(ciks) > page_size
@@ -646,11 +664,7 @@ def render_explorer():
         offset = st.selectbox("Empresas en pantalla", list(range(0, len(ciks), page_size)),
                               format_func=lambda i: f"{i + 1} a {min(i + page_size, len(ciks))} de {len(ciks)}")
         shown = ciks[offset:offset + page_size]
-    if use_live:
-        frame = live[live.cik.isin(shown) & live.account.isin(accounts) & live.period.isin(query_periods)].copy()
-    else:
-        frame = snapshot_rows(folder, shown, years, accounts, query_periods)
-    frame = prepare(frame)
+    frame = read_page(shown)
     if len(frame) != len(shown) * len(years) * len(query_periods) * len(accounts):
         st.error("La consulta devolvió una cuadrícula incompleta. Revisa la fuente seleccionada.")
         return

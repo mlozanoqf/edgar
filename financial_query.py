@@ -170,11 +170,11 @@ def reconciliations(frame):
             items = [by_period.get(p) for p in parts]
             ready = not pd.isna(annual) and not any(pd.isna(x) for x in items)
             difference = None
-            derived = False
-            changed = False
+            derived = (not stock and total == "FY" and "Q4" in by_period
+                       and labels.at[key, "Q4"] == "calculado_q4")
+            changed = None
             if ready:
                 difference = str(sum(Decimal(x) for x in items) - Decimal(annual))
-                derived = not stock and total == "FY" and labels.at[key, "Q4"] == "calculado_q4"
                 changed = len({tags.at[key, p] for p in (*parts, total)}) > 1
             if not ready:
                 status = "Faltan datos"
@@ -189,6 +189,19 @@ def reconciliations(frame):
             output.append((*key, " + ".join(parts), total, difference, status, derived, changed))
     return pd.DataFrame(output, columns=index + ["componentes", "referencia", "diferencia_usd",
                                                 "control", "t4_calculado", "cambio_etiqueta"])
+
+
+def export_periods(frame, periods, checks):
+    """Attach one annual check per issuer, year and account without changing any source value."""
+    keys = ["cik", "fiscal_year", "account"]
+    annual = checks.loc[checks.referencia.eq("FY"), keys + [
+        "control", "diferencia_usd", "t4_calculado", "cambio_etiqueta"]].rename(columns={
+            "control": "control_anual", "diferencia_usd": "diferencia_anual_usd",
+            "cambio_etiqueta": "cambio_etiqueta_anual"})
+    data = select_periods(frame, periods).merge(annual, on=keys, how="left", validate="many_to_one")
+    if data.control_anual.isna().any():
+        raise ValueError("Falta un control anual en la descarga.")
+    return data
 
 
 def select_periods(frame, periods, accumulated=False):

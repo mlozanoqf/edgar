@@ -10,7 +10,7 @@ import pandas as pd
 
 from annual_data import ACCOUNTS, PERIODS, QUARTERS, extract_statements, statement_filings
 from annual_sources import current_snapshot, snapshot_coverage
-from financial_query import apply_policy, csv_for, display_value, reconciliations, select_periods, zipped_csv
+from financial_query import apply_policy, csv_for, display_value, export_periods, reconciliations, select_periods, zipped_csv
 from snapshot_release import BUNDLE, audit_statements, install, package
 from build_annual_snapshot import build
 
@@ -256,6 +256,26 @@ class StatementTests(unittest.TestCase):
         self.assertTrue(checks.at["FY", "cambio_etiqueta"])
         self.assertTrue(checks.at["FY", "t4_calculado"])
         self.assertEqual(reconciliations(apply_policy(data, False)).iloc[-1].control, "Faltan datos")
+
+    def test_csv_includes_the_same_exact_annual_check_in_both_frequencies(self):
+        raw = pd.concat([sample("GOOGL", ["revenue"]), sample("JPM", ["assets"]),
+                         sample("TSN", ["liabilities"])]).assign(company="Test")
+        checks = reconciliations(raw)
+        for periods in (QUARTERS, ["FY"]):
+            data = export_periods(raw, periods, checks)
+            before = select_periods(raw, periods)
+            self.assertEqual(data.value.tolist(), before.value.tolist())
+            exported = pd.read_csv(io.BytesIO(csv_for(data)), dtype=str, keep_default_na=False)
+            by_ticker = exported.groupby("ticker")
+            self.assertTrue(by_ticker.control_anual.nunique().eq(1).all())
+            self.assertTrue(exported[exported.ticker.eq("GOOGL")].cambio_etiqueta_anual.eq("True").all())
+            self.assertEqual(by_ticker.get_group("GOOGL").diferencia_anual_usd.unique().tolist(), ["1000000"])
+            self.assertEqual(by_ticker.get_group("JPM").diferencia_anual_usd.unique().tolist(), ["0"])
+            self.assertEqual(by_ticker.get_group("TSN").diferencia_anual_usd.unique().tolist(), [""])
+            self.assertTrue(by_ticker.get_group("TSN").control_anual.eq("Faltan datos").all())
+        raw.loc[raw.period.eq("Q1"), "value"] = None
+        incomplete = export_periods(raw, QUARTERS, reconciliations(raw))
+        self.assertTrue(incomplete[incomplete.ticker.eq("GOOGL")].t4_calculado.all())
 
     def test_scaling_never_changes_csv_or_small_numbers(self):
         data = sample("PPC", ["income_tax"])
