@@ -1,0 +1,146 @@
+"""Query and display rules shared by companies, SIC industries and CSV exports."""
+from decimal import Decimal
+
+import pandas as pd
+
+from annual_data import ACCOUNTS
+
+SCALES = {"USD": 1, "Miles de USD": 1_000, "Millones de USD": 1_000_000}
+KEYS = ["cik", "fiscal_year", "period", "account"]
+REASONS = {
+    "observado": "Reportado en USD",
+    "calculado_q4": "T4 calculado · año menos nueve meses",
+    "solo_reportados": "El T4 solo está disponible por diferencia",
+    "antes_del_historial_sec": "Año anterior a la primera presentación de este CIK en EDGAR",
+    "sin_10k_identificado": "Sin 10-K identificable para ese ejercicio al corte",
+    "sin_10q_identificado": "Sin 10-Q identificable para ese trimestre al corte",
+    "cuenta_ausente": "Existe el informe. Falta la etiqueta de esta cuenta en Company Facts",
+    "periodo_incompatible": "La etiqueta existe con otra duración o fecha de inicio",
+    "unidad_incompatible": "La cuenta está en otra unidad o moneda",
+    "valor_ambiguo": "Hay importes distintos para el mismo concepto y periodo",
+    "inicio_anual_no_verificado": "No se pudo verificar el inicio del ejercicio",
+    "inicio_trimestral_no_verificado": "No se pudo verificar el inicio del trimestre",
+    "sin_base_q4_compatible": "Falta un acumulado compatible de nueve meses",
+    "sin_companyfacts": "La SEC no ofrece Company Facts para este CIK",
+    "sin_submissions": "Sin índice de presentaciones de la SEC",
+    "cik_no_verificable": "La SEC no identificó al emisor en Company Facts",
+    "cik_incompatible": "El CIK de la respuesta difiere del solicitado",
+    "filing_ambiguo": "Varios informes candidatos para el mismo cierre",
+    "ejercicio_ambiguo": "El ejercicio o trimestre del informe es ambiguo",
+    "error_consulta_red": "Falló la conexión a la SEC",
+    "respuesta_sec_invalida": "La SEC devolvió una respuesta incompleta o inválida",
+}
+
+
+def status_label(code):
+    if code.startswith("error_consulta_http_"):
+        return f"Error de la SEC · HTTP {code.rsplit('_', 1)[1]}"
+    return REASONS.get(code, code)
+
+
+def apply_policy(frame, allow_calculated):
+    frame = frame.copy()
+    if not allow_calculated:
+        mask = frame.status.eq("calculado_q4")
+        values = ["value", "unit", "tag", "taxonomy", "annual_value", "ytd_value",
+                  "ytd_start", "ytd_end", "ytd_accession", "ytd_filed", "ytd_filing_url"]
+        frame.loc[mask, values] = None
+        frame.loc[mask, "status"] = "solo_reportados"
+    if "first_sec_filing" in frame:
+        first = pd.to_numeric(frame.first_sec_filing.astype("string").str[:4], errors="coerce")
+        missing_report = frame.status.isin(["sin_10k_identificado", "sin_10q_identificado", "sin_companyfacts"])
+        frame.loc[missing_report & (frame.fiscal_year < first), "status"] = "antes_del_historial_sec"
+    return frame
+
+
+def period_label(frame):
+    return frame.fiscal_year.astype(str) + frame.period.map({
+        "FY": "", "Q1": " T1", "Q2": " T2", "Q3": " T3", "Q4": " T4",
+    })
+
+
+def scaled(value, scale):
+    if pd.isna(value):
+        return None
+    return Decimal(str(value)) / SCALES[scale]
+
+
+def display_value(value, scale):
+    number = scaled(value, scale)
+    if number is None:
+        return "—"
+    # Show every reported digit, including small nonzero amounts.
+    text = format(number, ",f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def table_for(frame, accounts, scale):
+    display = frame[["ticker", "account"]].copy()
+    display["Periodo"] = period_label(frame)
+    display["Importe"] = frame.value.map(lambda v: display_value(v, scale))
+    calculated = frame.status.eq("calculado_q4")
+    display.loc[calculated, "Importe"] += " *"
+    wide = display.pivot(index=["ticker", "Periodo"], columns="account", values="Importe")
+    wide = wide.reindex(columns=accounts).rename(columns={a: ACCOUNTS[a][0] for a in accounts})
+    return wide.reset_index().rename(columns={"ticker": "Empresa"})
+
+
+def csv_for(frame):
+    export = frame.copy()
+    export["cuenta"] = export.account.map({a: spec[0] for a, spec in ACCOUNTS.items()})
+    export["motivo"] = export.status.map(status_label)
+    export["etiquetas_buscadas"] = export.account.map({a: " | ".join(spec[2]) for a, spec in ACCOUNTS.items()})
+    first = ["ticker", "cik", "company", "fiscal_year", "period", "cuenta", "value", "unit", "motivo"]
+    return export[first + [c for c in export if c not in first]].to_csv(index=False).encode("utf-8-sig")
+
+
+def reconciliations(frame):
+    """Exact USD checks on unscaled amounts. Never modify an observation to close a gap."""
+    output = []
+    index = ["cik", "ticker", "fiscal_year", "account"]
+    grouped = frame.set_index(index + ["period"])
+    values = grouped.value.unstack()
+    labels = grouped.status.unstack()
+    tags = grouped.tag.unstack()
+    for key, amounts in zip(values.index, values.itertuples(index=False, name=None)):
+        by_period = dict(zip(values.columns, amounts))
+        stock = ACCOUNTS[key[-1]][1] == "instant"
+        checks = [("FY", ("Q4",))] if stock else [
+            ("H1", ("Q1", "Q2")), ("9M", ("Q1", "Q2", "Q3")), ("FY", ("Q1", "Q2", "Q3", "Q4"))]
+        for total, parts in checks:
+            annual = by_period.get(total)
+            items = [by_period.get(p) for p in parts]
+            ready = not pd.isna(annual) and not any(pd.isna(x) for x in items)
+            difference = None
+            derived = False
+            changed = False
+            if ready:
+                difference = str(sum(Decimal(x) for x in items) - Decimal(annual))
+                derived = not stock and total == "FY" and labels.at[key, "Q4"] == "calculado_q4"
+                changed = len({tags.at[key, p] for p in (*parts, total)}) > 1
+            if not ready:
+                status = "Faltan datos"
+            elif Decimal(difference):
+                status = "Diferencia"
+            elif stock:
+                status = "Mismo saldo de cierre"
+            elif derived:
+                status = "Coincide con T4 calculado"
+            else:
+                status = "Coincide"
+            output.append((*key, " + ".join(parts), total, difference, status, derived, changed))
+    return pd.DataFrame(output, columns=index + ["componentes", "referencia", "diferencia_usd",
+                                                "control", "t4_calculado", "cambio_etiqueta"])
+
+
+def select_periods(frame, periods, accumulated=False):
+    subset = frame[frame.period.isin(periods)].copy()
+    stocks = subset.account.isin([k for k, spec in ACCOUNTS.items() if spec[1] == "instant"])
+    if accumulated:
+        subset["period"] = subset.period.replace({"H1": "Q2", "9M": "Q3", "FY": "Q4"})
+        basis = "acumulado"
+    else:
+        basis = "anual" if tuple(periods) == ("FY",) else "trimestre"
+    subset["base"] = basis
+    subset.loc[stocks, "base"] = "saldo_al_cierre"
+    return subset.sort_values(["ticker", "fiscal_year", "period", "account"]).reset_index(drop=True)

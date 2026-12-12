@@ -1,192 +1,39 @@
 # EDGAR Explorer
 
-La pantalla principal descarga datos anuales US-GAAP de EDGAR en USD para una empresa, una industria SIC o un conjunto de emisores. Se ejecuta con Python 3.12 y `.venv/bin/python -m streamlit run app.py`.
+[Usar en Streamlit](https://edgar-mlozanoqf.streamlit.app/) · [Datos públicos](https://github.com/mlozanoqf/edgar/releases/latest) · [API de la SEC](https://www.sec.gov/search-filings/edgar-application-programming-interfaces)
 
-## Descarga anual
+Descarga de balance general y estado de resultados de emisores de la SEC. Una misma consulta sirve para un corte transversal, una serie de tiempo o un panel.
 
-Selecciona empresas o una industria, cuentas, ejercicios y pulsa **Preparar descarga**. El CSV largo incluye una fila por CIK, ejercicio y cuenta. Los tickers de un mismo CIK se agrupan. Una serie, un corte y un panel son selecciones de esta misma tabla. Para un corte de varios emisores el ranking usa únicamente las filas observadas del CSV.
+1. Elige empresas, pega una lista de tickers o busca una industria por código SIC o nombre en inglés. Puedes limitar la industria a ciertas empresas. Las clases de acciones del mismo CIK se agrupan.
+2. Selecciona ejercicios fiscales y frecuencia. Para resultados trimestrales elige trimestres individuales o acumulados desde el inicio del ejercicio.
+3. Revisa las cuentas. Cada opción indica cuántas observaciones tienen valor. **En cada empresa** exige al menos un periodo por emisor. **En cada empresa y periodo** exige cobertura completa. **Todas** permite investigar faltantes.
+4. Descarga el CSV. Cada fila identifica un CIK, ejercicio, periodo y cuenta. El campo `value` contiene USD sin escalar. La vista se puede cambiar a miles o millones sin alterar la descarga.
 
-La API requiere un contacto SEC real, introducido en la interfaz o configurado en `SEC_USER_AGENT` / `SEC_CONTACT_EMAIL`. La aplicación guarda temporalmente las respuestas para reutilizarlas. La consulta en vivo genera una huella SHA-256 de Company Facts y del índice de filings empleado. El catálogo de tickers y el SIC describen la muestra actual, también cuando se consultan periodos históricos. El campo `universe_sha256` identifica ese catálogo. Los resultados no reconstruyen la composición histórica de una industria.
+## Cómo interpretar los datos
 
-### Política contable de la versión 1
+- **Universo**. Catálogo de tickers y clasificación SIC actuales de la SEC. No representa la composición histórica de una industria. La cobertura depende de las presentaciones electrónicas de cada CIK. La primera presentación disponible no acredita la fecha de constitución.
+- **Informes**. Se cruzan Submissions y Company Facts para identificar 10-K y 10-Q y sus enmiendas con datos pertinentes hasta el corte. Se usan conceptos estándar US GAAP a nivel del emisor. Se exige coincidencia de CIK, presentación, periodo fiscal, fechas y unidad. Una enmienda seleccionada se conserva como fuente de todo el periodo. No se rellenan sus huecos con el informe original.
+- **Definiciones**. Hay 7 cuentas básicas y 27 opciones en total, incluidas variantes de ingresos. Si las etiquetas de ingresos tienen importes distintos, la opción general queda vacía. Selecciona la etiqueta específica para comparar la misma definición. El catálogo está en `annual_data.py`.
+- **Unidades**. Company Facts proporciona importes con la escala del informe ya aplicada. Se acepta únicamente USD. El CSV conserva `unit`, `reported_units`, `tag`, fechas, formulario, número de presentación, enlace y motivo. La API no expone el identificador XML del contexto. Las extensiones propias del emisor y los segmentos pueden quedar fuera.
+- **Balance**. El saldo de T4 y el cierre anual corresponden al mismo 10-K. Los saldos trimestrales nunca se suman.
+- **Resultados**. Se verifican los límites del periodo contra cierres consecutivos. Ejercicios de transición o periodos sin cierre previo verificable pueden quedar vacíos. **Permitir T4 por diferencia** habilita el cálculo año menos nueve meses con la misma etiqueta, inicio y moneda en informes originales compatibles. Queda marcado y se exportan ambos importes y fuentes. Los resultados acumulados de T4 corresponden al ejercicio completo.
+- **Faltantes**. Una celda vacía tiene un motivo y se distingue del cero reportado. Una etiqueta ausente puede estar agrupada en otra partida, ser propia de la empresa o no aplicar. **Conciliación** compara sumas trimestrales con acumulados y conserva las diferencias en USD. Si cambia la etiqueta o interviene una resta, el control lo indica.
 
-- Cobertura de activos, pasivos, patrimonio atribuible a la controladora, efectivo y equivalentes, ingresos, utilidad neta atribuible a la controladora y flujo operativo. La definición de cada cuenta y sus etiquetas está en `annual_data.py`.
-- El calendario se ancla al `reportDate` del 10-K y al ejercicio fiscal declarado en los hechos de ese mismo filing y cierre. Se descartan los comparativos con otra fecha de cierre. Para flujos se exige el intervalo desde el día posterior al cierre anual anterior y un año completo de calendario o de 52/53 semanas. El primer cierre sin antecedente y los periodos de transición pueden carecer de valores de flujo.
-- Se elige un filing común para todas las cuentas. La última enmienda 10-K/A del propio cierre que contiene hechos de las cuentas del catálogo sustituye al filing anterior al corte. Una enmienda parcial deja vacías sus cuentas ausentes. Las reexpresiones comparativas publicadas en el 10-K de otro ejercicio quedan fuera de esta política.
-- Solo se aceptan conceptos consolidados del catálogo en USD. Ante valores incompatibles se conserva una fila con su motivo. Company Facts no entrega el ID del contexto XML. La columna `context_ref` queda vacía y `filing_url` enlaza al filing para inspeccionar el XBRL original. Las cifras están en unidades monetarias, sin escalar a millones.
-- `observado` incluye el cero reportado. Los estados de ausencia identifican problemas de cuenta, unidad, periodo, historial anual, filing ambiguo o consulta. El conjunto de emisores se basa en el mapa de tickers de la SEC, por lo que la cobertura histórica tiene sesgo de supervivencia.
+## Datos y servidor
 
-### Carga masiva y versiones
+GitHub Actions ejecuta `annual_snapshot.yml` el día 3 de cada mes a las 08:00 UTC o bajo demanda. Usa el secreto `SEC_USER_AGENT` con un contacto real. Descarga los archivos oficiales Company Facts, Submissions y el catálogo de tickers, ejecuta las pruebas y publica una versión en GitHub Releases. Los datos y el SIC quedan fuera de Git. La app comprueba la última versión al recibir consultas, como máximo cada hora, y verifica SHA-256, manifiesto y estructura antes de activarla.
 
-Con el contacto configurado, ejecuta `.venv/bin/python build_annual_snapshot.py`. Descarga los ZIP oficiales de Company Facts y Submissions y el catálogo de tickers, y genera Parquet bajo `.annual_data/`. DuckDB lee solo los emisores, ejercicios y cuentas solicitados. La app detecta la versión activa y también permite elegir la API. Las consultas sobre Parquet respetan la fecha de corte fija de la versión. Para otra fecha, usa la API o genera una versión con `--as-of AAAA-MM-DD`.
+**Consultar la SEC en vivo** permite elegir el corte de publicación. La clasificación SIC procede de la última carga masiva instalada. Configura `SEC_USER_AGENT` o `SEC_CONTACT_EMAIL` en los secretos de Streamlit o el entorno para usar la API. En su ausencia se solicita un correo en pantalla. Las respuestas de la API se guardan en memoria hasta una hora. El corte filtra las fechas de publicación en el índice disponible actualmente.
 
-Se puede reutilizar una carpeta de insumos mediante `--archives DIR` con `companyfacts.zip`, `submissions.zip` y `tickers.json`. Los flags `--first-year`, `--last-year` y `--root` controlan la cobertura y el destino. Ajusta `EDGAR_SNAPSHOT_ROOT` en Streamlit si usas otro destino. El manifiesto registra cobertura, fecha de carga y hashes de los insumos. La versión se activa con un reemplazo atómico de `current.json` después de completar la carga.
+## Desarrollo local
 
-El workflow **Annual SEC dataset** genera mensualmente un artefacto de GitHub Actions con el secreto `SEC_USER_AGENT`. Para servir ese artefacto, instala primero la carpeta de versión en el almacenamiento persistente de la app y activa al final su `current.json`. En un servidor persistente también se puede programar directamente el constructor contra el mismo directorio. Para validar el código y el caso Apple, ejecuta `bash run_validation.sh`. Con un contacto SEC configurado, `.venv/bin/python -m tests.verify_sec_filings` contrasta las cifras con los contextos consolidados, unidades y valores del XBRL original de cinco emisores, incluida una enmienda.
-
-## Explorador anterior
-
-La página **Explorador anterior** conserva los módulos descritos a continuación. Su distribución precalculada de FY 2025 puede incluir comparativos del mismo filing. La nueva descarga anual resuelve los periodos desde el cierre fiscal.
-
-## Features
-
-- Ticker to CIK lookup from SEC official mapping
-- Recent filings table from `submissions`
-- Core financial metrics from companyfacts (XBRL)
-- Account-distribution analysis from a local financial cache (distribution_cache.csv.gz)
-- CSV export for filings and metrics
-
-## Local run
-
-### Fastest preview in WSL / Bash
-
-If you already have the Linux virtual environment in this repo, you do not need to activate it again. Run:
+Con Python 3.12, desde la raíz del proyecto, en Bash
 
 ```bash
-cd /mnt/c/Users/DELL/Desktop/MartinGit/edgar
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+bash run_validation.sh
 .venv/bin/python -m streamlit run app.py
 ```
 
-Open the local preview in your browser at `http://localhost:8501`.
-
-If `.venv` does not exist yet, create it once:
-
-```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install --upgrade pip
-.venv/bin/python -m pip install -r requirements.txt
-```
-
-If `python3 -m venv .venv` fails in WSL/Debian-based Linux because `ensurepip` is missing, install the required packages first:
-
-```bash
-sudo apt update
-sudo apt install -y python3-venv python3-pip
-```
-
-### Fastest preview in Windows PowerShell
-
-This repository currently contains a Linux/WSL `.venv`. The PowerShell helper first looks for a real Windows Python; if it does not find one, or only finds the Microsoft Store alias, it automatically falls back to the existing WSL environment. When Windows Python is available, it creates and reuses `.venv-win`:
-
-```powershell
-cd "C:\Users\DELL\Desktop\MartinGit\edgar"
-powershell -ExecutionPolicy Bypass -File .\run_preview.ps1
-```
-
-Optional flags:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\run_preview.ps1 -RefreshDeps
-powershell -ExecutionPolicy Bypass -File .\run_preview.ps1 -Port 8502
-```
-
-Notes:
-
-- `RStudio` only helps as a terminal host; the app still runs through Streamlit.
-- Streamlit Community Cloud is still useful for the deployed version after commit/push, but the fastest edit loop is local preview.
-
-## Deploy to Streamlit Community Cloud
-
-1. Push this repo to GitHub (`main` branch).
-2. Open `https://streamlit.io/cloud`.
-3. Click `New app`.
-4. Select repo: `mlozanoqf/edgar`.
-5. Main file path: `app.py`.
-6. Deploy.
-
-## SEC SIC Industry Cache
-
-- The app's `By industry` mode reads `sec_sic_lookup.csv`.
-- A GitHub Action (`.github/workflows/update_sec_sic_cache.yml`) updates that file automatically once per month and can also be run manually from the Actions tab.
-- Set a repository secret named `SEC_USER_AGENT` (example: `EDGAR Explorer (your-email@domain.com)`) so the workflow can download SEC bulk metadata.
-
-## Distribution Cache
-
-- The `Account Distribution` module reads `distribution_cache.csv.gz`.
-- The cache is built by `build_distribution_cache.py` and now targets annual `Simplified Statements` rows for `FY 2025` within the same SEC SIC operating-company universe used by industry mode.
-- The legacy GitHub Action (`.github/workflows/update_distribution_cache.yml`) can refresh that file manually from the Actions tab.
-- You can also build it locally with:
-
-```bash
-cd /mnt/c/Users/DELL/Desktop/MartinGit/edgar
-SEC_USER_AGENT="EDGAR Explorer (your-email@domain.com)" python build_distribution_cache.py
-```
-
-- Optional environment variables:
-  - `DISTRIBUTION_TARGET_FY` (default `2025`)
-  - `DISTRIBUTION_TICKER_LIMIT` (useful for smoke tests)
-  - `SEC_REQUEST_SLEEP_SECONDS` (default `0.12`)`r`n  - `DISTRIBUTION_TICKER_MAP_MAX_ATTEMPTS` (default `5`)`r`n  - `DISTRIBUTION_TICKER_MAP_RETRY_SLEEP_SECONDS` (default `5`)
-
-- While the builder is running locally, it can checkpoint progress in temporary files:
-  - `distribution_cache.partial.csv`
-  - `distribution_cache.checkpoint.csv`
-  - `distribution_cache.state.json`
-- Those files are only for incremental / resumable local builds and are ignored by Git. A successful build still writes the final cache to `distribution_cache.csv.gz`.
-## Continuity and Maintenance
-
-### What persists if you close Codex or shut down the computer
-
-- Saved file edits remain in the local repository on disk.
-- Any running preview, validation job, or cache-build process stops if the computer shuts down or the active session is closed.
-- `SESSION_NOTES.md` is the canonical continuity log for resuming work in a later Codex session.
-
-### What the caches do
-
-- `sec_sic_lookup.csv` is a metadata cache used to support `By industry` selection.
-- `distribution_cache.csv.gz` is a derived financial cache used only by the `Account Distribution` module.
-- The SEC remains the source of truth. The distribution cache is a precomputed analytical artifact built from SEC data with the project's strict extraction logic.
-- `Cross-Section`, `Time Series`, `Panel`, and `Debt Distribution` still use live SEC extraction.
-- `Account Distribution` reads the local distribution cache instead of calling the SEC API on every interaction.
-
-### What is automated
-
-- `.github/workflows/update_sec_sic_cache.yml` can refresh `sec_sic_lookup.csv` automatically in GitHub once per month.
-- `.github/workflows/update_distribution_cache.yml` provides a manual refresh for the historical FY 2025 distribution file. The scheduled annual job builds the Parquet dataset.
-- Those workflows can also be triggered manually from the GitHub Actions tab.
-- In the deployed app, updated cache files become available after the workflow commits them to the repository and the app redeploys.
-
-### What still requires attention
-
-- Local preview uses the local files in this repo. If GitHub updates a cache file remotely, the local preview will not see that update until the local repo is refreshed.
-- The distribution-cache builder now supports incremental / resumable execution through local checkpoint files. If you want to discard partial progress and start over, set `DISTRIBUTION_RESET_PROGRESS=1`.
-- The GitHub workflow still runs on ephemeral runners, so a failed remote run is retried from scratch on the next workflow execution.
-- If a GitHub workflow fails, the last committed cache file remains in use until the workflow is rerun successfully.
-## SEC usage notes
-
-- Use a clear `User-Agent` with contact info (email) in requests.
-- Respect SEC fair access/rate limits.
-
-Reference:
-- https://www.sec.gov/search-filings/edgar-application-programming-interfaces
-- https://www.sec.gov/os/accessing-edgar-data
-
-## Validation
-
-### WSL / Bash
-
-```bash
-cd /mnt/c/Users/DELL/Desktop/MartinGit/edgar
-bash run_validation.sh
-```
-
-### Windows PowerShell
-
-```powershell
-cd "C:\Users\DELL\Desktop\MartinGit\edgar"
-powershell -ExecutionPolicy Bypass -File .\run_validation.ps1
-```
-
-This runs:
-
-- `python -m py_compile` on the app, both cache builders, and the test suite
-- `python -m unittest discover -s tests -p "test_*.py" -v`
-
-
-
-
-
-
-
-
-
-
+Para usar solo una versión local, asigna a `EDGAR_SNAPSHOT_ROOT` la carpeta que contiene su `current.json` y el subdirectorio de versión. La carga completa opcional se genera con `python build_annual_snapshot.py`. Las pruebas normales usan muestras reducidas. Con un contacto configurado, `PYTHONPATH=. .venv/bin/python tests/verify_sec_filings.py` contrasta una muestra con informes originales en Inline XBRL.

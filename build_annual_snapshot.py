@@ -13,14 +13,23 @@ from pathlib import Path
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
+import requests
 
-from annual_data import ACCOUNTS, CATALOG_VERSION, FIELDS, extract_annual, missing_rows
-from annual_sources import DEFAULT_ROOT, TICKERS, get_json, history, issuer_catalog, valid_contact
-from build_sec_sic_cache import download_file
+from annual_data import ACCOUNTS, CATALOG_VERSION, FIELDS, PERIODS, extract_statements, missing_rows
+from annual_sources import DEFAULT_ROOT, TICKERS, get_json, history, issuer_catalog, issuer_history, valid_contact
 
 BULK = "https://www.sec.gov/Archives/edgar/daily-index/xbrl/companyfacts.zip"
 SUBS = "https://www.sec.gov/Archives/edgar/daily-index/bulkdata/submissions.zip"
 SCHEMA = pa.schema([(k, pa.int32() if k == "fiscal_year" else pa.string()) for k in FIELDS])
+
+
+def download_file(url, contact, target):
+    agent = contact if " " in contact else f"EDGAR Explorer ({contact})"
+    with requests.get(url, headers={"User-Agent": agent}, timeout=120, stream=True) as response:
+        response.raise_for_status()
+        with open(target, "wb") as output:
+            for chunk in response.iter_content(1024 * 1024):
+                output.write(chunk)
 
 
 def content_hash(path):
@@ -51,15 +60,16 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of):
                         raise ValueError(f"Submissions incompatible para CIK {cik}")
                 else:
                     sub = {}
-                metadata.append({"cik_str": cik, "sic": sub.get("sic"), "sicDescription": sub.get("sicDescription")})
+                metadata.append({"cik_str": cik, "sic": sub.get("sic"), "sicDescription": sub.get("sicDescription"),
+                                 **issuer_history(sub, as_of)})
                 if not sub:
-                    rows = missing_rows(cik, years, ACCOUNTS, as_of, "sin_submissions")
+                    rows = missing_rows(cik, years, ACCOUNTS, as_of, "sin_submissions", PERIODS)
                 elif name not in facts_zip.NameToInfo:
-                    rows = missing_rows(cik, years, ACCOUNTS, as_of, "sin_companyfacts")
+                    rows = missing_rows(cik, years, ACCOUNTS, as_of, "sin_companyfacts", PERIODS)
                 else:
                     facts = json.loads(facts_zip.read(name))
                     filings = history(sub["filings"], first, lambda page: json.loads(subs_zip.read(page)))
-                    rows = extract_annual(cik, facts, filings, years, ACCOUNTS, as_of)
+                    rows = extract_statements(cik, facts, filings, years, ACCOUNTS, as_of)
                 statuses.update(row["status"] for row in rows)
                 if i % 1000 == 0:
                     print(f"{i:,} / {len(ciks):,} emisores procesados", flush=True)
@@ -75,8 +85,8 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of):
         manifest = {
             "version": version, "catalog_version": CATALOG_VERSION, "as_of": as_of,
             "built_at": datetime.now(timezone.utc).isoformat(), "first_year": first, "last_year": last,
-            "issuers": len(ciks), "observed": statuses["observado"], "statuses": dict(statuses),
-            "expected": len(ciks) * len(years) * len(ACCOUNTS),
+            "periods": PERIODS, "issuers": len(ciks), "observed": statuses["observado"], "statuses": dict(statuses),
+            "expected": len(ciks) * len(years) * len(ACCOUNTS) * len(PERIODS),
             "sources_sha256": {k: content_hash(p) for k, p in
                                [("companyfacts", facts_path), ("submissions", subs_path), ("tickers", ticker_path)]},
         }

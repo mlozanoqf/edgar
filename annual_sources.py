@@ -1,4 +1,4 @@
-"""Adapters for the SEC API and immutable annual Parquet snapshots."""
+"""Adapters for the SEC API and immutable financial Parquet snapshots."""
 import hashlib
 import json
 import re
@@ -10,13 +10,12 @@ import duckdb
 import pandas as pd
 import requests
 
-from annual_data import CATALOG_VERSION, annual_filings, extract_annual, missing_rows
+from annual_data import CATALOG_VERSION, extract_statements, missing_rows, statement_filings
 
 TICKERS = "https://www.sec.gov/files/company_tickers.json"
 SUBMISSIONS = "https://data.sec.gov/submissions/"
 COMPANYFACTS = "https://data.sec.gov/api/xbrl/companyfacts/"
 DEFAULT_ROOT = Path(__file__).resolve().parent / ".annual_data"
-SIC_PATH = Path(__file__).with_name("sec_sic_lookup.csv")
 SEC_REQUEST_LOCK = threading.Lock()
 _last_request = 0.0
 
@@ -59,46 +58,67 @@ def issuer_catalog(tickers, sic):
     return issuers.sort_values("ticker").reset_index(drop=True)
 
 
-def live_catalog(contact):
-    sic = pd.read_csv(SIC_PATH, usecols=["cik_str", "sic", "sicDescription"])
-    return issuer_catalog(get_json(TICKERS, contact), sic)
+def live_catalog(contact, folder=None):
+    # A locally installed dataset supplies the classification for whole-sector queries.
+    tickers = get_json(TICKERS, contact)
+    if folder:
+        sic = pd.read_parquet(folder / "issuers.parquet", columns=["cik", "sic", "sicDescription"])
+        sic["cik_str"] = sic.pop("cik").astype(int)
+    else:
+        sic = pd.DataFrame(columns=["cik_str", "sic", "sicDescription"])
+    return issuer_catalog(tickers, sic)
+
+
+def issuer_history(sub, as_of):
+    """Bounds of the SEC index, never a proxy for legal incorporation or an IPO."""
+    info = sub.get("filings", {})
+    recent = info.get("recent", {})
+    dates = list(recent.get("filingDate", []))
+    dates.extend(page.get("filingFrom") for page in info.get("files", []))
+    first = min((d for d in dates if d and d <= as_of), default=None)
+    foreign = {form for form, filed in zip(recent.get("form", []), recent.get("filingDate", []))
+               if form in ("20-F", "40-F") and filed <= as_of}
+    return {"first_sec_filing": first, "foreign_forms": ", ".join(sorted(foreign)) or None}
 
 
 def history(filing_data, first_year, load_page):
     # Include the previous fiscal closing date, including January year ends.
-    filings = list(annual_filings(filing_data["recent"]))
+    filings = list(statement_filings(filing_data["recent"]))
     for page in filing_data["files"]:
         if page.get("filingTo", "9999") < f"{first_year-2:04d}-01-01":
             continue
         name = page["name"]
         if not re.fullmatch(r"CIK\d{10}-submissions-\d+\.json", name):
             raise ValueError("Nombre de archivo histórico SEC inesperado")
-        filings.extend(annual_filings(load_page(name)))
+        filings.extend(statement_filings(load_page(name)))
     return filings
 
 
-def live_rows(cik, years, accounts, as_of, contact, load=get_json):
+def live_rows(cik, years, accounts, as_of, contact, load=get_json, periods=("FY",)):
     try:
         try:
             sub = load(f"{SUBMISSIONS}CIK{cik}.json", contact)
         except requests.HTTPError as exc:
             if exc.response.status_code == 404:
-                return missing_rows(cik, years, accounts, as_of, "sin_submissions")
+                return missing_rows(cik, years, accounts, as_of, "sin_submissions", periods)
             raise
         if int(sub["cik"]) != int(cik):
             raise ValueError("CIK inconsistente en Submissions")
+        metadata = issuer_history(sub, as_of)
+        metadata.update(sic=sub.get("sic"), sicDescription=sub.get("sicDescription"))
         filings = history(sub["filings"], min(years), lambda name: load(SUBMISSIONS + name, contact))
         try:
             facts = load(f"{COMPANYFACTS}CIK{cik}.json", contact)
         except requests.HTTPError as exc:
             if exc.response.status_code == 404:
-                return missing_rows(cik, years, accounts, as_of, "sin_companyfacts")
+                return [row | metadata for row in missing_rows(cik, years, accounts, as_of, "sin_companyfacts", periods)]
             raise
-        rows = extract_annual(cik, facts, filings, years, accounts, as_of)
+        rows = extract_statements(cik, facts, filings, years, accounts, as_of, periods)
         # Fingerprint the exact facts and filing index used by this live query.
         digest = hashlib.sha256(json.dumps([facts, sorted(filings)], sort_keys=True,
                                            separators=(",", ":")).encode()).hexdigest()
         for row in rows:
+            row.update(metadata)
             row["source_sha256"] = digest
         return rows
     except requests.HTTPError as exc:
@@ -107,7 +127,7 @@ def live_rows(cik, years, accounts, as_of, contact, load=get_json):
         reason = "error_consulta_red"
     except (ValueError, TypeError, KeyError):
         reason = "respuesta_sec_invalida"
-    return missing_rows(cik, years, accounts, as_of, reason)
+    return missing_rows(cik, years, accounts, as_of, reason, periods)
 
 
 def current_snapshot(root):
@@ -127,11 +147,23 @@ def current_snapshot(root):
     return folder, info
 
 
-def snapshot_rows(folder, ciks, years, accounts):
+def snapshot_rows(folder, ciks, years, accounts, periods=("FY",)):
     with duckdb.connect() as db:
         return db.execute("""
             SELECT * FROM read_parquet(?)
             WHERE cik IN (SELECT unnest(?)) AND fiscal_year IN (SELECT unnest(?))
               AND account IN (SELECT unnest(?))
-            ORDER BY cik, fiscal_year, account
-        """, [str(folder / "annual.parquet"), list(ciks), list(years), list(accounts)]).df()
+              AND period IN (SELECT unnest(?))
+            ORDER BY cik, fiscal_year, period, account
+        """, [str(folder / "annual.parquet"), list(ciks), list(years), list(accounts), list(periods)]).df()
+
+def snapshot_coverage(folder, ciks, years, periods, allow_calculated):
+    with duckdb.connect() as db:
+        return db.execute("""
+            SELECT account, count(*) AS available, count(DISTINCT cik) AS issuers
+            FROM read_parquet(?)
+            WHERE cik IN (SELECT unnest(?)) AND fiscal_year IN (SELECT unnest(?))
+              AND period IN (SELECT unnest(?))
+              AND (status = 'observado' OR (? AND status = 'calculado_q4'))
+            GROUP BY account
+        """, [str(folder / "annual.parquet"), list(ciks), list(years), list(periods), allow_calculated]).df()

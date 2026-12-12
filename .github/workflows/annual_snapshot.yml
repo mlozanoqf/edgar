@@ -1,12 +1,13 @@
-name: Annual SEC dataset
+name: Estados financieros SEC
 on:
   workflow_dispatch:
   schedule:
-    - cron: '0 7 3 * *'
+    - cron: '0 8 3 * *'
 permissions:
-  contents: read
+  contents: write
+concurrency: sec-statements
 jobs:
-  build:
+  publish:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -18,8 +19,11 @@ jobs:
       - run: python build_annual_snapshot.py --root annual-snapshot
         env:
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
-      - uses: actions/upload-artifact@v4
-        with:
-          name: annual-snapshot
-          path: annual-snapshot/
-          retention-days: 45
+      - name: Publicar versión completa
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python snapshot_release.py annual-snapshot)
+          gh release create "sec-$version" current.json statements-usgaap-*.zip \
+            --target "$GITHUB_SHA" --title "Estados financieros SEC · $(date -u +%F)" \
+            --notes "Datos en USD de balance general y estado de resultados. Incluye el catálogo SIC de Submissions." --latest

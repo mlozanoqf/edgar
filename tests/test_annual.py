@@ -93,7 +93,7 @@ class AnnualTests(unittest.TestCase):
         previous = {k: v[1:] for k, v in self.block.items()}
         self.sub["filings"]["recent"] = {k: v[:1] for k, v in self.block.items()}
         page = "CIK0000320193-submissions-001.json"
-        self.sub["filings"]["files"] = [{"name": page, "filingTo": "2024-12-01"}]
+        self.sub["filings"]["files"] = [{"name": page, "filingFrom": "2023-11-03", "filingTo": "2024-12-01"}]
 
         def load(url, contact):
             if url.endswith(page):
@@ -115,6 +115,10 @@ class AnnualTests(unittest.TestCase):
             folder, _ = current_snapshot(root)
             stored = snapshot_rows(folder, ["0000320193"], [2025], ["revenue"])
             self.assertEqual(len(live[0].pop("source_sha256")), 64)
+            self.assertEqual(live[0].pop("first_sec_filing"), "2023-11-03")
+            self.assertIsNone(live[0].pop("foreign_forms"))
+            self.assertEqual(live[0].pop("sic"), "3571")
+            self.assertEqual(live[0].pop("sicDescription"), "Electronic Computers")
             self.assertEqual(stored.to_dict("records"), live)
             self.assertEqual(info["issuers"], 1)
             with zipfile.ZipFile(facts, "w") as z:
