@@ -5,7 +5,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import pandas as pd
 
-from annual_data import ACCOUNTS
+from annual_data import ACCOUNTS, REVENUE_BASES
 
 SCALES = {"USD": 1, "Miles de USD": 1_000, "Millones de USD": 1_000_000}
 KEYS = ["cik", "fiscal_year", "period", "account"]
@@ -78,7 +78,7 @@ def account_coverage(coverage, total):
     tag = counts.at["revenue", "single_tag"]
     alias = None
     if total and pd.notna(tag) and counts.at["revenue", "available"] == total:
-        for key in ("contract_revenue", "revenues_total", "net_sales"):
+        for key in ("contract_revenue", "revenues_total", "net_sales", "contract_revenue_incl_tax"):
             if (ACCOUNTS[key][2] == (tag,) and counts.at[key, "available"] == total
                     and pd.notna(counts.at[key, "single_tag"]) and counts.at[key, "single_tag"] == tag
                     and counts.at[key, "calculated"] == counts.at["revenue", "calculated"]):
@@ -122,6 +122,7 @@ def table_for(frame, accounts, scale):
 def csv_for(frame, header=True):
     export = frame.copy()
     export["cuenta"] = export.account.map({a: spec[0] for a, spec in ACCOUNTS.items()})
+    export["definicion_ingresos"] = export.tag.map(REVENUE_BASES)
     export["motivo"] = export.status.map(status_label)
     export["etiquetas_buscadas"] = export.account.map({a: " | ".join(spec[2]) for a, spec in ACCOUNTS.items()})
     first = ["ticker", "cik", "company", "fiscal_year", "period", "cuenta", "value", "unit", "motivo"]

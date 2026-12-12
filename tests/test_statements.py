@@ -4,13 +4,14 @@ from pathlib import Path
 import tempfile
 import unittest
 import zipfile
+from copy import deepcopy
 
 import pandas as pd
 
 from annual_data import ACCOUNTS, PERIODS, QUARTERS, extract_statements, statement_filings
 from annual_sources import current_snapshot, snapshot_coverage
 from financial_query import apply_policy, csv_for, display_value, reconciliations, select_periods, zipped_csv
-from snapshot_release import BUNDLE, install, package
+from snapshot_release import BUNDLE, audit_statements, install, package
 from build_annual_snapshot import build
 
 
@@ -25,6 +26,63 @@ def sample(ticker, accounts, years=(2025,), cutoff="2026-12-10"):
 
 
 class StatementTests(unittest.TestCase):
+    def test_publication_rejects_a_bad_residual_anywhere_in_the_grid(self):
+        rows = pd.concat([sample("AAPL", ["revenue"]), sample("AMZN", ["revenue"])])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            rows.to_parquet(path / "annual.parquet", index=False)
+            self.assertTrue(audit_statements(path))
+            rows.loc[rows.ticker.eq("AMZN") & rows.period.eq("Q4"), "value"] = "0"
+            rows.to_parquet(path / "annual.parquet", index=False)
+            with self.assertRaises(ValueError):
+                audit_statements(path)
+
+    def test_toll_brothers_recovers_only_a_corroborated_q1_and_keeps_original_fp(self):
+        raw = sample("TOL", ["revenue", "net_sales", "net_income", "assets"], years=(2021,))
+        sales = raw[raw.account.eq("revenue")].set_index("period")
+        self.assertEqual(sales.loc[list(QUARTERS), "value"].tolist(),
+                         ["1563376000", "1930124000", "2255481000", "3041380000"])
+        self.assertTrue(sales.tag.eq("RevenueFromContractWithCustomerIncludingAssessedTax").all())
+        self.assertEqual(sales.at["Q1", "reported_fp"], "FY")
+        self.assertEqual(sales.at["Q1", "form"], "10-Q")
+        self.assertEqual(sales.at["Q2", "start"], "2021-02-01")
+        self.assertEqual(sales.at["FY", "form"], "10-K")
+        self.assertEqual(sales.at["FY", "value"], "8790361000")
+        self.assertEqual(sales.at["Q4", "status"], "calculado_q4")
+        for q in ("Q1", "Q2"):
+            self.assertIn(sales.at["Q2", "accession"], sales.at[q, "period_evidence"])
+        self.assertTrue(raw[raw.account.eq("net_sales")].value.isna().all())
+        self.assertTrue(raw[raw.account.eq("assets")].value.notna().all())
+        self.assertTrue(reconciliations(raw[raw.account.eq("revenue")]).diferencia_usd.eq("0").all())
+        early = sample("TOL", ["revenue", "assets"], years=(2021,), cutoff="2021-04-01")
+        self.assertTrue(early[early.period.eq("Q1")].value.isna().all())
+
+    def test_disputed_period_with_inconsistent_amounts_is_not_recovered(self):
+        item = deepcopy(SAMPLES["TOL"])
+        facts = item["companyfacts"]
+        for concept in facts["facts"]["us-gaap"].values():
+            for fact in concept["units"]["USD"]:
+                if fact.get("start") == "2020-11-01" and fact["end"] == "2021-04-30":
+                    fact["val"] += 1
+        rows = extract_statements(794170, facts, statement_filings(item["recent"]), [2021],
+                                  ["revenue", "assets"], "2026-12-10", ("Q1",))
+        self.assertTrue(all(row["value"] is None for row in rows))
+
+    def test_different_tax_bases_do_not_override_each_other(self):
+        case = deepcopy(SAMPLES["TOL"])
+        facts = case["companyfacts"]
+        tags = facts["facts"]["us-gaap"]
+        pair = deepcopy(tags["RevenueFromContractWithCustomerIncludingAssessedTax"])
+        for fact in pair["units"]["USD"]:
+            fact["val"] -= 1
+        tags["RevenueFromContractWithCustomerExcludingAssessedTax"] = pair
+        combined, before, after = extract_statements(
+            794170, facts, statement_filings(case["recent"]), [2021],
+            ["revenue", "contract_revenue", "contract_revenue_incl_tax"], "2026-12-10", ("FY",))
+        self.assertEqual(combined["status"], "valor_ambiguo")
+        self.assertIsNone(combined["value"])
+        self.assertEqual((before["value"], after["value"]), ("8790360999", "8790361000"))
+
     def test_industry_export_matches_uncompressed_csv_including_gaps(self):
         raw = pd.concat([sample(t, ["assets", "liabilities", "revenue"]) for t in ("JPM", "TSN", "WMT")])
         data = select_periods(apply_policy(raw, False), QUARTERS).assign(company="Test")

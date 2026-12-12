@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import zipfile
 
+import duckdb
 import pyarrow.parquet as pq
 import requests
 
@@ -38,9 +39,44 @@ def validate(folder, info):
                 raise ValueError(f"Versión incompleta en {file}.")
 
 
+def audit_statements(folder):
+    """Check every issuer before publication, without adding work to app startup."""
+    with duckdb.connect(config={"threads": 2}) as db:
+        db.read_parquet(str(folder / "annual.parquet")).create_view("statements")
+        errors = db.execute("""
+            SELECT count(*) FROM statements WHERE
+                (value IS NOT NULL) <> (status IN ('observado', 'calculado_q4'))
+                OR (value IS NOT NULL AND
+                    (unit IS DISTINCT FROM 'USD' OR tag IS NULL OR accession IS NULL OR "end" IS NULL))
+                OR (form LIKE '10-Q%' AND reported_fp = 'FY' AND
+                    (period <> 'Q1' OR period_evidence IS NULL))
+                OR (status = 'calculado_q4' AND (
+                    period <> 'Q4' OR annual_value IS NULL OR ytd_value IS NULL
+                    OR ytd_accession IS NULL OR ytd_accession = accession
+                    OR CAST(ytd_end AS DATE) + 1 IS DISTINCT FROM CAST("start" AS DATE)
+                    OR CAST(annual_value AS DECIMAL(38, 8)) - CAST(ytd_value AS DECIMAL(38, 8))
+                       IS DISTINCT FROM CAST(value AS DECIMAL(38, 8))))
+        """).fetchone()[0]
+        if errors:
+            raise ValueError(f"Se encontraron {errors} importes incompatibles con su fuente o periodo.")
+        return db.execute("""
+            SELECT coalesce(tag, 'Sin importe'), status, count(DISTINCT cik), count(*)
+            FROM statements WHERE account = 'revenue' AND period IN ('Q1','Q2','Q3','Q4')
+            GROUP BY 1, 2 ORDER BY 1, 2
+        """).fetchall()
+
+
 def package(root, destination):
     folder, info = current_snapshot(root)
     validate(folder, info)
+    coverage = audit_statements(folder)
+    summary = os.getenv("GITHUB_STEP_SUMMARY")
+    if summary:
+        with Path(summary).open("a", encoding="utf-8") as output:
+            output.write("### Ingresos trimestrales por etiqueta SEC\n\n")
+            output.write("| Etiqueta | Estado | Emisores | Filas |\n|---|---|---:|---:|\n")
+            for tag, status, issuers, rows in coverage:
+                output.write(f"| {tag} | {status} | {issuers:,} | {rows:,} |\n")
     bundle = destination / BUNDLE
     with zipfile.ZipFile(bundle, "w") as archive:
         for name in FILES:

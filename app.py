@@ -10,7 +10,7 @@ import pyarrow as pa
 import streamlit as st
 from streamlit.errors import StreamlitSecretNotFoundError
 
-from annual_data import ACCOUNTS, BASIC, CUMULATIVE, FIELDS, PERIODS, QUARTERS
+from annual_data import ACCOUNTS, BASIC, FIELDS, PERIODS, QUARTERS, REVENUE_BASES
 from annual_sources import (
     DEFAULT_ROOT, current_snapshot, get_json, live_catalog, live_rows,
     snapshot_batches, snapshot_coverage, snapshot_rows, valid_contact,
@@ -93,15 +93,8 @@ def choose_periods(first, last):
         start = int(st.query_params["desde"])
     start_year = left.selectbox("Desde", years, index=years.index(start))
     end_year = right.selectbox("Hasta", years, index=years.index(end))
-    periods, cumulative = ("FY",), False
-    if frequency == "Trimestral":
-        with st.expander("Ajustar trimestres"):
-            selected = st.multiselect("Trimestres fiscales", QUARTERS, default=QUARTERS,
-                                      format_func=lambda p: p.replace("Q", "T"))
-            cumulative = st.checkbox("Resultados acumulados desde el inicio del ejercicio")
-            bases = CUMULATIVE if cumulative else QUARTERS
-            periods = tuple(p for q, p in zip(QUARTERS, bases) if q in selected)
-    return tuple(range(start_year, end_year + 1)), periods, cumulative
+    periods = QUARTERS if frequency == "Trimestral" else ("FY",)
+    return tuple(range(start_year, end_year + 1)), periods
 
 
 def read_live(selected, years, contact, cutoff):
@@ -181,14 +174,23 @@ def account_pickers(coverage, total):
             with st.expander(f"Otras cuentas ({len(extra)})" + (f" · {other} en la selección" if other else "")):
                 for key in extra:
                     account_row(key)
-    if alias:
-        st.caption(f"«Ingresos» y «{ACCOUNTS[alias][0]}» comparten la misma etiqueta en toda la consulta. Se incluyen una sola vez.")
+    revenue_tag = counts.at["revenue", "single_tag"]
+    if any(counts.at[a, "available"] > counts.at["revenue", "available"]
+           for a in ("revenues_total", "net_sales", "contract_revenue", "contract_revenue_incl_tax")):
+        st.caption("Hay periodos con varias definiciones de ingresos. En «Otras cuentas» puedes ver las cifras por separado. Un espacio vacío no equivale a ventas de cero.")
+    elif counts.at["revenue", "available"]:
+        if pd.isna(revenue_tag):
+            st.caption("Las definiciones de ingresos varían en esta consulta. Revisa la etiqueta de cada importe en Fuentes o en el CSV.")
+        elif revenue_tag in REVENUE_BASES:
+            description = REVENUE_BASES[revenue_tag]
+            st.caption(f"Ingresos según la etiqueta del emisor · {description}")
     return chosen
 
 
 def show_evidence(data):
     detail = data.copy()
     detail["cuenta"] = detail.account.map({k: v[0] for k, v in ACCOUNTS.items()})
+    detail["definicion_ingresos"] = detail.tag.map(REVENUE_BASES)
     detail["periodo"] = period_label(detail)
     detail["motivo"] = detail.status.map(status_label)
     detail["edgar"] = "https://www.sec.gov/edgar/browse/?CIK=" + detail.cik
@@ -211,8 +213,8 @@ def industry_download(full_export, name):
                                mime="application/zip", type="primary", on_click="ignore")
 
 
-def show_results(frame, accounts, periods, cumulative, years, full_export=None):
-    data = select_periods(frame, periods, cumulative)
+def show_results(frame, accounts, periods, years, full_export=None):
+    data = select_periods(frame, periods)
     if data.duplicated(KEYS).any():
         st.error("Hay más de una observación para la misma empresa, periodo y cuenta.")
         return
@@ -222,7 +224,7 @@ def show_results(frame, accounts, periods, cumulative, years, full_export=None):
     left, right = st.columns([2, 1], vertical_alignment="center")
     count = f"{len(accounts)} cuentas" if len(accounts) > 1 else "1 cuenta"
     left.write(f"**{count}** · {direct:,} reportados · {derived.sum():,} calculados · {missing.sum():,} faltantes")
-    kind = "anual" if periods == ("FY",) and not cumulative else "acumulado" if cumulative else "trimestral"
+    kind = "anual" if periods == ("FY",) else "trimestral"
     name = f"edgar_{kind}_{years[0]}_{years[-1]}"
     if full_export:
         with right:
@@ -261,9 +263,14 @@ def show_results(frame, accounts, periods, cumulative, years, full_export=None):
     elif mode == "Fuentes":
         st.caption("Valores en USD. Company Facts agrupa conceptos estándar a nivel del emisor y omite el identificador XML del contexto.")
         detail = show_evidence(data)
-        st.dataframe(detail[["ticker", "periodo", "cuenta", "value", "motivo", "start", "end", "filed", "tag",
+        if detail.period_evidence.notna().any():
+            st.caption("Hay un 10-Q con etiqueta anual. La columna «Verificación del periodo» identifica los informes que confirman el trimestre.")
+        st.dataframe(detail[["ticker", "periodo", "cuenta", "value", "motivo", "definicion_ingresos", "start", "end",
+                             "filed", "tag", "reported_fp", "period_evidence",
                              "filing_url", "ytd_filing_url"]], hide_index=True,
-                     column_config={"filing_url": st.column_config.LinkColumn("Informe", display_text="Ver"),
+                     column_config={"definicion_ingresos": "Definición de ingresos", "reported_fp": "Periodo declarado",
+                                    "period_evidence": "Verificación del periodo",
+                                    "filing_url": st.column_config.LinkColumn("Informe", display_text="Ver"),
                                     "ytd_filing_url": st.column_config.LinkColumn("9 meses", display_text="Ver")})
     else:
         note = "Millones de USD en pantalla · CSV en USD sin escalar"
@@ -333,7 +340,7 @@ def render_explorer():
             cutoff = info["as_of"]
             first, last = info["first_year"], info["last_year"]
         selected = pick_issuers(issuers, mode, not use_live)
-        years, periods, cumulative = choose_periods(first, last)
+        years, periods = choose_periods(first, last)
         if use_live and not selected.empty and years and periods:
             live = read_live(selected, years, contact, cutoff)
 
@@ -348,7 +355,7 @@ def render_explorer():
     span = str(years[0]) if len(years) == 1 else f"{years[0]}–{years[-1]}"
     issuers_caption = selected.ticker.iloc[0] if len(ciks) == 1 else f"{len(ciks):,} empresas"
     source = "API de la SEC" if use_live else "Carga mensual SEC"
-    basis = "Anual" if periods == ("FY",) and not cumulative else "Acumulado" if cumulative else "Trimestral"
+    basis = "Anual" if periods == ("FY",) else "Trimestres individuales"
     st.caption(f"{issuers_caption} · {span} · {basis} · {source} al {cutoff} · US GAAP en USD")
     if use_live:
         live = apply_policy(live)
@@ -380,7 +387,7 @@ def render_explorer():
                             & live.period.isin(periods)].copy() for i in range(0, len(ciks), page_size))
         else:
             batches = snapshot_batches(folder, ciks, years, accounts, periods)
-        export = (select_periods(prepare(rows), periods, cumulative) for rows in batches)
+        export = (select_periods(prepare(rows), periods) for rows in batches)
         return zipped_csv(export, filename, total * len(accounts))
 
     page_size = max(1, 30000 // (len(years) * len(query_periods) * len(accounts)))
@@ -399,7 +406,7 @@ def render_explorer():
     if len(frame) != len(shown) * len(years) * len(query_periods) * len(accounts):
         st.error("La consulta devolvió una cuadrícula incompleta. Revisa la fuente seleccionada.")
         return
-    show_results(frame, accounts, periods, cumulative, years, full_export if paged else None)
+    show_results(frame, accounts, periods, years, full_export if paged else None)
 
 
 if __name__ == "__main__":

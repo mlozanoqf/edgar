@@ -4,7 +4,13 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
 
-CATALOG_VERSION = "statements-usgaap-4"
+CATALOG_VERSION = "statements-usgaap-5"
+REVENUE_BASES = {
+    "RevenueFromContractWithCustomerExcludingAssessedTax": "Ingresos de contratos sin impuestos cobrados",
+    "Revenues": "Ingresos totales · Revenues",
+    "SalesRevenueNet": "Ventas netas · SalesRevenueNet",
+    "RevenueFromContractWithCustomerIncludingAssessedTax": "Ingresos de contratos con impuestos aplicables",
+}
 # No fallback to broader totals (e.g. cash including restricted cash or debt plus leases).
 ACCOUNTS = {
     "assets": ("Activos totales", "instant", ("Assets",)),
@@ -22,11 +28,13 @@ ACCOUNTS = {
     "retained_earnings": ("Utilidades retenidas o déficit", "instant", ("RetainedEarningsAccumulatedDeficit",)),
     "total_equity": ("Capital con participación no controladora", "instant",
                      ("StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",)),
-    "revenue": ("Ingresos", "duration", ("RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues", "SalesRevenueNet")),
-    "revenues_total": ("Ingresos totales · Revenues", "duration", ("Revenues",)),
-    "contract_revenue": ("Ingresos de contratos sin impuestos cobrados", "duration",
-                         ("RevenueFromContractWithCustomerExcludingAssessedTax",)),
-    "net_sales": ("Ventas netas · SalesRevenueNet", "duration", ("SalesRevenueNet",)),
+    "revenue": ("Ingresos", "duration", tuple(REVENUE_BASES)),
+    **{key: (REVENUE_BASES[tag], "duration", (tag,)) for key, tag in (
+        ("revenues_total", "Revenues"),
+        ("contract_revenue", "RevenueFromContractWithCustomerExcludingAssessedTax"),
+        ("net_sales", "SalesRevenueNet"),
+        ("contract_revenue_incl_tax", "RevenueFromContractWithCustomerIncludingAssessedTax"),
+    )},
     "cost_of_revenue": ("Costo de ingresos", "duration", ("CostOfRevenue",)),
     "gross_profit": ("Utilidad bruta", "duration", ("GrossProfit",)),
     "operating_expenses": ("Gastos operativos", "duration", ("OperatingExpenses",)),
@@ -50,7 +58,7 @@ FORMS = {"10-K", "10-K/A", "10-Q", "10-Q/A"}
 FIELDS = ("cik", "fiscal_year", "period", "account", "value", "unit", "status", "start", "end",
           "form", "filed", "accession", "filing_url", "taxonomy", "tag", "context_ref",
           "as_of", "catalog_version", "reported_units", "annual_value", "ytd_value", "ytd_start",
-          "ytd_end", "ytd_accession", "ytd_filed", "ytd_filing_url")
+          "ytd_end", "ytd_accession", "ytd_filed", "ytd_filing_url", "reported_fp", "period_evidence")
 
 
 def statement_filings(block):
@@ -82,6 +90,7 @@ class Report:
     end: str
     filed: str
     entries: dict
+    period_evidence: str | None = None
 
 
 def filing_url(cik, accession):
@@ -105,7 +114,7 @@ def fiscal_reports(facts, filings, as_of):
                     if fact.get("form") != report.form or fact.get("segment") or fact.get("val") is None:
                         continue
                     period = fact.get("fp")
-                    allowed = ("FY",) if report.form.startswith("10-K") else ("Q1", "Q2", "Q3")
+                    allowed = ("FY",) if report.form.startswith("10-K") else ("Q1", "Q2", "Q3", "FY")
                     if period not in allowed or fact.get("fy") is None:
                         continue
                     focus[report.accession].add((int(fact["fy"]), period))
@@ -118,10 +127,21 @@ def fiscal_reports(facts, filings, as_of):
             by_close[report.form[:4], report.end].append(report)
 
     by_period = defaultdict(list)
+    disputed = defaultdict(list)
     errors = {}
     for (form, end), group in by_close.items():
         originals = [r for r in group if r.form == form]
         keys = set().union(*(focus[r.accession] for r in group))
+        # A 10-Q tagged FY is never an annual report. Keep it apart until the
+        # neighboring filings establish the exact boundaries of the quarter.
+        if form == "10-Q" and any(fp == "FY" for _, fp in keys):
+            if len(keys) == 1 and len(group) == 1 and len(originals) == 1:
+                disputed[next(iter(keys))[0]].append(originals[0])
+            else:
+                for key in keys:
+                    if key[1] != "FY":
+                        errors[key] = "ejercicio_ambiguo"
+            continue
         if not originals or len(keys) != 1:
             for key in keys:
                 errors[key] = "ejercicio_ambiguo"
@@ -139,7 +159,48 @@ def fiscal_reports(facts, filings, as_of):
             calendar[key] = group[0]
         else:
             errors[key] = "ejercicio_ambiguo"
+    for year, candidates in disputed.items():
+        key = (year, "Q1")
+        if key in calendar or key in errors or len(candidates) != 1:
+            continue
+        candidate = candidates[0]
+        if confirm_first_quarter(calendar, year, candidate, reports.values()):
+            calendar[key] = candidate
     return calendar, errors
+
+
+def confirm_first_quarter(calendar, year, candidate, reports):
+    """Resolve an FY-coded 10-Q only with independent period evidence available by the cutoff."""
+    previous = calendar.get((year - 1, "FY"))
+    second = calendar.get((year, "Q2"))
+    if not previous or not second or previous.form != "10-K" or second.form != "10-Q":
+        return False
+    if not (previous.end < candidate.end < second.end and previous.filed < candidate.filed < second.filed):
+        return False
+    if any(previous.end < r.end < second.end and r is not candidate for r in reports):
+        return False
+    start = period_start(calendar, year, "Q1", candidate.end)
+    if not start or start != period_start(calendar, year, "H1", second.end):
+        return False
+    next_start = period_start({(year, "Q1"): candidate}, year, "Q2", second.end)
+    if not next_start:
+        return False
+    # The same monetary concept must identify Q1, the standalone Q2 and
+    # the first half in this issuer's own USD disclosures. No estimates.
+    for key in ("net_income", "operating_income", "revenue"):
+        first = select_value(candidate, key, start)
+        quarter = select_value(second, key, next_start)
+        half = select_value(second, key, start)
+        if (all(v["status"] == "observado" for v in (first, quarter, half))
+                and first["tag"] == quarter["tag"] == half["tag"]
+                and Decimal(first["value"]) + Decimal(quarter["value"]) == Decimal(half["value"])):
+            candidate.period_evidence = (
+                f"10-Q con fp=FY verificado como T1 por fechas y T1 + T2 = semestre "
+                f"({first['tag']}, USD). 10-K previo {previous.accession}, "
+                f"10-Q T1 {candidate.accession}, 10-Q T2 {second.accession}"
+            )
+            return True
+    return False
 
 
 def period_start(calendar, year, period, end):
@@ -216,11 +277,16 @@ def extract_statements(cik, facts, filings, years, accounts, as_of, periods=PERI
                 continue
             start = period_start(calendar, year, period, report.end)
             url = filing_url(cik, report.accession)
+            evidence = report.period_evidence
+            prior = calendar.get((year, "Q1")) if period == "Q2" else None
             for account in accounts:
                 row = empty_row(cik, year, account, as_of, "cuenta_ausente", period)
                 row.update(end=report.end, form=report.form, filed=report.filed,
-                           accession=report.accession, filing_url=url)
+                           accession=report.accession, filing_url=url,
+                           reported_fp="FY" if evidence else key[1], period_evidence=evidence)
                 duration = ACCOUNTS[account][1] == "duration"
+                if duration and prior and prior.period_evidence:
+                    row["period_evidence"] = prior.period_evidence
                 if duration and not start:
                     row["status"] = "inicio_anual_no_verificado" if period == "FY" else "inicio_trimestral_no_verificado"
                 else:

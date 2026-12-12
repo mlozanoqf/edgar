@@ -20,7 +20,7 @@ SAMPLES = json.loads(Path(__file__).with_name("fixtures").joinpath("statement_pe
 
 
 @contextmanager
-def direct_app(ticker):
+def direct_app(ticker, year="2025"):
     samples = {str(s["companyfacts"]["cik"]).zfill(10): s for s in SAMPLES.values()}
     issuers = pd.DataFrame([dict(cik=str(s["companyfacts"]["cik"]).zfill(10),
                                  ticker=t, company=t, sic=None) for t, s in SAMPLES.items()])
@@ -43,7 +43,7 @@ def direct_app(ticker):
           patch.object(snapshot_release, "refresh", side_effect=AssertionError("Unexpected download")) as fetch):
         os.environ.pop("EDGAR_SNAPSHOT_ROOT", None)
         app = AppTest.from_file(str(Path(__file__).parents[1] / "app.py"), default_timeout=15)
-        app.query_params.update(fuente="sec", ticker=ticker, desde="2025", hasta="2025")
+        app.query_params.update(fuente="sec", ticker=ticker, desde=year, hasta=year)
         app.run()
         app.button[0].click().run()
         yield app
@@ -52,6 +52,22 @@ def direct_app(ticker):
 
 
 class AppTests(unittest.TestCase):
+    def test_toll_brothers_uses_all_four_standalone_quarters(self):
+        with direct_app("TOL", "2021") as app:
+            app.sidebar.radio[1].set_value("Trimestral").run()
+            self.assertFalse(app.exception)
+            self.assertNotIn("Ajustar trimestres", [e.label for e in app.expander])
+            self.assertFalse(app.sidebar.checkbox)
+            data = app.dataframe[0].value
+            self.assertEqual(data["Ingresos"].tolist(), ["1,563.376", "1,930.124", "2,255.481", "3,041.38 *"])
+            self.assertNotIn(ACCOUNTS["contract_revenue_incl_tax"][0], [c.label for c in app.checkbox])
+            app.get("segmented_control")[0].set_value("Fuentes").run()
+            source = app.dataframe[0].value
+            first = source[source.cuenta.eq("Ingresos")].iloc[0]
+            self.assertEqual(first.reported_fp, "FY")
+            self.assertIn("10-Q", first.period_evidence)
+            self.assertEqual(first.definicion_ingresos, ACCOUNTS["contract_revenue_incl_tax"][0])
+
     def test_direct_url_never_requests_a_release(self):
         with direct_app("WMT") as app:
             self.assertFalse(app.exception)
