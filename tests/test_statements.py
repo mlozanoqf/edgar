@@ -68,7 +68,7 @@ class StatementTests(unittest.TestCase):
                                   ["revenue", "assets"], "2026-12-10", ("Q1",))
         self.assertTrue(all(row["value"] is None for row in rows))
 
-    def test_different_tax_bases_do_not_override_each_other(self):
+    def test_revenue_keeps_net_and_tax_inclusive_definitions_separate(self):
         case = deepcopy(SAMPLES["TOL"])
         facts = case["companyfacts"]
         tags = facts["facts"]["us-gaap"]
@@ -79,9 +79,36 @@ class StatementTests(unittest.TestCase):
         combined, before, after = extract_statements(
             794170, facts, statement_filings(case["recent"]), [2021],
             ["revenue", "contract_revenue", "contract_revenue_incl_tax"], "2026-12-10", ("FY",))
-        self.assertEqual(combined["status"], "valor_ambiguo")
-        self.assertIsNone(combined["value"])
+        self.assertEqual(combined["status"], "observado")
+        self.assertEqual((combined["tag"], combined["value"]), (before["tag"], before["value"]))
         self.assertEqual((before["value"], after["value"]), ("8790360999", "8790361000"))
+
+    def test_mislabeled_amendment_requires_original_contexts_and_respects_cutoff(self):
+        case = deepcopy(SAMPLES["TOL"])
+        block = case["recent"]
+        facts = case["companyfacts"]
+        amended = "0000794170-22-000001"
+        for key, value in (("accessionNumber", amended), ("form", "10-Q/A"),
+                           ("reportDate", "2021-07-31"), ("filingDate", "2022-01-02")):
+            block[key].append(value)
+        net = facts["facts"]["us-gaap"]["NetIncomeLoss"]["units"]["USD"]
+        copies = [f | {"accn": amended, "form": "10-Q/A", "fp": "FY", "filed": "2022-01-02", "val": f["val"] - 1000}
+                  for f in net if f["end"] == "2021-07-31"]
+        net.extend(copies)
+
+        def query(cutoff):
+            return extract_statements(794170, facts, statement_filings(block), [2021],
+                                      ["net_income", "revenue"], cutoff, ("Q3",))
+
+        original, _ = query("2021-12-31")
+        corrected, missing = query("2022-01-02")
+        self.assertEqual(corrected["accession"], amended)
+        self.assertEqual(int(corrected["value"]), int(original["value"]) - 1000)
+        self.assertEqual(corrected["reported_fp"], "FY")
+        self.assertIn(original["accession"], corrected["period_evidence"])
+        self.assertIsNone(missing["value"])
+        copies[0]["start"] = "2020-09-01"
+        self.assertIsNone(query("2022-01-02")[0]["value"])
 
     def test_industry_export_matches_uncompressed_csv_including_gaps(self):
         raw = pd.concat([sample(t, ["assets", "liabilities", "revenue"]) for t in ("JPM", "TSN", "WMT")])

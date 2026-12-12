@@ -4,12 +4,13 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
 
-CATALOG_VERSION = "statements-usgaap-5"
+CATALOG_VERSION = "statements-usgaap-6"
+TAX_INCLUSIVE = "RevenueFromContractWithCustomerIncludingAssessedTax"
 REVENUE_BASES = {
     "RevenueFromContractWithCustomerExcludingAssessedTax": "Ingresos de contratos sin impuestos cobrados",
     "Revenues": "Ingresos totales · Revenues",
     "SalesRevenueNet": "Ventas netas · SalesRevenueNet",
-    "RevenueFromContractWithCustomerIncludingAssessedTax": "Ingresos de contratos con impuestos aplicables",
+    TAX_INCLUSIVE: "Ingresos de contratos con impuestos aplicables",
 }
 # No fallback to broader totals (e.g. cash including restricted cash or debt plus leases).
 ACCOUNTS = {
@@ -33,7 +34,7 @@ ACCOUNTS = {
         ("revenues_total", "Revenues"),
         ("contract_revenue", "RevenueFromContractWithCustomerExcludingAssessedTax"),
         ("net_sales", "SalesRevenueNet"),
-        ("contract_revenue_incl_tax", "RevenueFromContractWithCustomerIncludingAssessedTax"),
+        ("contract_revenue_incl_tax", TAX_INCLUSIVE),
     )},
     "cost_of_revenue": ("Costo de ingresos", "duration", ("CostOfRevenue",)),
     "gross_profit": ("Utilidad bruta", "duration", ("GrossProfit",)),
@@ -98,6 +99,35 @@ def filing_url(cik, accession):
     return f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{folder}/{accession}-index.htm"
 
 
+def confirm_amended_period(original, amendment, focus):
+    """Use the original quarter only for an amendment with the same exact duration contexts."""
+    original_keys = focus[original.accession]
+    if len(original_keys) != 1 or amendment.form != "10-Q/A" or original.filed >= amendment.filed:
+        return False
+    year, quarter = next(iter(original_keys))
+    if (quarter not in ("Q1", "Q2", "Q3") or focus[amendment.accession] != {(year, "FY")}
+            or amendment.end != original.end):
+        return False
+    for account in ("net_income", "operating_income", "revenue"):
+        def inputs(report):
+            return {(tag, start) for tag, unit, start, _ in report.entries.get(account, ())
+                    if unit == "USD" and start}
+
+        contexts = inputs(original)
+        if not contexts or contexts != inputs(amendment):
+            continue
+        lengths = {(date.fromisoformat(original.end) - date.fromisoformat(start)).days + 1
+                   for _, start in contexts}
+        required = {"Q1": ("Q1",), "Q2": ("Q2", "H1"), "Q3": ("Q3", "9M")}[quarter]
+        if all(lengths & allowed_lengths(window) for window in required):
+            amendment.period_evidence = (
+                f"10-Q/A con fp=FY. El 10-Q {original.accession} indica {quarter} y tiene el mismo "
+                f"cierre, ejercicio y periodos USD para {account}. Importes solo de la enmienda."
+            )
+            return True
+    return False
+
+
 def fiscal_reports(facts, filings, as_of):
     """Identify one filing per fiscal close, independently of the accounts requested."""
     reports = {a: Report(a, form, end, filed, defaultdict(list)) for a, form, end, filed in filings
@@ -131,6 +161,10 @@ def fiscal_reports(facts, filings, as_of):
     errors = {}
     for (form, end), group in by_close.items():
         originals = [r for r in group if r.form == form]
+        if form == "10-Q" and len(originals) == 1 and len(group) > 1:
+            for report in group:
+                if confirm_amended_period(originals[0], report, focus):
+                    focus[report.accession] = focus[originals[0].accession]
         keys = set().union(*(focus[r.accession] for r in group))
         # A 10-Q tagged FY is never an annual report. Keep it apart until the
         # neighboring filings establish the exact boundaries of the quarter.
@@ -203,6 +237,12 @@ def confirm_first_quarter(calendar, year, candidate, reports):
     return False
 
 
+def allowed_lengths(period):
+    # Calendar year / quarter or 52- and 53-week calendars.
+    return {"FY": {364, 365, 366, 371}, "H1": {181, 182, 183, 184, 189},
+            "9M": {273, 274, 275, 276, 280}}.get(period, {89, 90, 91, 92, 98})
+
+
 def period_start(calendar, year, period, end):
     # Require adjacent fiscal closings, not an inferred start based on duration alone.
     if period in CUMULATIVE:
@@ -213,10 +253,7 @@ def period_start(calendar, year, period, end):
         return None
     close = date.fromisoformat(previous.end)
     days = (date.fromisoformat(end) - close).days
-    # Calendar year / quarter or 52- and 53-week calendars.
-    lengths = {"FY": {364, 365, 366, 371}, "H1": {181, 182, 183, 184, 189},
-               "9M": {273, 274, 275, 276, 280}}.get(period, {89, 90, 91, 92, 98})
-    if days in lengths:
+    if days in allowed_lengths(period):
         return (close + timedelta(days=1)).isoformat()
     return None
 
@@ -230,6 +267,12 @@ def select_value(report, account, start):
     usd = [x for x in matching if x[1] == "USD"]
     if not usd:
         return {"status": "unidad_incompatible", "reported_units": units}
+    if account == "revenue":
+        # The tax-inclusive basis is a separate disclosure. Use it for the
+        # headline only when the filing supplies no total or net-basis USD fact.
+        primary = [x for x in usd if x[0] != TAX_INCLUSIVE]
+        if primary:
+            usd = primary
     if len({Decimal(str(x[3])) for x in usd}) > 1:
         return {"status": "valor_ambiguo", "reported_units": units}
     tags = ACCOUNTS[account][2]
@@ -285,7 +328,7 @@ def extract_statements(cik, facts, filings, years, accounts, as_of, periods=PERI
                            accession=report.accession, filing_url=url,
                            reported_fp="FY" if evidence else key[1], period_evidence=evidence)
                 duration = ACCOUNTS[account][1] == "duration"
-                if duration and prior and prior.period_evidence:
+                if duration and prior and prior.period_evidence and not evidence:
                     row["period_evidence"] = prior.period_evidence
                 if duration and not start:
                     row["status"] = "inicio_anual_no_verificado" if period == "FY" else "inicio_trimestral_no_verificado"
