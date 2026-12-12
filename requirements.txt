@@ -1,5 +1,5 @@
-streamlit>=1.48.0,<2
+streamlit>=1.68.0,<2
 requests>=2.32.0
 pandas>=2.2.0
-duckdb>=1.2,<2
+duckdb>=1.5,<2
 pyarrow>=15

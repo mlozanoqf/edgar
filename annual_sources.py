@@ -105,7 +105,7 @@ def live_rows(cik, years, accounts, as_of, contact, load=get_json, periods=("FY"
         if int(sub["cik"]) != int(cik):
             raise ValueError("CIK inconsistente en Submissions")
         metadata = issuer_history(sub, as_of)
-        metadata.update(sic=sub.get("sic"), sicDescription=sub.get("sicDescription"))
+        metadata.update(sic=str(sub["sic"]) if sub.get("sic") else None, sicDescription=sub.get("sicDescription"))
         filings = history(sub["filings"], min(years), lambda name: load(SUBMISSIONS + name, contact))
         try:
             facts = load(f"{COMPANYFACTS}CIK{cik}.json", contact)
@@ -147,18 +147,26 @@ def current_snapshot(root):
     return folder, info
 
 
-def snapshot_rows(folder, ciks, years, accounts, periods=("FY",)):
-    with duckdb.connect() as db:
-        return db.execute("""
+def snapshot_batches(folder, ciks, years, accounts, periods=("FY",)):
+    # Read the filtered columns in bounded batches, even for all years of an industry.
+    with duckdb.connect(config={"threads": 2, "memory_limit": "192MB"}) as db:
+        rel = db.execute("""
             SELECT * FROM read_parquet(?)
             WHERE cik IN (SELECT unnest(?)) AND fiscal_year IN (SELECT unnest(?))
               AND account IN (SELECT unnest(?))
               AND period IN (SELECT unnest(?))
-            ORDER BY cik, fiscal_year, period, account
-        """, [str(folder / "annual.parquet"), list(ciks), list(years), list(accounts), list(periods)]).df()
+        """, [str(folder / "annual.parquet"), list(ciks), list(years), list(accounts), list(periods)])
+        for batch in rel.to_arrow_reader(16384):
+            yield batch.to_pandas(types_mapper=pd.ArrowDtype)
+
+
+def snapshot_rows(folder, ciks, years, accounts, periods=("FY",)):
+    batches = snapshot_batches(folder, ciks, years, accounts, periods)
+    return pd.concat(batches, ignore_index=True).sort_values(["cik", "fiscal_year", "period", "account"])
+
 
 def snapshot_coverage(folder, ciks, years, periods, allow_calculated):
-    with duckdb.connect() as db:
+    with duckdb.connect(config={"threads": 2, "memory_limit": "192MB"}) as db:
         return db.execute("""
             SELECT account, count(*) AS available, count(DISTINCT cik) AS issuers
             FROM read_parquet(?)

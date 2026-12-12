@@ -9,7 +9,7 @@ import pandas as pd
 
 from annual_data import ACCOUNTS, PERIODS, QUARTERS, extract_statements, statement_filings
 from annual_sources import current_snapshot, snapshot_coverage
-from financial_query import apply_policy, csv_for, display_value, reconciliations, select_periods
+from financial_query import apply_policy, csv_for, display_value, reconciliations, select_periods, zipped_csv
 from snapshot_release import BUNDLE, install, package
 from build_annual_snapshot import build
 
@@ -25,6 +25,16 @@ def sample(ticker, accounts, years=(2025,), cutoff="2026-12-10"):
 
 
 class StatementTests(unittest.TestCase):
+    def test_industry_export_matches_uncompressed_csv_including_gaps(self):
+        raw = pd.concat([sample(t, ["assets", "liabilities", "revenue"]) for t in ("JPM", "TSN", "WMT")])
+        data = select_periods(apply_policy(raw, False), QUARTERS).assign(company="Test")
+        parts = [data.iloc[:3], data.iloc[3:13], data.iloc[13:]]
+        bundle = zipped_csv(parts, "panel.csv", len(data))
+        with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
+            self.assertEqual(archive.read("panel.csv"), csv_for(data))
+        with self.assertRaises(ValueError):
+            zipped_csv(parts[:-1], "panel.csv", len(data))
+
     def test_coverage_tracks_each_issuer_period_and_calculation_policy(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

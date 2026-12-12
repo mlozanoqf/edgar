@@ -1,5 +1,7 @@
 """Query and display rules shared by companies, SIC industries and CSV exports."""
 from decimal import Decimal
+from io import BytesIO
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import pandas as pd
 
@@ -85,13 +87,28 @@ def table_for(frame, accounts, scale):
     return wide.reset_index().rename(columns={"ticker": "Empresa"})
 
 
-def csv_for(frame):
+def csv_for(frame, header=True):
     export = frame.copy()
     export["cuenta"] = export.account.map({a: spec[0] for a, spec in ACCOUNTS.items()})
     export["motivo"] = export.status.map(status_label)
     export["etiquetas_buscadas"] = export.account.map({a: " | ".join(spec[2]) for a, spec in ACCOUNTS.items()})
     first = ["ticker", "cik", "company", "fiscal_year", "period", "cuenta", "value", "unit", "motivo"]
-    return export[first + [c for c in export if c not in first]].to_csv(index=False).encode("utf-8-sig")
+    ordered = export[first + [c for c in export if c not in first]]
+    return ordered.to_csv(index=False, header=header).encode("utf-8-sig" if header else "utf-8")
+
+
+def zipped_csv(batches, name, expected):
+    """Write one header and the complete grid, holding only compressed bytes between batches."""
+    output = BytesIO()
+    count = 0
+    with ZipFile(output, "w", compression=ZIP_DEFLATED, compresslevel=2) as archive:
+        with archive.open(name, "w", force_zip64=True) as stream:
+            for batch in batches:
+                stream.write(csv_for(batch, header=count == 0))
+                count += len(batch)
+    if count != expected:
+        raise ValueError("La descarga no contiene todos los periodos y cuentas solicitados.")
+    return output.getvalue()
 
 
 def reconciliations(frame):

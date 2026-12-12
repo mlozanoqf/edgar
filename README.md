@@ -1,13 +1,15 @@
 # EDGAR Explorer
 
-[Usar en Streamlit](https://edgar-mlozanoqf.streamlit.app/) · [Datos públicos](https://github.com/mlozanoqf/edgar/releases/latest) · [API de la SEC](https://www.sec.gov/search-filings/edgar-application-programming-interfaces)
+[Consultar empresas en vivo](https://edgar-mlozanoqf.streamlit.app/?fuente=sec) · [Explorar industrias](https://edgar-mlozanoqf.streamlit.app/) · [Datos públicos](https://github.com/mlozanoqf/edgar/releases/latest) · [API de la SEC](https://www.sec.gov/search-filings/edgar-application-programming-interfaces)
 
 Descarga de balance general y estado de resultados de emisores de la SEC. Una misma consulta sirve para un corte transversal, una serie de tiempo o un panel.
+
+Para una lista de empresas, el enlace en vivo consulta la API de la SEC sin descargar el paquete mensual. Para una industria completa, la versión mensual evita cientos de solicitudes y permite repetir el mismo corte. El interruptor **Consultar la SEC en vivo** permite cambiar de fuente.
 
 1. Elige empresas, pega una lista de tickers o busca una industria por código SIC o nombre en inglés. Puedes limitar la industria a ciertas empresas. Las clases de acciones del mismo CIK se agrupan.
 2. Selecciona ejercicios fiscales y frecuencia. Para resultados trimestrales elige trimestres individuales o acumulados desde el inicio del ejercicio.
 3. Revisa las cuentas. Cada opción indica cuántas observaciones tienen valor. **En cada empresa** exige al menos un periodo por emisor. **En cada empresa y periodo** exige cobertura completa. **Todas** permite investigar faltantes.
-4. Descarga el CSV. Cada fila identifica un CIK, ejercicio, periodo y cuenta. El campo `value` contiene USD sin escalar. La vista se puede cambiar a miles o millones sin alterar la descarga.
+4. Descarga el CSV. Cada fila identifica un CIK, ejercicio, periodo y cuenta. El campo `value` contiene USD sin escalar. La vista se puede cambiar a miles o millones sin alterar la descarga. Las consultas grandes se muestran por páginas. Pulsa **Preparar CSV completo** y después descarga el ZIP con un solo CSV.
 
 ## Cómo interpretar los datos
 
