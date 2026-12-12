@@ -49,7 +49,8 @@ def audit_statements(folder):
             SELECT count(*) FROM statements WHERE
                 (value IS NOT NULL) <> (status IN ('observado', 'calculado_q4'))
                 OR (value IS NOT NULL AND
-                    (unit IS DISTINCT FROM 'USD' OR tag IS NULL OR accession IS NULL OR "end" IS NULL))
+                    (unit IS DISTINCT FROM 'USD' OR tag IS NULL OR accession IS NULL OR "end" IS NULL
+                     OR filed IS NULL OR filed > as_of OR "end" > filed))
                 OR (form IN ('20-F','40-F','20-F/A','40-F/A') AND period <> 'FY')
                 OR (form LIKE '10-Q%' AND reported_fp = 'FY' AND
                     (period_evidence IS NULL OR (form = '10-Q' AND period <> 'Q1')

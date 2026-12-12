@@ -92,6 +92,7 @@ class Report:
     filed: str
     entries: dict
     period_evidence: str | None = None
+    reported_fp: str | None = None
 
 
 def filing_url(cik, accession):
@@ -120,12 +121,98 @@ def confirm_amended_period(original, amendment, focus):
                    for _, start in contexts}
         required = {"Q1": ("Q1",), "Q2": ("Q2", "H1"), "Q3": ("Q3", "9M")}[quarter]
         if all(lengths & allowed_lengths(window) for window in required):
+            amendment.reported_fp = "FY"
             amendment.period_evidence = (
                 f"10-Q/A con fp=FY. El 10-Q {original.accession} indica {quarter} y tiene el mismo "
                 f"cierre, ejercicio y periodos USD para {account}. Importes solo de la enmienda."
             )
             return True
     return False
+
+
+def verify_fiscal_years(groups, errors, reports):
+    """Check the fiscal label against the issuer's actual sequence of 10-K closes.
+
+    A 10-Q can state the calendar year instead of the fiscal year. Move it only
+    with two consecutive annual labels and an exact YTD context in that 10-Q.
+    Resolve this before grouping duplicate period labels.
+    """
+    annual = {y: group[0] for (y, p), group in groups.items()
+              if p == "FY" and len(group) == 1 and (y, p) not in errors}
+    invalid = {y for y, report in annual.items() if abs(int(report.end[:4]) - y) > 1}
+    ordered = sorted(set(annual) - invalid)
+    invalid.update(y for i, left in enumerate(ordered) for right in ordered[i + 1:]
+                   if annual[left].end >= annual[right].end for y in (left, right))
+    for year in invalid:
+        errors[year, "FY"] = "cronologia_incompatible"
+        del annual[year]
+
+    def consecutive(year):
+        if year not in annual or year + 1 not in annual:
+            return False
+        days = date.fromisoformat(annual[year + 1].end) - date.fromisoformat(annual[year].end)
+        return days.days in allowed_lengths("FY")
+
+    last_close = max((r.end for r in reports if r.form == "10-K"), default=None)
+
+    def checked_year(year, period, report):
+        if report.form != "10-Q":
+            return year
+        prior = max((y for y, a in annual.items() if a.end < report.end), default=None)
+        if prior is None or year == prior + 1:
+            return year
+        # An actual subsequent 10-K takes precedence over extrapolating an old
+        # naming convention, including years when an issuer changes that convention.
+        if consecutive(prior):
+            neighbor = prior + 1
+        elif annual[prior].end == last_close and year <= prior and consecutive(prior - 1):
+            neighbor = prior - 1
+        else:
+            return year
+        close = date.fromisoformat(annual[prior].end)
+        days = (date.fromisoformat(report.end) - close).days
+        window = {"Q1": "Q1", "Q2": "H1", "Q3": "9M"}[period]
+        if days not in allowed_lengths(window):
+            return year
+        start = (close + timedelta(days=1)).isoformat()
+        for key in ("net_income", "operating_income", "revenue"):
+            fact = select_value(report, key, start)
+            if fact["status"] == "observado":
+                report.period_evidence = (
+                    f"10-Q con ejercicio declarado {year}. Ejercicio verificado {prior + 1} "
+                    f"por cierres de {prior} ({annual[prior].accession}) y {neighbor} "
+                    f"({annual[neighbor].accession}) y contexto {fact['tag']} en USD "
+                    f"del {start} al {report.end} ({window})."
+                )
+                return prior + 1
+        return year
+
+    corrected = defaultdict(list)
+    for (year, period), group in groups.items():
+        for report in group:
+            target = checked_year(year, period, report)
+            corrected[target, period].append(report)
+    return corrected
+
+
+def conflicting_closes(calendar):
+    """A quarter must lie between annual boundaries and follow earlier quarters."""
+    annual = [(year, r.end) for (year, p), r in calendar.items() if p == "FY"]
+    quarters = sorted(key for key in calendar if key[1] != "FY")
+    conflicts = set()
+    for key in quarters:
+        year, _ = key
+        end = calendar[key].end
+        if (abs(year - int(end[:4])) > 1 or
+                any((end <= close if prior < year else end >= close) for prior, close in annual)):
+            conflicts.add(key)
+    # If the annual boundaries do not settle the conflict, don't choose a side.
+    remaining = [k for k in quarters if k not in conflicts]
+    for i, left in enumerate(remaining):
+        for right in remaining[i + 1:]:
+            if calendar[left].end >= calendar[right].end:
+                conflicts.update((left, right))
+    return conflicts
 
 
 def fiscal_reports(facts, filings, as_of):
@@ -187,10 +274,14 @@ def fiscal_reports(facts, filings, as_of):
             errors[key] = "filing_ambiguo"
         else:
             by_period[key].append(newest[0])
+    by_period = verify_fiscal_years(by_period, errors, reports.values())
     calendar = {}
+    rejected = {}
     for key, group in by_period.items():
         if len(group) == 1 and key not in errors:
             calendar[key] = group[0]
+        elif len(group) == 1 and errors.get(key) == "cronologia_incompatible":
+            rejected[key] = group[0]
         else:
             errors[key] = "ejercicio_ambiguo"
     for year, candidates in disputed.items():
@@ -200,7 +291,10 @@ def fiscal_reports(facts, filings, as_of):
         candidate = candidates[0]
         if confirm_first_quarter(calendar, year, candidate, reports.values()):
             calendar[key] = candidate
-    return calendar, errors
+    for key in conflicting_closes(calendar):
+        errors[key] = "cronologia_incompatible"
+        rejected[key] = calendar.pop(key)
+    return calendar, errors, rejected
 
 
 def confirm_first_quarter(calendar, year, candidate, reports):
@@ -228,6 +322,7 @@ def confirm_first_quarter(calendar, year, candidate, reports):
         if (all(v["status"] == "observado" for v in (first, quarter, half))
                 and first["tag"] == quarter["tag"] == half["tag"]
                 and Decimal(first["value"]) + Decimal(quarter["value"]) == Decimal(half["value"])):
+            candidate.reported_fp = "FY"
             candidate.period_evidence = (
                 f"10-Q con fp=FY verificado como T1 por fechas y T1 + T2 = semestre "
                 f"({first['tag']}, USD). 10-K previo {previous.accession}, "
@@ -308,7 +403,7 @@ def extract_statements(cik, facts, filings, years, accounts, as_of, periods=PERI
         return missing_rows(cik, years, accounts, as_of, "cik_no_verificable", periods)
     if int(facts["cik"]) != int(cik):
         return missing_rows(cik, years, accounts, as_of, "cik_incompatible", periods)
-    calendar, errors = fiscal_reports(facts, filings, as_of)
+    calendar, errors, rejected = fiscal_reports(facts, filings, as_of)
     rows = []
     for year in years:
         for period in periods:
@@ -316,7 +411,14 @@ def extract_statements(cik, facts, filings, years, accounts, as_of, periods=PERI
             report = calendar.get(key)
             if not report:
                 default = "sin_10k_identificado" if key[1] == "FY" else "sin_10q_identificado"
-                rows.extend(missing_rows(cik, [year], accounts, as_of, errors.get(key, default), [period]))
+                gaps = missing_rows(cik, [year], accounts, as_of, errors.get(key, default), [period])
+                if key in rejected:
+                    item = rejected[key]
+                    for gap in gaps:
+                        gap.update(form=item.form, filed=item.filed, accession=item.accession, end=item.end,
+                                   filing_url=filing_url(cik, item.accession), reported_fp=item.reported_fp or key[1],
+                                   period_evidence=item.period_evidence)
+                rows.extend(gaps)
                 continue
             start = period_start(calendar, year, period, report.end)
             url = filing_url(cik, report.accession)
@@ -326,7 +428,7 @@ def extract_statements(cik, facts, filings, years, accounts, as_of, periods=PERI
                 row = empty_row(cik, year, account, as_of, "cuenta_ausente", period)
                 row.update(end=report.end, form=report.form, filed=report.filed,
                            accession=report.accession, filing_url=url,
-                           reported_fp="FY" if evidence else key[1], period_evidence=evidence)
+                           reported_fp=report.reported_fp or key[1], period_evidence=evidence)
                 duration = ACCOUNTS[account][1] == "duration"
                 if duration and prior and prior.period_evidence and not evidence:
                     row["period_evidence"] = prior.period_evidence

@@ -38,6 +38,24 @@ def content_hash(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def coverage_gap(rows, extra, filings, as_of):
+    """Diagnose a wholly empty issuer over the entire release, never just the selected years."""
+    for batch in (rows, extra):
+        if any(r["value"] is not None and r["period"] not in ("H1", "9M") for r in batch):
+            return None
+    if rows[0]["status"] in {"sin_companyfacts", "sin_submissions", "cik_no_verificable", "cik_incompatible"}:
+        return rows[0]["status"]
+    if not any(end <= filed <= as_of for _, _, end, filed in filings):
+        return "sin_formulario_compatible"
+    if any(r["status"] == "moneda_ifrs_incompatible" for r in extra):
+        return "moneda_ifrs_incompatible"
+    if any(r["status"] == "cronologia_incompatible" for r in rows):
+        return "cronologia_incompatible"
+    if any(r["status"] == "unidad_incompatible" for r in rows):
+        return "unidad_incompatible"
+    return "sin_importes_verificados"
+
+
 def build(root, facts_path, subs_path, ticker_path, first, last, as_of):
     if first > last or last > int(as_of[:4]) + 1:
         raise ValueError("Intervalo fiscal incompatible")
@@ -65,6 +83,7 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of):
                     sub = {}
                 metadata.append({"cik_str": cik, "sic": sub.get("sic"), "sicDescription": sub.get("sicDescription"),
                                  **issuer_history(sub, as_of)})
+                filings, extra = [], []
                 if not sub:
                     rows = missing_rows(cik, years, ACCOUNTS, as_of, "sin_submissions", PERIODS)
                 elif name not in facts_zip.NameToInfo:
@@ -83,6 +102,7 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of):
                         if len(international) >= 8192:
                             foreign_writer.write_table(pa.Table.from_pylist(international, schema=SCHEMA))
                             international.clear()
+                metadata[-1]["coverage_gap"] = coverage_gap(rows, extra, filings, as_of)
                 statuses.update(row["status"] for row in rows)
                 if i % 1000 == 0:
                     print(f"{i:,} / {len(ciks):,} emisores procesados", flush=True)
@@ -99,7 +119,7 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of):
         issuer_catalog(tickers, pd.DataFrame(metadata)).to_parquet(stage / "issuers.parquet", index=False)
         manifest = {
             "version": version, "catalog_version": CATALOG_VERSION, "as_of": as_of,
-            "built_at": datetime.now(timezone.utc).isoformat(), "first_year": first, "last_year": last,
+            "fiscal_policy": 2, "built_at": datetime.now(timezone.utc).isoformat(), "first_year": first, "last_year": last,
             "periods": PERIODS, "issuers": len(ciks), "observed": statuses["observado"], "statuses": dict(statuses),
             "ifrs_rows": ifrs_count, "expected": len(ciks) * len(years) * len(ACCOUNTS) * len(PERIODS),
             "sources_sha256": {k: content_hash(p) for k, p in
@@ -121,7 +141,8 @@ def main():
     parser.add_argument("--last-year", type=int)
     parser.add_argument("--as-of", type=date.fromisoformat, default=date.today())
     args = parser.parse_args()
-    last = args.last_year or args.as_of.year
+    # Q1 can already be filed for the following fiscal year. Only filings through as_of qualify.
+    last = args.last_year or (args.as_of.year + 1)
     with tempfile.TemporaryDirectory() as tmp:
         folder = args.archives or Path(tmp)
         if not args.archives:

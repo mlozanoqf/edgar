@@ -26,6 +26,60 @@ def sample(ticker, accounts, years=(2025,), cutoff="2026-12-10"):
 
 
 class StatementTests(unittest.TestCase):
+    def test_fiscal_focus_needs_consecutive_closes_and_an_exact_ytd_context(self):
+        # August year-end. The 10-Q uses the closing calendar year, not the fiscal year.
+        reports = [("a", "10-K", "2024-08-31", "2024-10-01", 2024, "FY"),
+                   ("b", "10-K", "2025-08-31", "2025-10-01", 2025, "FY"),
+                   ("q", "10-Q", "2025-11-30", "2026-01-05", 2025, "Q1")]
+        filings = [r[:4] for r in reports]
+        entries = [dict(zip(("accn", "form", "end", "filed", "fy", "fp"), r), val=100) for r in reports]
+        flow = entries[-1] | {"start": "2025-09-01", "val": 30}
+        facts = {"cik": 1, "facts": {"us-gaap": {"Assets": {"units": {"USD": entries}},
+                                                  "NetIncomeLoss": {"units": {"USD": [flow]}}}}}
+        def extract(year, cutoff="2026-01-10"):
+            return extract_statements(1, facts, filings, [year], ["assets", "net_income"], cutoff, ["Q1"])
+
+        balance, income = extract(2026)
+        self.assertEqual((income["value"], balance["value"], income["reported_fp"]), ("30", "100", "Q1"))
+        self.assertIn("declarado 2025", income["period_evidence"])
+        self.assertIsNone(extract(2025)[0]["value"])
+        self.assertIsNone(extract(2026, "2026-01-04")[0]["value"])
+        flow["start"] = "2025-09-02"
+        self.assertIsNone(extract(2026)[0]["value"])
+        rejected = extract(2025)[0]
+        self.assertEqual(rejected["status"], "cronologia_incompatible")
+        self.assertEqual(rejected["accession"], "q")
+        self.assertIsNone(rejected["value"])
+        flow["start"] = "2025-09-01"
+        filings.pop(0)
+        self.assertIsNone(extract(2026)[0]["value"])
+
+    def test_later_annual_label_prevents_extrapolating_an_old_naming_convention(self):
+        reports = [("a", "10-K", "2023-03-31", "2023-05-01", 2022, "FY"),
+                   ("b", "10-K", "2024-03-31", "2024-05-01", 2023, "FY"),
+                   ("c", "10-Q", "2024-06-30", "2024-07-31", 2025, "Q1"),
+                   ("d", "10-K", "2025-03-31", "2025-05-01", 2025, "FY")]
+        entries = [dict(zip(("accn", "form", "end", "filed", "fy", "fp"), r), val=1) for r in reports]
+        flow = entries[2] | {"start": "2024-04-01", "val": 2}
+        facts = {"cik": 1, "facts": {"us-gaap": {"Assets": {"units": {"USD": entries}},
+                                                  "NetIncomeLoss": {"units": {"USD": [flow]}}}}}
+        previous, reported = extract_statements(1, facts, [r[:4] for r in reports], [2024, 2025],
+                                                ["assets"], "2025-06-01", ["Q1"])
+        self.assertIsNone(previous["value"])
+        self.assertEqual(reported["accession"], "c")
+        self.assertEqual(reported["value"], "1")
+
+    def test_unresolved_reverse_quarters_and_impossible_annual_label_are_not_exported(self):
+        reports = [("a", "10-Q", "2025-06-30", "2025-07-15", 2025, "Q1"),
+                   ("b", "10-Q", "2025-03-31", "2025-04-15", 2025, "Q2"),
+                   ("c", "10-K", "2025-12-31", "2026-03-10", 2027, "FY")]
+        entries = [dict(zip(("accn", "form", "end", "filed", "fy", "fp"), r), val=1) for r in reports]
+        facts = {"cik": 1, "facts": {"us-gaap": {"Assets": {"units": {"USD": entries}}}}}
+        data = extract_statements(1, facts, [r[:4] for r in reports], [2025, 2027], ["assets"], "2026-06-01")
+        self.assertTrue(all(row["value"] is None for row in data))
+        self.assertEqual({row["accession"] for row in data if row["status"] == "cronologia_incompatible"},
+                         {"a", "b", "c"})
+
     def test_publication_rejects_a_bad_residual_anywhere_in_the_grid(self):
         rows = pd.concat([sample("AAPL", ["revenue"]), sample("AMZN", ["revenue"])])
         with tempfile.TemporaryDirectory() as tmp:

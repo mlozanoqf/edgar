@@ -7,7 +7,9 @@ import zipfile
 import duckdb
 import pandas as pd
 
+from annual_data import ACCOUNTS, BASIC, PERIODS
 from annual_sources import current_snapshot
+from financial_query import status_label
 
 SERIES = {
     "us_years": "US GAAP · anual",
@@ -53,8 +55,44 @@ def by_issuer(index, ciks, years):
     return selected.groupby("cik")[columns].sum().reindex(ciks, fill_value=0)
 
 
-def availability_notes(totals, quarterly):
-    """Highlight unavailable choices without excluding them or relabeling annual facts."""
+def has_coverage(totals, quarterly):
+    """At least one measured account. A missing cell and a reported zero are distinct."""
+    if quarterly:
+        return totals.us_quarters.gt(0)
+    return totals.us_years.gt(0) | totals.ifrs_years.gt(0)
+
+
+def other_periods(index, years, quarterly):
+    """Prefer the selected interval, then the same frequency and the nearest verified fiscal year."""
+    chosen = index.fiscal_year.between(years[0], years[-1])
+    quarters = index.us_quarters.gt(0)
+    annual = has_coverage(index, False)
+    requested = quarters if quarterly else annual
+    rank = pd.DataFrame({
+        "cik": index.cik, "year": index.fiscal_year, "outside": ~chosen, "different": ~requested,
+        "distance": (index.fiscal_year - index.fiscal_year.clip(years[0], years[-1])).abs(),
+        "quarterly": quarters & (~annual | quarterly),
+    })
+    rank = rank[quarters | annual].sort_values(["outside", "different", "distance", "year"],
+                                              ascending=[True, True, True, False])
+    best = rank.drop_duplicates("cik")
+    return {r.cik: (int(r.year), bool(r.quarterly))
+            for r in best[best.outside | best.different].itertuples()}
+
+
+def live_index(data):
+    """Availability for one issuer from the actual API response at the selected cutoff."""
+    reported = data[data.value.notna()]
+    periods = reported.period
+    return reported.assign(
+        us_quarters=periods.isin(["Q1", "Q2", "Q3", "Q4"]),
+        us_years=periods.eq("FY") & reported.taxonomy.eq("us-gaap"),
+        ifrs_years=periods.eq("FY") & reported.taxonomy.eq("ifrs-full"),
+    ).groupby(["cik", "fiscal_year"], as_index=False)[list(SERIES)].max()
+
+
+def availability_notes(totals, quarterly, alternatives=None):
+    """Label unavailable choices without relabeling annual facts."""
     notes = pd.Series("", index=totals.index)
     if quarterly:
         missing = totals.us_quarters.eq(0)
@@ -65,23 +103,172 @@ def availability_notes(totals, quarterly):
         notes.loc[totals.us_years.eq(0) & totals.ifrs_years.eq(0)] = "Sin datos anuales"
         notes.loc[totals.us_years.eq(0) & totals.ifrs_years.gt(0)] = "Anual IFRS"
     notes.loc[totals[list(SERIES)].sum(axis=1).eq(0)] = "Sin datos en el intervalo"
-    return notes[notes.ne("")].to_dict()
+    labels = notes[notes.ne("")].to_dict()
+    if alternatives is not None:
+        for cik in notes.index[totals[list(SERIES)].sum(axis=1).eq(0)]:
+            if cik in alternatives:
+                year, has_quarters = alternatives[cik]
+                labels[cik] = f"Trimestres en {year}" if has_quarters else f"Anual en {year}"
+            else:
+                labels[cik] = "Sin cifras compatibles"
+    return labels
+
+
+def verify_downloads(folder, index, ciks, years):
+    """Compare the search index with actual values, independent of its status predicates."""
+    with duckdb.connect(config={"threads": 2, "memory_limit": "1GB"}) as db:
+        for table, name in (("us", "annual"), ("intl", "ifrs"), ("catalog", "issuers")):
+            db.read_parquet(str(folder / f"{name}.parquet")).create_view(table)
+        # A count alone cannot catch a duplicate account replacing a missing one.
+        db.execute("""
+            CREATE TEMP TABLE periods AS
+            SELECT cik, fiscal_year, period, count(*) AS cells,
+                   bit_or(1::BIGINT << (list_position(?, account) - 1)) AS accounts,
+                   count(value) AS amounts, min("end") AS closing,
+                   count(value) FILTER (account IN (SELECT unnest(?))) AS basics,
+                   count(value) FILTER (account = 'revenue') AS revenue,
+                   min(accession) IS DISTINCT FROM max(accession)
+                     OR min("end") IS DISTINCT FROM max("end")
+                     OR min("start") IS DISTINCT FROM max("start") AS mixed
+            FROM us GROUP BY cik, fiscal_year, period
+        """, [list(ACCOUNTS), list(BASIC)])
+        n, invalid, supplementary = db.execute("""
+            SELECT count(*), count(*) FILTER (WHERE catalog.cik IS NULL OR mixed
+                OR fiscal_year IS NULL OR fiscal_year NOT BETWEEN ? AND ?
+                OR period IS NULL OR period NOT IN (SELECT unnest(?))
+                OR cells <> ? OR accounts IS DISTINCT FROM ?),
+                count(*) FILTER (WHERE amounts > 0 AND basics = 0 AND period NOT IN ('9M','H1'))
+            FROM periods LEFT JOIN catalog USING(cik)
+        """, [years[0], years[-1], list(PERIODS), len(ACCOUNTS), (1 << len(ACCOUNTS)) - 1]).fetchone()
+        if invalid or n != len(ciks) * len(years) * len(PERIODS):
+            raise ValueError("Cuadrícula incompleta, duplicada o con informes incompatibles.")
+        # One close per fiscal period. Q4 shares the 10-K and is checked separately below.
+        inversions = db.execute("""
+            WITH closes AS (
+                SELECT cik, fiscal_year, period, closing, 'US GAAP' AS basis FROM periods
+                WHERE amounts > 0 AND period IN ('Q1','Q2','Q3','FY')
+                UNION ALL
+                SELECT cik, fiscal_year, period, min("end"), 'IFRS' FROM intl
+                WHERE value IS NOT NULL GROUP BY cik, fiscal_year, period
+            ), ordered AS (
+                SELECT *, lag(closing) OVER (PARTITION BY cik, basis ORDER BY fiscal_year,
+                    CASE WHEN period = 'FY' THEN 'Q4' ELSE period END) AS prior_close
+                FROM closes
+            ) SELECT count(*) FROM ordered WHERE closing IS NULL OR closing <= prior_close
+                OR abs(year(closing::DATE) - fiscal_year) > 1
+        """).fetchone()[0]
+        if inversions:
+            raise ValueError(f"Hay {inversions} cierres incompatibles con el orden fiscal de los informes.")
+        mismatches = db.execute("""
+            SELECT count(*) FROM us a JOIN us q USING (cik, fiscal_year, account)
+            WHERE a.period = 'FY' AND q.period = 'Q4' AND a.form LIKE '10-K%'
+                AND a.account IN (SELECT unnest(?))
+                AND (a.value IS DISTINCT FROM q.value OR a.accession IS DISTINCT FROM q.accession
+                     OR a."end" IS DISTINCT FROM q."end" OR a.unit IS DISTINCT FROM q.unit)
+        """, [[key for key, (_, kind, _) in ACCOUNTS.items() if kind == "instant"]]).fetchone()[0]
+        if mismatches:
+            raise ValueError(f"Hay {mismatches} saldos de cierre distintos entre T4 y el 10-K anual.")
+        if db.execute("""
+            SELECT count(*) FROM intl LEFT JOIN catalog USING(cik)
+            WHERE catalog.foreign_forms IS NULL OR fiscal_year IS NULL OR fiscal_year NOT BETWEEN ? AND ?
+        """, [years[0], years[-1]]).fetchone()[0]:
+            raise ValueError("Hay ejercicios IFRS fuera del catálogo o de la cobertura publicada.")
+        actual = db.execute("""
+            SELECT cik, fiscal_year, sum(fy) AS us_years, sum(q) AS us_quarters,
+                   sum(intl_fy) AS ifrs_years, sum(fy_rev) AS revenue_years,
+                   sum(q_rev) AS revenue_quarters, sum(intl_rev) AS ifrs_revenue
+            FROM (
+                SELECT cik, fiscal_year, (period = 'FY')::INT AS fy, (period <> 'FY')::INT AS q,
+                       0 AS intl_fy, IF(period = 'FY', revenue, 0) AS fy_rev,
+                       IF(period <> 'FY', revenue, 0) AS q_rev, 0 AS intl_rev
+                FROM periods WHERE amounts > 0 AND period NOT IN ('H1','9M')
+                UNION ALL
+                SELECT cik, fiscal_year, 0, 0, 1, 0, 0, count(value) FILTER (account = 'Revenue')
+                FROM intl WHERE value IS NOT NULL GROUP BY cik, fiscal_year
+            ) GROUP BY cik, fiscal_year
+        """).df()
+    keys = ["cik", "fiscal_year"]
+    expected = actual.set_index(keys).sort_index().astype(int)
+    indexed = index.set_index(keys)[expected.columns].sort_index().astype(int)
+    if not indexed.equals(expected):
+        raise ValueError("La cobertura del buscador difiere de los importes descargables.")
+    return actual, supplementary
+
+
+def verify_search(index, actual, ciks, years):
+    """Check every contiguous interval, both frequencies and all proposed alternatives offline."""
+    annual = actual.us_years.gt(0) | actual.ifrs_years.gt(0)
+    available = {False: set(zip(actual.cik[annual], actual.fiscal_year[annual])),
+                 True: set(zip(actual.cik[actual.us_quarters.gt(0)], actual.fiscal_year[actual.us_quarters.gt(0)]))}
+    universe = set(actual.cik)
+    tested = 0
+    for start in years:
+        wanted = {True: set(), False: set()}
+        for end in range(start, years[-1] + 1):
+            span = range(start, end + 1)
+            totals = by_issuer(index, ciks, span)
+            for quarterly in (False, True):
+                wanted[quarterly].update(cik for cik in universe if (cik, end) in available[quarterly])
+                found = set(totals.index[has_coverage(totals, quarterly)])
+                if found != wanted[quarterly]:
+                    raise ValueError(f"Filtro de empresas incompatible con las descargas de {start}–{end}.")
+                links = other_periods(index, span, quarterly)
+                if (links.keys() != universe - found or
+                        any((cik, year) not in available[q] for cik, (year, q) in links.items())):
+                    raise ValueError(f"Alternativa fiscal sin respaldo para {start}–{end}.")
+                tested += len(ciks)
+    return tested
+
+
+def lost_observations(folder, old_folder):
+    """A newly reported quarter must not disguise the disappearance of an older one."""
+    with duckdb.connect(config={"threads": 2, "memory_limit": "1GB"}) as db:
+        for label, root in (("new", folder), ("old", old_folder)):
+            for name in ("annual", "ifrs", "issuers"):
+                db.read_parquet(str(root / f"{name}.parquet")).create_view(f"{label}_{name}")
+        for name, standard in (("annual", "US GAAP"), ("ifrs", "IFRS")):
+            yield from db.execute(f"""
+                WITH lost AS (
+                    SELECT cik, fiscal_year, period, account FROM old_{name}
+                    WHERE value IS NOT NULL AND period NOT IN ('H1','9M')
+                    EXCEPT
+                    SELECT cik, fiscal_year, period, account FROM new_{name} WHERE value IS NOT NULL
+                )
+                SELECT ?, account, count(DISTINCT cik), count(*)
+                FROM lost JOIN new_issuers USING (cik)
+                WHERE fiscal_year BETWEEN ? AND ? GROUP BY account ORDER BY account
+            """, [standard, *db.execute("SELECT min(fiscal_year), max(fiscal_year) FROM new_annual").fetchone()]).fetchall()
 
 
 def summary(folder, info, previous=None):
-    ciks = pd.read_parquet(folder / "issuers.parquet", columns=["cik"]).cik
+    issuers = pd.read_parquet(folder / "issuers.parquet")
+    ciks = issuers.cik
+    symbols = issuers.set_index("cik").ticker.str.split(" / ").explode()
+    if symbols.isna().any() or symbols.duplicated().any():
+        raise ValueError("El buscador requiere que cada ticker identifique un único emisor.")
     years = range(info["first_year"], info["last_year"] + 1)
     current = coverage_index(folder)
     totals = by_issuer(current, ciks, years)
     if len(totals) != info["issuers"] or not totals.index.is_unique:
         raise ValueError("El catálogo no contiene exactamente una fila por CIK.")
+    actual, supplementary = verify_downloads(folder, current, ciks, years)
+    tested = verify_search(current, actual, ciks, years)
     missing = totals[list(SERIES)].sum(axis=1).eq(0)
     lines = [f"### Cobertura de {len(ciks):,} emisores · {years[0]}–{years[-1]}",
+             f"Combinaciones de emisor, intervalo y frecuencia verificadas · {tested:,}",
+             f"Periodos anuales o trimestrales con cifras solo en otras cuentas US GAAP · {supplementary:,}",
              f"Sin importes compatibles en todo el intervalo · {missing.sum():,}", "",
              "| Serie | Emisores con datos | Periodos con datos | Periodos con ingresos |",
              "|---|---:|---:|---:|"]
     for (key, title), revenue in zip(SERIES.items(), ("revenue_years", "revenue_quarters", "ifrs_revenue")):
         lines.append(f"| {title} | {totals[key].gt(0).sum():,} | {totals[key].sum():,} | {totals[revenue].sum():,} |")
+    if "coverage_gap" in issuers:
+        reasons = issuers.set_index("cik").coverage_gap
+        if not reasons.notna().eq(missing).all():
+            raise ValueError("Los diagnósticos de cobertura no coinciden con los datos US GAAP e IFRS.")
+        lines.extend(["", "| Motivo sin cobertura en todo el catálogo | Emisores |", "|---|---:|"])
+        for reason, n in reasons.value_counts().items():
+            lines.append(f"| {status_label(reason)} | {n:,} |")
     if previous:
         old_folder, old_info = previous
         old_ciks = pd.read_parquet(old_folder / "issuers.parquet", columns=["cik"]).cik
@@ -104,6 +291,17 @@ def summary(folder, info, previous=None):
                 print(f"::warning::{title} · {empty.sum()} emisores pasaron a cero periodos. Revisar las fuentes.")
             if before[key].gt(0).any() and not after[key].gt(0).any():
                 raise ValueError(f"Se perdió la cobertura completa de {title}. Se conserva la carga anterior.")
+        lost = list(lost_observations(folder, old_folder))
+        if lost:
+            lines.extend(["", "| Norma | Cuenta | Emisores que perdieron datos | Importes perdidos |",
+                          "|---|---|---:|---:|"])
+            for standard, account, n, cells in lost:
+                lines.append(f"| {standard} | {account} | {n:,} | {cells:,} |")
+            if (info.get("sources_sha256") and info["sources_sha256"] == old_info.get("sources_sha256")
+                    and info.get("fiscal_policy") == old_info.get("fiscal_policy")
+                    and info["as_of"] == old_info["as_of"] and info["first_year"] == old_info["first_year"]):
+                raise ValueError("Desaparecieron importes con las mismas fuentes SEC y fecha de corte.")
+            print(f"::warning::Hay pérdidas de cobertura en {len(lost)} cuentas. Consultar el resumen.")
     return "\n".join(lines) + "\n"
 
 

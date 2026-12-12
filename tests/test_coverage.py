@@ -9,7 +9,8 @@ import pandas as pd
 from streamlit.testing.v1 import AppTest
 
 from annual_sources import current_snapshot
-from coverage_audit import availability_notes, by_issuer, coverage_index, summary
+from build_annual_snapshot import coverage_gap
+from coverage_audit import availability_notes, by_issuer, coverage_index, live_index, other_periods, summary
 from tests.test_ifrs import CIK, make_snapshot
 
 
@@ -51,6 +52,116 @@ class CoverageTests(unittest.TestCase):
                         (other / source.name).write_bytes(source.read_bytes())
                 with patch("builtins.print"), self.assertRaisesRegex(ValueError, "IFRS"):
                     summary(other, info, (folder, info))
+
+    def test_every_interval_and_frequency_and_suggested_year(self):
+        with installed() as (folder, info):
+            index = coverage_index(folder)
+            self.assertIn("verificadas · 12", summary(folder, info))
+            self.assertEqual(other_periods(index, [2024], True), {CIK: (2025, False)})
+            with patch("coverage_audit.other_periods", return_value={CIK: (2024, True)}):
+                with self.assertRaisesRegex(ValueError, "Alternativa fiscal"):
+                    summary(folder, info)
+            with patch("coverage_audit.coverage_index", return_value=index.assign(us_quarters=0)):
+                with self.assertRaisesRegex(ValueError, "descargables"):
+                    summary(folder, info)
+
+    def test_offline_audit_finds_duplicate_keys_and_wrong_q4_balance(self):
+        with installed() as (folder, info):
+            path = folder / "annual.parquet"
+            frame = pd.read_parquet(path)
+            q4 = frame.account.eq("assets") & frame.period.eq("Q4") & frame.value.notna()
+            self.assertTrue(q4.any())
+            frame.loc[q4, "value"] = "1"
+            frame.to_parquet(path, index=False)
+            with self.assertRaisesRegex(ValueError, "saldos"):
+                summary(folder, info)
+            frame.loc[q4, "account"] = "liabilities"
+            frame.to_parquet(path, index=False)
+            with self.assertRaisesRegex(ValueError, "Cuadrícula"):
+                summary(folder, info)
+
+    def test_audit_prevents_publishing_inverted_fiscal_dates(self):
+        with installed() as (folder, info):
+            path = folder / "annual.parquet"
+            frame = pd.read_parquet(path)
+            frame.loc[frame.fiscal_year.eq(2025), "end"] = "2024-01-01"
+            frame.to_parquet(path, index=False)
+            with self.assertRaisesRegex(ValueError, "orden fiscal"):
+                summary(folder, info)
+
+    def test_non_basic_zero_is_downloadable_and_manual_choices_are_preserved(self):
+        with installed() as (folder, info):
+            path = folder / "annual.parquet"
+            frame = pd.read_parquet(path)
+            mask = frame.cik.eq("0000320193") & frame.fiscal_year.eq(2025)
+            frame.loc[mask, ["value", "status"]] = [None, "cuenta_ausente"]
+            frame.loc[mask & frame.account.eq("goodwill") & frame.period.isin(["Q4", "FY"]),
+                      ["value", "status", "tag", "unit", "taxonomy"]] = ["0", "observado", "Goodwill", "USD", "us-gaap"]
+            frame.to_parquet(path, index=False)
+            self.assertIn("otras cuentas US GAAP · 2", summary(folder, info))
+            a = query("AAPL")
+            self.assertEqual(len(a.multiselect[0].options), 1)
+            a.selectbox(key="first_fy").set_value(2025).run()
+            self.assertFalse(a.exception)
+            self.assertTrue(a.checkbox(key="pick_goodwill").value)
+            self.assertFalse(a.checkbox(key="pick_assets").value)
+            self.assertEqual(a.dataframe[0].value["Crédito mercantil"].tolist(), ["—", "—", "—", "0"])
+            a.checkbox(key="pick_assets").check().run()
+            a.selectbox(key="first_fy").set_value(2024).run()
+            self.assertTrue(a.checkbox(key="pick_goodwill").value)
+            self.assertTrue(a.checkbox(key="pick_assets").value)
+
+    def test_hidden_issuer_is_preserved_by_link_paste_and_year_shortcut(self):
+        with installed():
+            a = query("AAPL")
+            self.assertEqual(len(a.multiselect[0].options), 1)
+            next(b for b in a.button if b.label == "Ver todas").click().run()
+            self.assertEqual(len(a.multiselect[0].options), 2)
+            next(b for b in a.button if b.label == "Solo con datos").click().run()
+            a.selectbox(key="last_fy").set_value(2024).run()
+            a.text_area[0].input("RYAAY").run()
+            self.assertFalse(a.exception)
+            self.assertFalse(a.get("download_button"))
+            next(b for b in a.button if b.label == "Ver datos anuales de 2025").click().run()
+            self.assertFalse(a.exception)
+            self.assertEqual(a.sidebar.radio[-1].value, "Anual")
+            self.assertEqual(a.dataframe[0].value.Ingresos.tolist(), ["13,948.5"])
+
+    def test_live_alternative_excludes_cumulative_periods(self):
+        data = pd.DataFrame([
+            ("1", 2025, "9M", "us-gaap", "10"), ("2", 2026, "Q1", "us-gaap", "0"),
+            ("3", 2024, "FY", "ifrs-full", "25"), ("4", 2025, "Q2", None, None),
+        ], columns=["cik", "fiscal_year", "period", "taxonomy", "value"])
+        self.assertEqual(other_periods(live_index(data), [2024], True),
+                         {"2": (2026, True), "3": (2024, False)})
+        self.assertFalse(other_periods(live_index(data.iloc[-1:]), [2025], True))
+
+    def test_full_history_diagnosis_distinguishes_source_from_form(self):
+        row = {"status": "sin_companyfacts", "value": None, "period": "FY"}
+        self.assertEqual(coverage_gap([row], [], [], "2025-12-31"), "sin_companyfacts")
+        row["status"] = "sin_10k_identificado"
+        self.assertEqual(coverage_gap([row], [], [], "2025-12-31"), "sin_formulario_compatible")
+        filings = [("id", "20-F", "2025-01-31", "2025-03-31")]
+        extra = [row | {"status": "moneda_ifrs_incompatible"}]
+        self.assertEqual(coverage_gap([row], extra, filings, "2025-12-31"), "moneda_ifrs_incompatible")
+        extra[0].update(value="0", status="observado_ifrs")
+        self.assertIsNone(coverage_gap([row], extra, filings, "2025-12-31"))
+
+    def test_unchanged_sources_cannot_lose_one_account_even_if_totals_hold(self):
+        with installed() as (folder, info), tempfile.TemporaryDirectory() as tmp:
+            other = Path(tmp)
+            for path in folder.glob("*.parquet"):
+                (other / path.name).write_bytes(path.read_bytes())
+            path = other / "annual.parquet"
+            frame = pd.read_parquet(path)
+            mask = frame.account.eq("contract_revenue") & frame.fiscal_year.eq(2025) & frame.period.eq("FY")
+            frame.loc[mask, ["value", "status"]] = [None, "cuenta_ausente"]
+            frame.to_parquet(path, index=False)
+            with self.assertRaisesRegex(ValueError, "mismas fuentes"):
+                summary(other, info, (folder, info))
+            with patch("builtins.print"):
+                report = summary(other, info | {"as_of": "2026-02-02"}, (folder, info))
+                self.assertIn("| US GAAP | contract_revenue | 1 | 1 |", report)
 
     def test_foreign_quarterly_query_and_switch_to_annual(self):
         with installed():
