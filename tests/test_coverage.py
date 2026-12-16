@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pandas as pd
 from streamlit.testing.v1 import AppTest
 
+import financial_query
 from annual_sources import current_snapshot
 from build_annual_snapshot import coverage_gap
 from coverage_audit import availability_notes, by_issuer, coverage_index, live_index, other_periods, summary
@@ -110,6 +111,25 @@ class CoverageTests(unittest.TestCase):
             a.selectbox(key="first_fy").set_value(2024).run()
             self.assertTrue(a.checkbox(key="pick_goodwill").value)
             self.assertTrue(a.checkbox(key="pick_assets").value)
+
+    def test_export_uses_first_filing_from_catalog_for_early_gaps(self):
+        with installed() as (folder, _):
+            issuers = pd.read_parquet(folder / "issuers.parquet")
+            issuers.loc[issuers.ticker.eq("AAPL"), "first_sec_filing"] = "2025-01-01"
+            issuers.to_parquet(folder / "issuers.parquet", index=False)
+            rows = pd.read_parquet(folder / "annual.parquet")
+            early = rows.cik.eq("0000320193") & rows.fiscal_year.eq(2024)
+            rows.loc[early, ["value", "status"]] = [None, "sin_10q_identificado"]
+            rows.to_parquet(folder / "annual.parquet", index=False)
+            with patch.object(financial_query, "csv_for", wraps=financial_query.csv_for) as download:
+                app = query("AAPL")
+                self.assertFalse(app.exception)
+                export = download.call_args.args[0]
+            prior = export.loc[export.fiscal_year.eq(2024)]
+            self.assertGreater(len(prior), 0)
+            self.assertTrue(prior.value.isna().all())
+            self.assertTrue(prior.status.eq("antes_del_historial_sec").all())
+            self.assertTrue(export.loc[export.fiscal_year.eq(2025), "value"].notna().any())
 
     def test_hidden_issuer_is_preserved_by_link_paste_and_year_shortcut(self):
         with installed():

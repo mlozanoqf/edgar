@@ -13,7 +13,7 @@ from streamlit.errors import StreamlitSecretNotFoundError
 from annual_data import ACCOUNTS, BALANCE_FIELDS, BASIC, CALCULATED, CATALOG_VERSION, FIELDS, PERIODS, QUARTERS, REVENUE_BASES
 from annual_sources import (
     DEFAULT_ROOT, current_snapshot, get_json, live_catalog, live_rows,
-    snapshot_coverage, snapshot_ifrs, snapshot_rows, valid_contact,
+    snapshot_coverage, snapshot_ifrs, snapshot_pages, snapshot_rows, valid_contact,
 )
 from coverage_audit import availability_notes, by_issuer, coverage_index, has_coverage, live_index, other_periods
 from snapshot_release import refresh
@@ -606,9 +606,11 @@ def render_explorer():
         if use_live:
             companies = selected[["cik", "ticker", "company"]]
         else:
-            rows = apply_policy(rows)
             companies = selected.drop(columns="coverage_gap", errors="ignore")
         rows = rows.merge(companies, on="cik", validate="many_to_one")
+        if not use_live:
+            # The first SEC filing date is supplied by the issuer catalog.
+            rows = apply_policy(rows)
         rows["source"] = "SEC API" if use_live else "SEC bulk"
         rows["source_version"] = None if use_live else dataset[1]["version"]
         rows["queried_at"] = queried_at
@@ -624,8 +626,12 @@ def render_explorer():
     def full_export(filename):
         # Keep a complete fiscal year together even across Parquet batch boundaries.
         def batches():
-            for offset in range(0, len(ciks), page_size):
-                rows = read_page(ciks[offset:offset + page_size])
+            if use_live:
+                pages = (read_page(ciks[i:i + page_size]) for i in range(0, len(ciks), page_size))
+            else:
+                pages = (prepare(batch) for batch in
+                         snapshot_pages(folder, ciks, years, accounts, query_periods, page_size))
+            for rows in pages:
                 yield export_periods(rows, periods, reconciliations(rows))
 
         return zipped_csv(batches(), filename, total * len(accounts))

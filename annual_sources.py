@@ -169,22 +169,56 @@ def snapshot_ifrs(folder, ciks, years):
         """, [str(folder / "ifrs.parquet"), list(ciks), list(years)]).to_arrow_table().to_pandas(types_mapper=pd.ArrowDtype)
 
 
-def snapshot_batches(folder, ciks, years, accounts, periods=("FY",)):
+def snapshot_batches(folder, ciks, years, accounts, periods=("FY",), *, batch_rows=None):
     # Read the filtered columns in bounded batches, even for all years of an industry.
-    with duckdb.connect(config={"threads": 2, "memory_limit": "192MB"}) as db:
-        rel = db.execute("""
-            SELECT * FROM read_parquet(?)
-            WHERE cik IN (SELECT unnest(?)) AND fiscal_year IN (SELECT unnest(?))
-              AND account IN (SELECT unnest(?))
-              AND period IN (SELECT unnest(?))
-        """, [str(folder / "annual.parquet"), list(ciks), list(years), list(accounts), list(periods)])
-        for batch in rel.to_arrow_reader(16384):
+    # The builder writes a complete grid per CIK. A single scan thread keeps
+    # adjacent company rows together for paged downloads without a global sort.
+    with duckdb.connect(config={"threads": 1 if batch_rows else 2, "memory_limit": "192MB"}) as db:
+        # Use bound IN lists for short filters. Four subquery joins can reorder
+        # the grid by period, requiring extra reads to reconstruct issuer groups.
+        if not len(years) or not len(accounts) or not len(periods):
+            return
+        where = " AND ".join(
+            f"{field} IN ({', '.join('?' for _ in values)})"
+            for field, values in (("fiscal_year", years), ("account", accounts), ("period", periods))
+        )
+        rel = db.execute(f"SELECT * FROM read_parquet(?) WHERE cik IN (SELECT unnest(?)) AND {where}",
+                         [str(folder / "annual.parquet"), list(ciks), *years, *accounts, *periods])
+        for batch in rel.to_arrow_reader(batch_rows or 16384):
             yield batch.to_pandas(types_mapper=pd.ArrowDtype)
 
 
 def snapshot_rows(folder, ciks, years, accounts, periods=("FY",)):
     batches = snapshot_batches(folder, ciks, years, accounts, periods)
     return pd.concat(batches, ignore_index=True).sort_values(["cik", "fiscal_year", "period", "account"])
+
+
+def snapshot_pages(folder, ciks, years, accounts, periods, page_size):
+    """Stream complete issuer grids for a ZIP without rereading the file for each page."""
+    cells = len(years) * len(periods) * len(accounts)
+    keys = ["cik", "fiscal_year", "period", "account"]
+    remaining = set(ciks)
+    if not cells or page_size < 1 or len(ciks) != len(remaining):
+        raise ValueError("Selección de empresas, periodos o cuentas incompatible.")
+    batches = snapshot_batches(folder, ciks, years, accounts, periods, batch_rows=page_size * cells)
+    try:
+        for frame in batches:
+            codes = set(frame.cik.unique())
+            if not codes <= remaining or frame.duplicated(keys).any():
+                raise ValueError("El archivo contiene datos repetidos para la misma empresa, periodo y cuenta.")
+            if len(frame) != len(codes) * cells:
+                break  # An older or interleaved file may split an issuer across batches.
+            remaining.difference_update(codes)
+            yield frame
+    finally:
+        batches.close()
+    pending = [cik for cik in ciks if cik in remaining]
+    for offset in range(0, len(pending), page_size):
+        group = pending[offset:offset + page_size]
+        frame = snapshot_rows(folder, group, years, accounts, periods)
+        if len(frame) != len(group) * cells or frame.duplicated(keys).any():
+            raise ValueError("La consulta no contiene exactamente una fila por empresa, periodo y cuenta.")
+        yield frame
 
 
 def snapshot_coverage(folder, ciks, years, periods, allow_calculated=True):
