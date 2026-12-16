@@ -28,7 +28,7 @@ def coverage_index(folder):
                 SELECT cik, fiscal_year, period,
                        bool_or(account = 'revenue') AS has_revenue
                 FROM domestic
-                WHERE status IN ('observado', 'calculado_q4') AND period IN ('FY','Q1','Q2','Q3','Q4')
+                WHERE status IN ('observado', 'calculado_q4', 'calculado_balance') AND period IN ('FY','Q1','Q2','Q3','Q4')
                 GROUP BY cik, fiscal_year, period
             ), us AS (
                 SELECT cik, fiscal_year, count(*) FILTER (period = 'FY') AS us_years,
@@ -39,7 +39,7 @@ def coverage_index(folder):
             ), intl AS (
                 SELECT cik, fiscal_year, 1 AS ifrs_years, min(unit) AS currency,
                        max((account = 'Revenue')::INTEGER) AS ifrs_revenue
-                FROM international WHERE status = 'observado_ifrs' GROUP BY cik, fiscal_year
+                FROM international WHERE status IN ('observado_ifrs', 'calculado_balance') GROUP BY cik, fiscal_year
             )
             SELECT cik, fiscal_year, coalesce(us_years, 0) AS us_years,
                    coalesce(us_quarters, 0) AS us_quarters, coalesce(ifrs_years, 0) AS ifrs_years,
@@ -240,6 +240,90 @@ def lost_observations(folder, old_folder):
             """, [standard, *db.execute("SELECT min(fiscal_year), max(fiscal_year) FROM new_annual").fetchone()]).fetchall()
 
 
+def audit_liabilities(folder):
+    """Verify calculated balances and measure the rule against directly filed totals."""
+    from decimal import Decimal
+    import json
+
+    reports = []
+    with duckdb.connect(config={"threads": 2, "memory_limit": "512MB"}) as db:
+        for name, taxonomy, account, current_tag, long_tag in (
+                ("annual", "us-gaap", "liabilities", "LiabilitiesCurrent", "LiabilitiesNoncurrent"),
+                ("ifrs", "ifrs-full", "Liabilities", "CurrentLiabilities", "NoncurrentLiabilities")):
+            db.read_parquet(str(folder / f"{name}.parquet")).create_view("balances", replace=True)
+            columns = {r[0] for r in db.execute("DESCRIBE balances").fetchall()}
+            if "balance_inputs" not in columns:
+                if db.execute("SELECT count(*) FROM balances WHERE status='calculado_balance'").fetchone()[0]:
+                    raise ValueError("Falta el desglose de pasivos calculados.")
+                continue
+            rows = db.execute("""
+                SELECT cik, accession, account, period, value, unit, status, taxonomy, tag,
+                       balance_inputs, balance_formula, current_value, noncurrent_value, balance_check_assets,
+                       balance_check_equity, balance_check_tag, balance_control, "start", "end", filed, as_of
+                FROM balances WHERE status = 'calculado_balance' OR balance_inputs IS NOT NULL
+            """).fetchall()
+            seen, covered = set(), set()
+            exact = different = derived = 0
+            for (cik, acc, key, period, val, unit, status, tax, tag, inputs, formula, current, long_term,
+                 assets, equity, equity_tag, control, start, end, filed, cutoff) in rows:
+                source = (cik, acc)
+                if (not all((acc, val, unit, inputs, current, long_term, assets, equity, end, filed, cutoff))
+                        or key != account or tax != taxonomy or start is not None or not end <= filed <= cutoff):
+                    raise ValueError(f"Falta la fuente del balance de {cik} en {acc}.")
+                parts = json.loads(inputs)
+                components = list(parts)
+                valid = components == [current_tag, long_tag]
+                if taxonomy == "us-gaap":
+                    other = {"OtherLiabilitiesNoncurrent", "DeferredIncomeTaxesAndOtherLiabilitiesNoncurrent",
+                             "DeferredTaxAndOtherLiabilitiesNoncurrent"}
+                    valid |= (components[:2] == [current_tag, "LongTermDebtNoncurrent"] and len(parts) >= 3
+                              and components[2] in other and set(components[3:]) <= {
+                                  "OperatingLeaseLiabilityNoncurrent", "FinanceLeaseLiabilityNoncurrent"})
+                    equity_tags = {"StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"}
+                else:
+                    equity_tags = {"Equity"}
+                subtotal = sum(Decimal(v) for v in parts.values())
+                calculated = status == "calculado_balance"
+                matches = subtotal == Decimal(val)
+                expected = "Calculado y conciliado" if calculated else ("Coincide" if matches else "Diferencia con el desglose")
+                if (not valid or equity_tag not in equity_tags or formula != " + ".join(parts)
+                        or any(Decimal(v) < 0 for v in parts.values()) or Decimal(parts[current_tag]) != Decimal(current)
+                        or subtotal != Decimal(current) + Decimal(long_term) or subtotal + Decimal(equity) != Decimal(assets)
+                        or control != expected or (calculated and (not matches or tag is not None))
+                        or (not calculated and tag != "Liabilities")):
+                    raise ValueError(f"Desglose de pasivos incompatible en {cik}, informe {acc}.")
+                # Count an accession once, even if FY and Q4 reference the same balance.
+                if source in seen:
+                    continue
+                seen.add(source)
+                if calculated:
+                    derived += 1
+                    covered.add(cik)
+                elif matches:
+                    exact += 1
+                else:
+                    different += 1
+            reports.append((taxonomy, len(covered), derived, exact, different))
+    return reports
+
+
+def basic_coverage(folder):
+    """Find systematic gaps even if another account made the issuer searchable."""
+    with duckdb.connect(config={"threads": 2, "memory_limit": "384MB"}) as db:
+        db.read_parquet(str(folder / "annual.parquet")).create_view("us")
+        return db.execute("""
+            WITH per_issuer AS (
+                SELECT cik, account, count(value) AS n, count(*) FILTER (WHERE accession IS NOT NULL) AS filings
+                FROM us WHERE account IN (SELECT unnest(?)) AND period IN ('FY','Q1','Q2','Q3')
+                GROUP BY cik, account
+            ), active AS (
+                SELECT cik FROM per_issuer GROUP BY cik HAVING sum(n)>0
+            )
+            SELECT account, count(*) FILTER (WHERE n = 0), sum(n), sum(filings)
+            FROM per_issuer JOIN active USING(cik) GROUP BY account ORDER BY account
+        """, [list(BASIC)]).fetchall()
+
+
 def summary(folder, info, previous=None):
     issuers = pd.read_parquet(folder / "issuers.parquet")
     ciks = issuers.cik
@@ -262,6 +346,17 @@ def summary(folder, info, previous=None):
              "|---|---:|---:|---:|"]
     for (key, title), revenue in zip(SERIES.items(), ("revenue_years", "revenue_quarters", "ifrs_revenue")):
         lines.append(f"| {title} | {totals[key].gt(0).sum():,} | {totals[key].sum():,} | {totals[revenue].sum():,} |")
+    if info.get("balance_policy"):
+        lines.extend(["", "### Cuentas básicas US GAAP por informe",
+                      "| Cuenta | Emisores sin esta cuenta con otras básicas | Importes | Informes |",
+                      "|---|---:|---:|---:|"])
+        for account, empty, amounts, filings in basic_coverage(folder):
+            lines.append(f"| {ACCOUNTS[account][0]} | {empty:,} | {amounts:,} | {filings:,} |")
+        lines.extend(["", "### Verificación de pasivos por informe",
+                      "| Norma | Emisores con cálculos | Calculados | Totales publicados que coinciden | Diferencias conservadas |",
+                      "|---|---:|---:|---:|---:|"])
+        for tax, n, derived, exact, different in audit_liabilities(folder):
+            lines.append(f"| {tax} | {n:,} | {derived:,} | {exact:,} | {different:,} |")
     if "coverage_gap" in issuers:
         reasons = issuers.set_index("cik").coverage_gap
         if not reasons.notna().eq(missing).all():

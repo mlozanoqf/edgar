@@ -4,8 +4,8 @@ from datetime import date, timedelta
 from decimal import Decimal
 import re
 
-from annual_data import (ACCOUNTS, TAG_ACCOUNTS, Report, allowed_lengths, empty_row,
-                         filing_url, select_value)
+from annual_data import (ACCOUNTS, CONCEPTS, TAG_ACCOUNTS, Report, allowed_lengths, empty_row,
+                         filing_url, liability_total, select_value, us_liabilities)
 
 IFRS_FORMS = {"20-F", "20-F/A", "40-F", "40-F/A"}
 # Standard consolidated IFRS concepts only. Equity and profit include non-controlling interests.
@@ -21,6 +21,10 @@ IFRS_ACCOUNTS = {
     "CurrentAssets": ("Activos circulantes", "instant"),
     "CurrentLiabilities": ("Pasivos circulantes", "instant"),
 }
+
+
+IFRS_INPUTS = {**IFRS_ACCOUNTS, "NoncurrentLiabilities": ("", "instant"),
+               "EquityAndLiabilities": ("", "instant")}
 
 
 def currency_for(observations):
@@ -90,7 +94,7 @@ def annual_reports(facts, filings, cutoff, taxonomy, tags):
 def extract_ifrs(cik, facts, filings, years, as_of):
     if not facts.get("cik") or int(facts["cik"]) != int(cik):
         return []
-    calendar = annual_reports(facts, filings, as_of, "ifrs-full", IFRS_ACCOUNTS)
+    calendar = annual_reports(facts, filings, as_of, "ifrs-full", IFRS_INPUTS)
     rows = []
     for year in years:
         candidates = calendar.get(year, [])
@@ -98,7 +102,7 @@ def extract_ifrs(cik, facts, filings, years, as_of):
         status = "filing_ambiguo" if candidates else "sin_anual_ifrs"
         if report:
             acc, form, filed, end, start, observations = report
-            currency = currency_for(observations)
+            currency = currency_for({t: v for t, v in observations.items() if t in IFRS_ACCOUNTS})
         for tag, (_, kind) in IFRS_ACCOUNTS.items():
             row = empty_row(cik, year, tag, as_of, status)
             row["taxonomy"] = "ifrs-full"
@@ -121,10 +125,19 @@ def extract_ifrs(cik, facts, filings, years, as_of):
             else:
                 row.update(status="observado_ifrs", unit=currency, tag=tag,
                            value=format(next(iter(values)), "f"))
+            if tag == "Liabilities" and currency:
+                amounts = {}
+                for role, name in (("current", "CurrentLiabilities"), ("noncurrent", "NoncurrentLiabilities"),
+                                   ("assets", "Assets"), ("total", "EquityAndLiabilities"), ("equity", "Equity")):
+                    candidates_for_unit = observations.get(name, {}).get(currency, set())
+                    if len(candidates_for_unit) == 1:
+                        pair = (name, next(iter(candidates_for_unit)))
+                        amounts[role] = [pair] if role == "noncurrent" else pair
+                liability_total(row, amounts, "ifrs-full", currency)
     return rows
 
 
-US_TAGS = {tag: ACCOUNTS[keys[0]] for tag, keys in TAG_ACCOUNTS.items()}
+US_TAGS = {tag: CONCEPTS[keys[0]] for tag, keys in TAG_ACCOUNTS.items()}
 
 
 def include_foreign_us_annual(cik, facts, filings, as_of, rows):
@@ -165,3 +178,5 @@ def include_foreign_us_annual(cik, facts, filings, as_of, rows):
                 row["status"] = "inicio_anual_no_verificado"
             else:
                 row.update(select_value(report, key, row["start"]))
+                if key == "liabilities":
+                    us_liabilities(row, report)

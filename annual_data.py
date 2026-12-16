@@ -3,6 +3,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
+import json
 
 CATALOG_VERSION = "statements-8"
 TAX_INCLUSIVE = "RevenueFromContractWithCustomerIncludingAssessedTax"
@@ -47,8 +48,19 @@ ACCOUNTS = {
     "net_income": ("Utilidad neta de la controladora", "duration", ("NetIncomeLoss",)),
 }
 BASIC = ("assets", "liabilities", "equity", "cash", "revenue", "operating_income", "net_income")
+# Exact XBRL inputs for independent checks. They are not extra choices in the UI.
+SUPPORT = {
+    "_operating_lease": ("", "instant", ("OperatingLeaseLiabilityNoncurrent",)),
+    "_finance_lease": ("", "instant", ("FinanceLeaseLiabilityNoncurrent",)),
+    "_other_noncurrent": ("", "instant", ("OtherLiabilitiesNoncurrent",
+                                              "DeferredIncomeTaxesAndOtherLiabilitiesNoncurrent",
+                                              "DeferredTaxAndOtherLiabilitiesNoncurrent")),
+    "_balance_total": ("", "instant", ("LiabilitiesAndStockholdersEquity",)),
+    "_noncurrent_liabilities": ("", "instant", ("LiabilitiesNoncurrent",)),
+}
+CONCEPTS = {**ACCOUNTS, **SUPPORT}
 TAG_ACCOUNTS = defaultdict(list)
-for key, (_, _, tags) in ACCOUNTS.items():
+for key, (_, _, tags) in CONCEPTS.items():
     for tag in tags:
         TAG_ACCOUNTS[tag].append(key)
 QUARTERS = ("Q1", "Q2", "Q3", "Q4")
@@ -56,10 +68,15 @@ CUMULATIVE = ("Q1", "H1", "9M", "FY")
 PERIODS = ("FY", *QUARTERS, "H1", "9M")
 REPORT_PERIOD = {"FY": "FY", "Q1": "Q1", "Q2": "Q2", "Q3": "Q3", "Q4": "FY", "H1": "Q2", "9M": "Q3"}
 FORMS = {"10-K", "10-K/A", "10-Q", "10-Q/A"}
-FIELDS = ("cik", "fiscal_year", "period", "account", "value", "unit", "status", "start", "end",
+BASE_FIELDS = ("cik", "fiscal_year", "period", "account", "value", "unit", "status", "start", "end",
           "form", "filed", "accession", "filing_url", "taxonomy", "tag", "context_ref",
           "as_of", "catalog_version", "reported_units", "annual_value", "ytd_value", "ytd_start",
           "ytd_end", "ytd_accession", "ytd_filed", "ytd_filing_url", "reported_fp", "period_evidence")
+
+BALANCE_FIELDS = ("balance_formula", "balance_inputs", "balance_control", "current_value", "noncurrent_value", "balance_check_tag",
+                  "balance_check_assets", "balance_check_equity")
+FIELDS = BASE_FIELDS + BALANCE_FIELDS
+CALCULATED = ("calculado_q4", "calculado_balance")
 
 
 def statement_filings(block, forms=FORMS):
@@ -228,7 +245,7 @@ def fiscal_reports(facts, filings, as_of):
                     report = reports.get(fact.get("accn"))
                     if not report or fact.get("end") != report.end or fact.get("filed") != report.filed:
                         continue
-                    if fact.get("form") != report.form or fact.get("segment") or fact.get("val") is None:
+                    if fact.get("form") != report.form or fact.get("segment") or fact.get("scenario") or fact.get("val") is None:
                         continue
                     period = fact.get("fp")
                     allowed = ("FY",) if report.form.startswith("10-K") else ("Q1", "Q2", "Q3", "FY")
@@ -240,7 +257,7 @@ def fiscal_reports(facts, filings, as_of):
 
     by_close = defaultdict(list)
     for report in reports.values():
-        if not report.form.endswith("/A") or report.entries:
+        if not report.form.endswith("/A") or any(k in ACCOUNTS for k in report.entries):
             by_close[report.form[:4], report.end].append(report)
 
     by_period = defaultdict(list)
@@ -291,10 +308,95 @@ def fiscal_reports(facts, filings, as_of):
         candidate = candidates[0]
         if confirm_first_quarter(calendar, year, candidate, reports.values()):
             calendar[key] = candidate
+    restore_quarter_closes(facts, reports, calendar, errors)
     for key in conflicting_closes(calendar):
         errors[key] = "cronologia_incompatible"
         rejected[key] = calendar.pop(key)
     return calendar, errors, rejected
+
+
+def restore_quarter_closes(facts, reports, calendar, errors):
+    """Recover an incorrect Submissions close only from corroborated, same-accession XBRL contexts."""
+    pending = {r.accession: r for r in reports.values() if r.form == "10-Q" and not r.entries}
+    if not pending:
+        return
+    concepts = facts["facts"].get("us-gaap", {})
+    candidates = defaultdict(list)
+    for item in concepts.get("Assets", {}).get("units", {}).get("USD", []):
+        report = pending.get(item.get("accn"))
+        end = item.get("end")
+        period = item.get("fp")
+        if (not report or not end or end == report.end or end > report.filed or item.get("start")
+                or item.get("form") != report.form or item.get("filed") != report.filed
+                or period not in ("Q1", "Q2", "Q3") or not str(item.get("fy")).isdigit()
+                or item.get("segment") or item.get("scenario") or item.get("val") is None):
+            continue
+        year = int(item["fy"])
+        key = (year, period)
+        prior = calendar.get((year - 1, "FY"))
+        if (key in errors or key in calendar or not prior or prior.form != "10-K"
+                or not prior.end < end or not prior.filed < report.filed
+                or any(r is not report and r.end in (report.end, end) for r in reports.values())):
+            continue
+        window = {"Q1": "Q1", "Q2": "H1", "Q3": "9M"}[period]
+        start = period_start(calendar, year, period, end)
+        annual_start = period_start(calendar, year, window, end)
+        if not start or not annual_start:
+            continue
+        proposed = Report(report.accession, report.form, end, report.filed, defaultdict(list))
+        context = (report.accession, report.form, report.filed, end)
+        labels = set()
+        for tag, concept in concepts.items():
+            keys = TAG_ACCOUNTS.get(tag, ())
+            if not keys:
+                continue
+            for unit, observations in concept["units"].items():
+                for fact in observations:
+                    if ((fact.get("accn"), fact.get("form"), fact.get("filed"), fact.get("end")) != context
+                            or fact.get("segment") or fact.get("scenario") or fact.get("val") is None):
+                        continue
+                    labels.add((str(fact.get("fy")), fact.get("fp")))
+                    for account in keys:
+                        proposed.entries[account].append((tag, unit, fact.get("start"), fact["val"]))
+        if labels != {(str(year), period)}:
+            continue
+        assets = select_value(proposed, "assets", None)
+        total = select_value(proposed, "_balance_total", None)
+        if (assets["status"] != "observado" or total["status"] != "observado"
+                or Decimal(assets["value"]) != Decimal(total["value"])):
+            continue
+        if period == "Q1":
+            adjacent = calendar.get((year, "Q2"))
+            if not adjacent or not report.filed < adjacent.filed:
+                continue
+            next_start = period_start({key: proposed}, year, "Q2", adjacent.end)
+            if not next_start or period_start(calendar, year, "H1", adjacent.end) != annual_start:
+                continue
+            parts = ((proposed, start), (adjacent, next_start), (adjacent, annual_start))
+        else:
+            previous = "Q1" if period == "Q2" else "Q2"
+            adjacent = calendar.get((year, previous))
+            if not adjacent or not adjacent.filed < report.filed:
+                continue
+            if period_start(calendar, year, "Q1" if previous == "Q1" else "H1", adjacent.end) != annual_start:
+                continue
+            parts = ((adjacent, annual_start), (proposed, start), (proposed, annual_start))
+        if adjacent.form != "10-Q":
+            continue
+        for account in ("revenue", "net_income", "operating_income"):
+            inputs = [select_value(r, account, since) for r, since in parts]
+            if (all(v["status"] == "observado" for v in inputs) and len({v["tag"] for v in inputs}) == 1
+                    and Decimal(inputs[0]["value"]) + Decimal(inputs[1]["value"]) == Decimal(inputs[2]["value"])):
+                proposed.period_evidence = (
+                    f"Cierre de Submissions {report.end}. Cierre XBRL {end} verificado por balance, "
+                    f"10-K {prior.accession} y acumulados de {inputs[0]['tag']} en USD "
+                    f"de {report.accession} y {adjacent.accession}."
+                )
+                candidates[key].append(proposed)
+                break
+    for key, group in candidates.items():
+        if len(group) == 1 and sum(r.accession == group[0].accession for g in candidates.values() for r in g) == 1:
+            calendar[key] = group[0]
 
 
 def confirm_first_quarter(calendar, year, candidate, reports):
@@ -370,10 +472,69 @@ def select_value(report, account, start):
             usd = primary
     if len({Decimal(str(x[3])) for x in usd}) > 1:
         return {"status": "valor_ambiguo", "reported_units": units}
-    tags = ACCOUNTS[account][2]
+    tags = CONCEPTS[account][2]
     tag, unit, _, value = min(usd, key=lambda x: tags.index(x[0]))
     return {"status": "observado", "tag": tag, "taxonomy": "us-gaap", "value": str(value),
             "unit": unit, "reported_units": units}
+
+
+def liability_total(row, amounts, taxonomy, unit):
+    """Check the complete split against both sides of the same balance sheet.
+
+    Equity is a cross-check only, never a substitute for reported liabilities.
+    Use one declared noncurrent subtotal or one fixed set of line items. Never
+    search combinations of tags to make the numbers fit.
+    """
+    if not unit or row["status"] not in ("observado", "observado_ifrs", "cuenta_ausente", "sin_concepto_ifrs"):
+        return
+    if "current" not in amounts or "noncurrent" not in amounts:
+        return
+    current, noncurrent = amounts["current"], amounts["noncurrent"]
+    parts = [current, *noncurrent]
+    if any(value < 0 for _, value in parts):
+        return
+    long_term = sum(value for _, value in noncurrent)
+    candidate = current[1] + long_term
+    if not all(k in amounts for k in ("assets", "total", "equity")):
+        return
+    assets, total, equity = (amounts[k] for k in ("assets", "total", "equity"))
+    if assets[1] != total[1] or assets[1] != candidate + equity[1]:
+        return
+    row.update(balance_formula=" + ".join(tag for tag, _ in parts),
+               balance_inputs=json.dumps({tag: str(v) for tag, v in parts}, separators=(",", ":")),
+               current_value=str(current[1]), noncurrent_value=str(long_term),
+               balance_check_tag=equity[0], balance_check_equity=str(equity[1]), balance_check_assets=str(assets[1]))
+    if row["value"] is None:
+        row.update(status="calculado_balance", unit=unit, reported_units=unit, value=str(candidate),
+                   taxonomy=taxonomy, tag=None, balance_control="Calculado y conciliado")
+    else:
+        row["balance_control"] = ("Coincide" if Decimal(row["value"]) == candidate
+                                  else "Diferencia con el desglose")
+
+
+def us_liabilities(row, report):
+    if row["status"] not in ("cuenta_ausente", "observado") or "current_liabilities" not in report.entries:
+        return
+    if "_noncurrent_liabilities" in report.entries:
+        noncurrent = ["_noncurrent_liabilities"]
+    elif "long_term_debt" in report.entries and "_other_noncurrent" in report.entries:
+        noncurrent = ["long_term_debt", "_other_noncurrent"]
+        noncurrent.extend(k for k in ("_operating_lease", "_finance_lease") if k in report.entries)
+    else:
+        return
+    amounts = {"noncurrent": []}
+    for role, account in [("current", "current_liabilities"), ("assets", "assets"), ("total", "_balance_total"),
+                          ("equity", "total_equity" if "total_equity" in report.entries else "equity"),
+                          *(("noncurrent", k) for k in noncurrent)]:
+        value = select_value(report, account, None)
+        if value["status"] != "observado":
+            return
+        pair = (value["tag"], Decimal(value["value"]))
+        if role == "noncurrent":
+            amounts[role].append(pair)
+        else:
+            amounts[role] = pair
+    liability_total(row, amounts, "us-gaap", "USD")
 
 
 def calculate_q4(row, annual, third, annual_start):
@@ -437,6 +598,8 @@ def extract_statements(cik, facts, filings, years, accounts, as_of, periods=PERI
                 else:
                     row["start"] = start if duration else None
                     row.update(select_value(report, account, row["start"]))
+                    if account == "liabilities":
+                        us_liabilities(row, report)
                     if period == "Q4" and duration and row["status"] == "periodo_incompatible":
                         annual_start = period_start(calendar, year, "FY", report.end)
                         third = calendar.get((year, "Q3"))

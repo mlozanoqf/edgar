@@ -10,7 +10,7 @@ import pyarrow as pa
 import streamlit as st
 from streamlit.errors import StreamlitSecretNotFoundError
 
-from annual_data import ACCOUNTS, BASIC, CATALOG_VERSION, FIELDS, PERIODS, QUARTERS, REVENUE_BASES
+from annual_data import ACCOUNTS, BALANCE_FIELDS, BASIC, CALCULATED, CATALOG_VERSION, FIELDS, PERIODS, QUARTERS, REVENUE_BASES
 from annual_sources import (
     DEFAULT_ROOT, current_snapshot, get_json, live_catalog, live_rows,
     snapshot_coverage, snapshot_ifrs, snapshot_rows, valid_contact,
@@ -31,7 +31,7 @@ LIVE_FIELDS = (*FIELDS, "first_sec_filing", "foreign_forms", "sic", "sicDescript
 LIVE_SCHEMA = pa.schema([(k, pa.int32() if k == "fiscal_year" else pa.string()) for k in LIVE_FIELDS])
 
 
-@st.cache_resource(ttl=3600, show_spinner=False)
+@st.cache_resource(ttl=300, show_spinner=False)
 def sync_release(root, catalog_version):
     # Include the schema version in Streamlit's cache key across hot deployments.
     refresh(root)
@@ -194,23 +194,22 @@ def account_pickers(coverage, total):
     available = [a for a in ACCOUNTS if counts.at[a, "available"]]
     if available and not set(chosen).intersection(available):
         if manual:
-            st.info("Ninguna cuenta seleccionada tiene cifras en esta consulta. Hay datos en otras cuentas.")
+            st.info("Hay cifras en otras cuentas.")
         else:
             chosen = available
-            st.info("Las cuentas básicas están vacías. Se seleccionaron las cuentas con cifras disponibles.")
     # Preserve an explicitly chosen tag across queries. Do not export it twice.
     duplicate = "revenue" if alias in chosen else alias
-    visible = [a for a in ACCOUNTS if a != duplicate]
+    visible = [a for a in ACCOUNTS if a != duplicate and (a in BASIC or a in available or a in chosen)]
     chosen = [a for a in visible if a in chosen]
     st.session_state["selected_accounts"] = chosen
     complete = [a for a in visible if counts.at[a, "available"] == total]
     head, action = st.columns([2, 1], vertical_alignment="center")
-    head.caption(f"{len(complete)} cuentas con cobertura completa · {total:,} observaciones por cuenta")
+    head.caption(f"{total:,} observaciones por cuenta · {len(complete)} cuentas completas")
     with action.container(horizontal=True, horizontal_alignment="right"):
         if chosen and chosen == complete:
             st.button("Volver a las básicas", on_click=select_accounts, args=(BASIC,))
-        else:
-            st.button("Elegir las completas", disabled=not complete, on_click=select_accounts,
+        elif complete:
+            st.button("Elegir las completas", on_click=select_accounts,
                       args=(complete,), help="Selecciona todas las cuentas con datos en cada empresa y periodo.")
 
     def account_row(key):
@@ -237,19 +236,10 @@ def account_pickers(coverage, total):
             for key in primary:
                 account_row(key)
             other = sum(a in chosen for a in extra)
-            with st.expander(f"Otras cuentas ({len(extra)})" + (f" · {other} en la selección" if other else "")):
-                for key in extra:
-                    account_row(key)
-    revenue_tag = counts.at["revenue", "single_tag"]
-    if any(counts.at[a, "available"] > counts.at["revenue", "available"]
-           for a in ("revenues_total", "net_sales", "contract_revenue", "contract_revenue_incl_tax")):
-        st.caption("Hay periodos con varias definiciones de ingresos. En «Otras cuentas» puedes ver las cifras por separado. Un espacio vacío no equivale a ventas de cero.")
-    elif counts.at["revenue", "available"]:
-        if pd.isna(revenue_tag):
-            st.caption("Las definiciones de ingresos varían en esta consulta. Revisa la etiqueta de cada importe en Fuentes o en el CSV.")
-        elif revenue_tag in REVENUE_BASES:
-            description = REVENUE_BASES[revenue_tag]
-            st.caption(f"Ingresos según la etiqueta del emisor · {description}")
+            if extra:
+                with st.expander(f"Otras cuentas ({len(extra)})" + (f" · {other} en la selección" if other else "")):
+                    for key in extra:
+                        account_row(key)
     return chosen
 
 
@@ -286,7 +276,7 @@ def show_results(frame, accounts, periods, years, full_export=None):
     checks = reconciliations(frame)
     data = export_periods(frame, periods, checks)
     missing = data.value.isna()
-    derived = data.status.eq("calculado_q4")
+    derived = data.status.isin(CALCULATED)
     direct = len(data) - missing.sum() - derived.sum()
     left, right = st.columns([2, 1], vertical_alignment="center")
     count = f"{len(accounts)} cuentas" if len(accounts) > 1 else "1 cuenta"
@@ -301,14 +291,11 @@ def show_results(frame, accounts, periods, years, full_export=None):
     annual = checks[checks.referencia.eq("FY")]
     gaps = annual.control.eq("Diferencia").sum()
     changes = annual.cambio_etiqueta.sum()
-    if gaps or changes:
-        notes = []
-        if gaps:
-            notes.append(f"{gaps:,} con diferencia entre trimestres y anual")
-        if changes:
-            notes.append(f"{changes:,} con cambio de etiqueta")
-        st.caption("Controles por empresa, ejercicio y cuenta · " + " · ".join(notes) +
-                   ". Consulta Conciliación o las columnas de control del CSV.")
+    differences = data.get("balance_control", pd.Series(dtype=str)).eq("Diferencia con el desglose").sum()
+    if gaps or changes or differences:
+        alerts = [f"{n:,} {text}" for n, text in ((gaps, "diferencias anuales"), (changes, "cambios de etiqueta"),
+                                                 (differences, "diferencias en pasivos")) if n]
+        st.caption(" · ".join(alerts))
     mode = st.segmented_control("Revisar", ["Tabla", "Faltantes", "Conciliación", "Fuentes"], default="Tabla",
                                 label_visibility="collapsed", key="review")
     if mode == "Faltantes":
@@ -340,25 +327,24 @@ def show_results(frame, accounts, periods, years, full_export=None):
     elif mode == "Fuentes":
         st.caption("Valores en USD. Company Facts agrupa conceptos estándar a nivel del emisor y omite el identificador XML del contexto.")
         detail = show_evidence(data)
-        if detail.period_evidence.notna().any():
-            st.caption("La columna «Verificación del periodo» identifica la etiqueta original y los informes usados para confirmar el trimestre.")
+        basis = [k for k in BALANCE_FIELDS if k in detail and detail[k].notna().any()]
         st.dataframe(detail[["ticker", "periodo", "cuenta", "value", "motivo", "definicion_ingresos", "start", "end",
-                             "filed", "tag", "reported_fp", "period_evidence",
+                             "filed", "tag", *basis, "reported_fp", "period_evidence",
                              "filing_url", "ytd_filing_url"]], hide_index=True,
                      column_config={"definicion_ingresos": "Definición de ingresos", "reported_fp": "Periodo declarado",
-                                    "period_evidence": "Verificación del periodo",
+                                    "balance_formula": "Suma", "balance_inputs": "Componentes",
+                                    "balance_control": "Control de pasivos", "current_value": "Pasivo corriente",
+                                    "noncurrent_value": "Pasivo no corriente", "period_evidence": "Verificación del periodo",
                                     "filing_url": st.column_config.LinkColumn("Informe", display_text="Ver"),
                                     "ytd_filing_url": st.column_config.LinkColumn("9 meses", display_text="Ver")})
     else:
         note = "Millones de USD en pantalla · CSV en USD sin escalar"
         if derived.any():
-            note += " · \\* T4 calculado como año menos nueve meses"
+            note += " · \\* Importe calculado"
         if missing.any():
             note += " · — Dato faltante"
         st.caption(note)
         st.dataframe(table_for(data, accounts, "Millones de USD"), hide_index=True, height=395)
-        if missing.any():
-            st.caption("En Faltantes puedes consultar el motivo de cada celda vacía y el enlace al informe.")
 
 
 def select_fiscal_year(year, quarterly):
@@ -382,7 +368,6 @@ def offer_fiscal_year(year, quarterly, rows):
                  f"cerró el {close}. La búsqueda usa el año fiscal que figura en el informe.")
     else:
         st.write(f"El informe {first.form} contiene importes anuales para ese ejercicio.")
-    st.caption("La selección actual queda fuera de esa cobertura. La disponibilidad varía por cuenta.")
     st.button(f"Ver {label} de {year}", type="primary", on_click=select_fiscal_year, args=(year, quarterly))
     st.link_button("Ver informe en la SEC", first.filing_url)
     return True
@@ -395,22 +380,20 @@ def switch_to_annual():
 def show_ifrs(data, years):
     export = ifrs_export(data)
     reported = export.value.notna()
+    calculated = export.status.isin(CALCULATED)
     currencies = sorted(export.unit.dropna().unique())
     label = currencies[0] if len(currencies) == 1 else "moneda por fila"
     st.markdown("**Balance y resultados anuales · IFRS**")
-    st.caption(f"{reported.sum():,} importes reportados · {(~reported).sum():,} faltantes · "
-               "Millones en pantalla y unidades completas en el CSV. Sin conversión de moneda.")
-    if len(currencies) > 1:
-        st.info("Hay varias monedas. Usa la columna «unit» del CSV para separar los importes.")
+    st.caption(f"{reported.sum() - calculated.sum():,} reportados · {calculated.sum():,} calculados · "
+               f"{(~reported).sum():,} faltantes · Millones en pantalla, unidades en el CSV" +
+               (r" · \* Importe calculado" if calculated.any() else ""))
     st.download_button(f"Descargar CSV anual IFRS · {label}", export.to_csv(index=False).encode("utf-8-sig"),
                        f"edgar_ifrs_anual_{years[0]}_{years[-1]}.csv", mime="text/csv",
                        type="primary", on_click="ignore")
     st.dataframe(ifrs_table(export), hide_index=True)
-    if (~reported).any():
-        st.caption("El guion identifica un faltante. El CSV incluye su motivo y conserva los ceros reportados.")
     with st.expander("Fuentes y faltantes IFRS"):
         st.dataframe(export[["ticker", "fiscal_year", "cuenta", "value", "unit", "motivo", "start", "end",
-                             "form", "filed", "account", "filing_url"]], hide_index=True, column_config={
+                             "form", "filed", "account", *[k for k in BALANCE_FIELDS if k in export], "filing_url"]], hide_index=True, column_config={
             "fiscal_year": "Ejercicio", "value": "Importe", "unit": "Moneda", "account": "Etiqueta buscada",
             "filing_url": st.column_config.LinkColumn("Informe", display_text="Ver")})
 
@@ -425,9 +408,6 @@ def foreign_panel(companies, annual, years, periods, only_foreign, has_us_annual
     if only_foreign:
         if periods == QUARTERS:
             st.subheader("Sin serie trimestral compatible")
-            st.write(f"La SEC registra informes anuales {form_label}. Para esta selección no hay cifras "
-                     "trimestrales compatibles de 10-Q y 10-K. Los comunicados 6-K pueden incluir resultados "
-                     "parciales y no se usan para construir trimestres.")
         if has_us_annual and periods == QUARTERS:
             st.caption("Hay cifras anuales US GAAP en USD para esta selección.")
             st.button("Ver datos anuales", type="primary", on_click=switch_to_annual)
@@ -440,10 +420,8 @@ def foreign_panel(companies, annual, years, periods, only_foreign, has_us_annual
                         "compatibles para las cuentas y ejercicios seleccionados en Company Facts.")
         elif periods == QUARTERS:
             currency = units[0] if len(units) == 1 else "moneda por fila"
-            available = sorted(found.fiscal_year.unique())
             if len(companies) == 1:
-                st.caption(f"IFRS · {currency} · {annual_count} de {len(years)} ejercicios con datos. "
-                           "Disponibles en " + ", ".join(str(y) for y in available) + ".")
+                st.caption(f"IFRS · {currency} · {annual_count} de {len(years)} ejercicios con datos.")
             else:
                 st.caption(f"Hay datos anuales IFRS para {found.cik.nunique():,} empresas.")
             st.button("Ver datos anuales IFRS", type="primary", on_click=switch_to_annual)
@@ -459,8 +437,6 @@ def foreign_panel(companies, annual, years, periods, only_foreign, has_us_annual
         else:
             with st.expander(f"Descarga anual IFRS por separado · {found.cik.nunique():,} con datos"):
                 show_ifrs(annual, years)
-            st.caption("Las cuentas de abajo corresponden a US GAAP en USD. El panel conserva todas las "
-                       "empresas y marca los datos que faltan bajo esa norma.")
 
 
 def render_explorer():
@@ -589,7 +565,6 @@ def render_explorer():
             st.write("Los informes IFRS incluyen varias monedas y no se pudo verificar una sola moneda común.")
         else:
             st.write(status_label(reason))
-        st.caption(f"Cobertura revisada de {first} a {last}. La ausencia de importes no indica que la empresa no existiera.")
         st.link_button("Ver informes en la SEC", f"https://www.sec.gov/edgar/browse/?CIK={ciks[0]}")
         return
     queried_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -613,8 +588,7 @@ def render_explorer():
             st.write("El emisor figura en EDGAR, pero la SEC no ofrece una ficha de Company Facts "
                      "para este CIK. No hay cifras estructuradas que descargar desde esa fuente.")
         else:
-            for code in sorted(rows.status.unique()):
-                st.write(status_label(code))
+            st.write(status_label(rows.status.value_counts().index[0]))
         if periods == QUARTERS:
             us_annual = (live.loc[live.period.eq("FY"), "value"].notna().any() if use_live
                          else totals.at[ciks[0], "us_years"] > 0)

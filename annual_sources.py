@@ -191,11 +191,11 @@ def snapshot_coverage(folder, ciks, years, periods, allow_calculated=True):
     with duckdb.connect(config={"threads": 2, "memory_limit": "192MB"}) as db:
         return db.execute("""
             SELECT account, count(*) AS available, count(DISTINCT cik) AS issuers,
-                   count(*) FILTER (WHERE status = 'calculado_q4') AS calculated,
+                   count(*) FILTER (WHERE status IN ('calculado_q4', 'calculado_balance')) AS calculated,
                    CASE WHEN count(tag) = count(*) AND min(tag) = max(tag) THEN min(tag) END AS single_tag
             FROM read_parquet(?)
             WHERE cik IN (SELECT unnest(?)) AND fiscal_year IN (SELECT unnest(?))
               AND period IN (SELECT unnest(?))
-              AND (status = 'observado' OR (? AND status = 'calculado_q4'))
+              AND (status = 'observado' OR (? AND status IN ('calculado_q4', 'calculado_balance')))
             GROUP BY account
         """, [str(folder / "annual.parquet"), list(ciks), list(years), list(periods), allow_calculated]).df()

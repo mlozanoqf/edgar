@@ -11,7 +11,7 @@ import duckdb
 import pyarrow.parquet as pq
 import requests
 
-from annual_data import ACCOUNTS, CATALOG_VERSION, FIELDS, PERIODS
+from annual_data import ACCOUNTS, BASE_FIELDS, CATALOG_VERSION, FIELDS, PERIODS
 from annual_sources import current_snapshot
 from ifrs_data import IFRS_ACCOUNTS
 
@@ -30,11 +30,12 @@ def validate(folder, info):
     if (not info["observed"] or expected != info["expected"] or
             sum(info["statuses"].values()) != expected or tuple(info["periods"]) != PERIODS):
         raise ValueError("El manifiesto no corresponde a la cobertura del catálogo.")
+    columns_needed = FIELDS if info.get("balance_policy") else BASE_FIELDS
     for file, rows, columns in [
         ("issuers.parquet", info["issuers"], ("cik", "company", "ticker", "sic", "sicDescription",
                                              "first_sec_filing", "foreign_forms")),
-        ("annual.parquet", expected, FIELDS),
-        ("ifrs.parquet", info["ifrs_rows"], FIELDS),
+        ("annual.parquet", expected, columns_needed),
+        ("ifrs.parquet", info["ifrs_rows"], columns_needed),
     ]:
         with pq.ParquetFile(folder / file) as parquet:
             if parquet.metadata.num_rows != rows or set(columns) - set(parquet.schema.names):
@@ -47,9 +48,9 @@ def audit_statements(folder):
         db.read_parquet(str(folder / "annual.parquet")).create_view("statements")
         errors = db.execute("""
             SELECT count(*) FROM statements WHERE
-                (value IS NOT NULL) <> (status IN ('observado', 'calculado_q4'))
+                (value IS NOT NULL) <> (status IN ('observado', 'calculado_q4', 'calculado_balance'))
                 OR (value IS NOT NULL AND
-                    (unit IS DISTINCT FROM 'USD' OR tag IS NULL OR accession IS NULL OR "end" IS NULL
+                    (unit IS DISTINCT FROM 'USD' OR (tag IS NULL AND status <> 'calculado_balance') OR accession IS NULL OR "end" IS NULL
                      OR filed IS NULL OR filed > as_of OR "end" > filed))
                 OR (form IN ('20-F','40-F','20-F/A','40-F/A') AND period <> 'FY')
                 OR (form LIKE '10-Q%' AND reported_fp = 'FY' AND
@@ -80,11 +81,11 @@ def audit_ifrs(folder):
                 HAVING count(*) <> ? OR count(DISTINCT account) <> ?
                     OR count(DISTINCT unit) > 1 OR count(DISTINCT accession) > 1
                     OR bool_or(period <> 'FY' OR taxonomy IS DISTINCT FROM 'ifrs-full'
-                        OR (value IS NOT NULL) <> (status = 'observado_ifrs')
+                        OR (value IS NOT NULL) <> (status IN ('observado_ifrs','calculado_balance'))
                         OR (value IS NOT NULL AND (
                             accession IS NULL OR "end" IS NULL OR filed IS NULL OR filed > as_of
                             OR form IS NULL OR form NOT IN ('20-F','40-F','20-F/A','40-F/A')
-                            OR tag IS DISTINCT FROM account OR unit IS NULL OR NOT regexp_full_match(unit, '[A-Z]{3}')
+                            OR (tag IS DISTINCT FROM account AND status <> 'calculado_balance') OR unit IS NULL OR NOT regexp_full_match(unit, '[A-Z]{3}')
                             OR (account IN (SELECT unnest(?))) <> ("start" IS NOT NULL))))
             )
         """, [len(IFRS_ACCOUNTS), len(IFRS_ACCOUNTS),

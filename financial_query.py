@@ -5,7 +5,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import pandas as pd
 
-from annual_data import ACCOUNTS, REVENUE_BASES
+from annual_data import ACCOUNTS, BALANCE_FIELDS, CALCULATED, REVENUE_BASES
 from ifrs_data import IFRS_ACCOUNTS
 
 SCALES = {"Millones": 1_000_000, "USD": 1, "Miles de USD": 1_000, "Millones de USD": 1_000_000}
@@ -16,8 +16,9 @@ REASONS = {
     "sin_anual_ifrs": "Sin cifras IFRS identificables del informe de ese ejercicio en Company Facts",
     "sin_concepto_ifrs": "Sin importe IFRS de esta cuenta para las fechas del informe",
     "moneda_ifrs_incompatible": "Sin moneda común inequívoca para esta cifra y los totales del informe",
+    "calculado_balance": "Pasivo corriente y no corriente, verificado contra el balance",
     "calculado_q4": "T4 calculado · año menos nueve meses",
-    "solo_reportados": "El T4 solo está disponible por diferencia",
+    "solo_reportados": "Solo disponible por cálculo",
     "antes_del_historial_sec": "Año anterior a la primera presentación de este CIK en EDGAR",
     "sin_10k_identificado": "Sin informe anual US GAAP identificable para ese ejercicio al corte",
     "sin_10q_identificado": "Sin 10-Q identificable para ese trimestre al corte",
@@ -51,10 +52,10 @@ def status_label(code):
 def apply_policy(frame, allow_calculated=True):
     frame = frame.copy()
     if not allow_calculated:
-        mask = frame.status.eq("calculado_q4")
+        mask = frame.status.isin(CALCULATED)
         values = ["value", "unit", "tag", "taxonomy", "annual_value", "ytd_value",
                   "ytd_start", "ytd_end", "ytd_accession", "ytd_filed", "ytd_filing_url"]
-        frame.loc[mask, values] = None
+        frame.loc[mask, values + [c for c in BALANCE_FIELDS if c in frame]] = None
         frame.loc[mask, "status"] = "solo_reportados"
     if "first_sec_filing" in frame:
         first = pd.to_numeric(frame.first_sec_filing.astype("string").str[:4], errors="coerce")
@@ -65,7 +66,7 @@ def apply_policy(frame, allow_calculated=True):
 
 def live_coverage(frame, periods):
     available = frame[frame.period.isin(periods) & frame.value.notna()].copy()
-    available["calculated"] = available.status.eq("calculado_q4")
+    available["calculated"] = available.status.isin(CALCULATED)
     grouped = available.groupby("account")
     result = grouped.agg(available=("cik", "size"), issuers=("cik", "nunique"),
                          calculated=("calculated", "sum"), single_tag=("tag", "first"))
@@ -120,7 +121,7 @@ def table_for(frame, accounts, scale):
     display = frame[["ticker", "account"]].copy()
     display["Periodo"] = period_label(frame)
     display["Importe"] = frame.value.map(lambda v: display_value(v, scale))
-    calculated = frame.status.eq("calculado_q4")
+    calculated = frame.status.isin(CALCULATED)
     display.loc[calculated, "Importe"] += " *"
     wide = display.pivot(index=["ticker", "Periodo"], columns="account", values="Importe")
     wide = wide.reindex(columns=accounts).rename(columns={a: ACCOUNTS[a][0] for a in accounts})
@@ -227,7 +228,7 @@ def ifrs_export(frame):
     cols = ["ticker", "cik", "company", "fiscal_year", "period", "cuenta", "value", "unit", "motivo",
             "account", "base", "status", "taxonomy", "tag", "reported_units", "start", "end", "form", "filed",
             "accession", "filing_url", "as_of", "source", "source_version", "source_sha256", "queried_at",
-            "catalog_version", "sic", "sicDescription"]
+            "catalog_version", "sic", "sicDescription", *BALANCE_FIELDS]
     return data[[c for c in cols if c in data]]
 
 
@@ -237,6 +238,7 @@ def ifrs_table(data):
     if groups.unit.nunique().gt(1).any():
         raise ValueError("No se pueden combinar monedas de un mismo ejercicio.")
     display = data.assign(importe=data.value.map(lambda v: display_value(v, "Millones")))
+    display.loc[display.status.isin(CALCULATED), "importe"] += " *"
     wide = display.pivot(index=index, columns="account", values="importe")
     wide = wide.reindex(columns=IFRS_ACCOUNTS)
     wide.insert(0, "Moneda", groups.unit.first().fillna("—"))
