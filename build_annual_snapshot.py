@@ -119,7 +119,7 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of):
         issuer_catalog(tickers, pd.DataFrame(metadata)).to_parquet(stage / "issuers.parquet", index=False)
         manifest = {
             "version": version, "catalog_version": CATALOG_VERSION, "as_of": as_of,
-            "fiscal_policy": 3, "balance_policy": 1, "built_at": datetime.now(timezone.utc).isoformat(), "first_year": first, "last_year": last,
+            "fiscal_policy": 3, "balance_policy": 2, "built_at": datetime.now(timezone.utc).isoformat(), "first_year": first, "last_year": last,
             "periods": PERIODS, "issuers": len(ciks), "observed": statuses["observado"], "statuses": dict(statuses),
             "ifrs_rows": ifrs_count, "expected": len(ciks) * len(years) * len(ACCOUNTS) * len(PERIODS),
             "sources_sha256": {k: content_hash(p) for k, p in

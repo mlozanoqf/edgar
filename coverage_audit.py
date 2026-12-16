@@ -256,16 +256,17 @@ def audit_liabilities(folder):
                 if db.execute("SELECT count(*) FROM balances WHERE status='calculado_balance'").fetchone()[0]:
                     raise ValueError("Falta el desglose de pasivos calculados.")
                 continue
-            rows = db.execute("""
+            redeemable = "balance_check_redeemable" if "balance_check_redeemable" in columns else "NULL"
+            rows = db.execute(f"""
                 SELECT cik, accession, account, period, value, unit, status, taxonomy, tag,
                        balance_inputs, balance_formula, current_value, noncurrent_value, balance_check_assets,
-                       balance_check_equity, balance_check_tag, balance_control, "start", "end", filed, as_of
+                       balance_check_equity, balance_check_tag, balance_control, "start", "end", filed, as_of, {redeemable}
                 FROM balances WHERE status = 'calculado_balance' OR balance_inputs IS NOT NULL
             """).fetchall()
             seen, covered = set(), set()
             exact = different = derived = 0
             for (cik, acc, key, period, val, unit, status, tax, tag, inputs, formula, current, long_term,
-                 assets, equity, equity_tag, control, start, end, filed, cutoff) in rows:
+                 assets, equity, equity_tag, control, start, end, filed, cutoff, redeemable_value) in rows:
                 source = (cik, acc)
                 if (not all((acc, val, unit, inputs, current, long_term, assets, equity, end, filed, cutoff))
                         or key != account or tax != taxonomy or start is not None or not end <= filed <= cutoff):
@@ -279,16 +280,25 @@ def audit_liabilities(folder):
                     valid |= (components[:2] == [current_tag, "LongTermDebtNoncurrent"] and len(parts) >= 3
                               and components[2] in other and set(components[3:]) <= {
                                   "OperatingLeaseLiabilityNoncurrent", "FinanceLeaseLiabilityNoncurrent"})
+                    valid |= components == [current_tag, "LongTermDebtNoncurrent", "LiabilitiesOtherThanLongtermDebtNoncurrent"]
+                    valid |= components == [current_tag, "LongTermDebtNoncurrent",
+                                             "DeferredTaxAndOtherLiabilitiesNoncurrent", "OtherLiabilitiesNoncurrent"]
+                    valid |= (components[:2] == [current_tag, "LongTermDebtAndCapitalLeaseObligations"]
+                              and ((len(parts) == 3 and components[2] in other)
+                                   or components[2:] == ["OtherLiabilitiesNoncurrent", "DeferredIncomeTaxLiabilitiesNet"]))
                     equity_tags = {"StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"}
                 else:
+                    valid &= redeemable_value is None
                     equity_tags = {"Equity"}
+                separate = Decimal(redeemable_value) if redeemable_value is not None else Decimal(0)
                 subtotal = sum(Decimal(v) for v in parts.values())
                 calculated = status == "calculado_balance"
                 matches = subtotal == Decimal(val)
                 expected = "Calculado y conciliado" if calculated else ("Coincide" if matches else "Diferencia con el desglose")
                 if (not valid or equity_tag not in equity_tags or formula != " + ".join(parts)
                         or any(Decimal(v) < 0 for v in parts.values()) or Decimal(parts[current_tag]) != Decimal(current)
-                        or subtotal != Decimal(current) + Decimal(long_term) or subtotal + Decimal(equity) != Decimal(assets)
+                        or subtotal != Decimal(current) + Decimal(long_term)
+                        or separate < 0 or subtotal + Decimal(equity) + separate != Decimal(assets)
                         or control != expected or (calculated and (not matches or tag is not None))
                         or (not calculated and tag != "Liabilities")):
                     raise ValueError(f"Desglose de pasivos incompatible en {cik}, informe {acc}.")

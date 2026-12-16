@@ -55,6 +55,12 @@ SUPPORT = {
     "_other_noncurrent": ("", "instant", ("OtherLiabilitiesNoncurrent",
                                               "DeferredIncomeTaxesAndOtherLiabilitiesNoncurrent",
                                               "DeferredTaxAndOtherLiabilitiesNoncurrent")),
+    "_other_only": ("", "instant", ("OtherLiabilitiesNoncurrent",)),
+    "_tax_and_other": ("", "instant", ("DeferredTaxAndOtherLiabilitiesNoncurrent",)),
+    "_other_than_debt": ("", "instant", ("LiabilitiesOtherThanLongtermDebtNoncurrent",)),
+    "_debt_with_leases": ("", "instant", ("LongTermDebtAndCapitalLeaseObligations",)),
+    "_deferred_tax": ("", "instant", ("DeferredIncomeTaxLiabilitiesNet",)),
+    "_redeemable": ("", "instant", ("RedeemableNoncontrollingInterestEquityCarryingAmount",)),
     "_balance_total": ("", "instant", ("LiabilitiesAndStockholdersEquity",)),
     "_noncurrent_liabilities": ("", "instant", ("LiabilitiesNoncurrent",)),
 }
@@ -73,8 +79,9 @@ BASE_FIELDS = ("cik", "fiscal_year", "period", "account", "value", "unit", "stat
           "as_of", "catalog_version", "reported_units", "annual_value", "ytd_value", "ytd_start",
           "ytd_end", "ytd_accession", "ytd_filed", "ytd_filing_url", "reported_fp", "period_evidence")
 
-BALANCE_FIELDS = ("balance_formula", "balance_inputs", "balance_control", "current_value", "noncurrent_value", "balance_check_tag",
+BALANCE_FIELDS_V1 = ("balance_formula", "balance_inputs", "balance_control", "current_value", "noncurrent_value", "balance_check_tag",
                   "balance_check_assets", "balance_check_equity")
+BALANCE_FIELDS = BALANCE_FIELDS_V1 + ("balance_check_redeemable",)
 FIELDS = BASE_FIELDS + BALANCE_FIELDS
 CALCULATED = ("calculado_q4", "calculado_balance")
 
@@ -498,11 +505,15 @@ def liability_total(row, amounts, taxonomy, unit):
     if not all(k in amounts for k in ("assets", "total", "equity")):
         return
     assets, total, equity = (amounts[k] for k in ("assets", "total", "equity"))
-    if assets[1] != total[1] or assets[1] != candidate + equity[1]:
+    # Temporary equity is presented outside both liabilities and permanent equity.
+    redeemable = amounts.get("redeemable")
+    separate = redeemable[1] if redeemable else Decimal(0)
+    if separate < 0 or assets[1] != total[1] or assets[1] != candidate + equity[1] + separate:
         return
     row.update(balance_formula=" + ".join(tag for tag, _ in parts),
                balance_inputs=json.dumps({tag: str(v) for tag, v in parts}, separators=(",", ":")),
                current_value=str(current[1]), noncurrent_value=str(long_term),
+               balance_check_redeemable=str(separate) if redeemable else None,
                balance_check_tag=equity[0], balance_check_equity=str(equity[1]), balance_check_assets=str(assets[1]))
     if row["value"] is None:
         row.update(status="calculado_balance", unit=unit, reported_units=unit, value=str(candidate),
@@ -515,17 +526,34 @@ def liability_total(row, amounts, taxonomy, unit):
 def us_liabilities(row, report):
     if row["status"] not in ("cuenta_ausente", "observado") or "current_liabilities" not in report.entries:
         return
-    if "_noncurrent_liabilities" in report.entries:
+    entries = report.entries
+    if "_noncurrent_liabilities" in entries:
         noncurrent = ["_noncurrent_liabilities"]
-    elif "long_term_debt" in report.entries and "_other_noncurrent" in report.entries:
-        noncurrent = ["long_term_debt", "_other_noncurrent"]
-        noncurrent.extend(k for k in ("_operating_lease", "_finance_lease") if k in report.entries)
+    elif "long_term_debt" in entries and "_other_noncurrent" in entries:
+        if "_tax_and_other" in entries and "_other_only" in entries:
+            # Two separate face lines. Lease detail may be included in them.
+            noncurrent = ["long_term_debt", "_tax_and_other", "_other_only"]
+        else:
+            noncurrent = ["long_term_debt", "_other_noncurrent"]
+            noncurrent.extend(k for k in ("_operating_lease", "_finance_lease") if k in entries)
+    elif "long_term_debt" in entries and "_other_than_debt" in entries:
+        # Only when the detailed lines are unavailable. The ex-debt tag can
+        # repeat an individual line from the notes and omit lease obligations.
+        noncurrent = ["long_term_debt", "_other_than_debt"]
+    elif "_debt_with_leases" in entries and "_other_noncurrent" in entries:
+        # Debt already includes leases. Never add the individual notes again.
+        noncurrent = ["_debt_with_leases", "_other_noncurrent"]
+        if "_other_only" in entries and "_deferred_tax" in entries:
+            noncurrent.append("_deferred_tax")
     else:
         return
     amounts = {"noncurrent": []}
-    for role, account in [("current", "current_liabilities"), ("assets", "assets"), ("total", "_balance_total"),
-                          ("equity", "total_equity" if "total_equity" in report.entries else "equity"),
-                          *(("noncurrent", k) for k in noncurrent)]:
+    roles = [("current", "current_liabilities"), ("assets", "assets"), ("total", "_balance_total"),
+             ("equity", "total_equity" if "total_equity" in entries else "equity")]
+    roles.extend(("noncurrent", k) for k in noncurrent)
+    if "_redeemable" in entries:
+        roles.append(("redeemable", "_redeemable"))
+    for role, account in roles:
         value = select_value(report, account, None)
         if value["status"] != "observado":
             return

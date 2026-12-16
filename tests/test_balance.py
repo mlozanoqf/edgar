@@ -82,6 +82,66 @@ class BalanceTests(unittest.TestCase):
         self.add("FinanceLeaseLiabilityNoncurrent", 1)
         self.assertIsNone(self.rows()[0]["value"])
 
+    def test_redeemable_interest_is_separate_from_liabilities_and_equity(self):
+        del self.tags["LiabilitiesNoncurrent"]
+        self.add("LongTermDebtNoncurrent", 15)
+        self.add("OperatingLeaseLiabilityNoncurrent", 10)
+        self.add("FinanceLeaseLiabilityNoncurrent", 3)
+        self.add("DeferredIncomeTaxesAndOtherLiabilitiesNoncurrent", 8)
+        self.assertIsNone(self.rows()[0]["value"])
+        tag = "RedeemableNoncontrollingInterestEquityCarryingAmount"
+        self.add(tag, 4)
+        row, = self.rows()
+        self.assertEqual((row["value"], row["balance_check_redeemable"]), ("66", "4"))
+        self.assertNotIn(tag, row["balance_formula"])
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            data = pd.DataFrame([row])
+            data.iloc[:0].to_parquet(folder / "ifrs.parquet")
+            data.to_parquet(folder / "annual.parquet")
+            self.assertEqual(audit_liabilities(folder)[0], ("us-gaap", 1, 1, 0, 0))
+            data.loc[0, "balance_check_redeemable"] = "0"
+            data.to_parquet(folder / "annual.parquet")
+            with self.assertRaisesRegex(ValueError, "pasivos"):
+                audit_liabilities(folder)
+        self.add(tag, 5)
+        self.assertIsNone(self.rows()[0]["value"])
+
+    def test_combined_debt_does_not_add_lease_notes_twice(self):
+        del self.tags["LiabilitiesNoncurrent"]
+        self.add("LongTermDebtAndCapitalLeaseObligations", 31)
+        self.add("OperatingLeaseLiabilityNoncurrent", 5)
+        self.add("OtherLiabilitiesNoncurrent", 4)
+        self.assertIsNone(self.rows()[0]["value"])
+        self.add("DeferredIncomeTaxLiabilitiesNet", 5)
+        row, = self.rows()
+        self.assertEqual(row["value"], "70")
+        self.assertNotIn("OperatingLease", row["balance_formula"])
+        del self.tags["OtherLiabilitiesNoncurrent"]
+        self.add("DeferredIncomeTaxesAndOtherLiabilitiesNoncurrent", 9)
+        self.assertEqual(self.rows()[0]["value"], "70")
+        self.assertNotIn("DeferredIncomeTaxLiabilitiesNet", self.rows()[0]["balance_formula"])
+
+    def test_distinct_noncurrent_lines_and_explicit_ex_debt_subtotal(self):
+        del self.tags["LiabilitiesNoncurrent"]
+        self.add("LongTermDebtNoncurrent", 30)
+        self.add("OtherLiabilitiesNoncurrent", 4)
+        self.add("DeferredTaxAndOtherLiabilitiesNoncurrent", 6)
+        self.add("FinanceLeaseLiabilityNoncurrent", 3)
+        self.assertEqual(self.rows()[0]["value"], "70")
+        del self.tags["DeferredTaxAndOtherLiabilitiesNoncurrent"]
+        self.add("OperatingLeaseLiabilityNoncurrent", 3)
+        self.add("LiabilitiesOtherThanLongtermDebtNoncurrent", 4)
+        self.assertEqual(self.rows()[0]["value"], "70")
+        self.assertNotIn("LiabilitiesOtherThan", self.rows()[0]["balance_formula"])
+        del self.tags["OtherLiabilitiesNoncurrent"]
+        del self.tags["LiabilitiesOtherThanLongtermDebtNoncurrent"]
+        self.add("LiabilitiesOtherThanLongtermDebtNoncurrent", 10)
+        self.assertEqual(self.rows()[0]["balance_formula"],
+                         "LiabilitiesCurrent + LongTermDebtNoncurrent + LiabilitiesOtherThanLongtermDebtNoncurrent")
+        self.add("LiabilitiesOtherThanLongtermDebtNoncurrent", 11)
+        self.assertIsNone(self.rows()[0]["value"])
+
     def test_ifrs_components_share_currency(self):
         _, facts = fixture()
         tags = facts["facts"]["ifrs-full"]
