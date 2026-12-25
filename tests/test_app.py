@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import pandas as pd
+import requests
 from streamlit.testing.v1 import AppTest
 
 import annual_sources
@@ -20,7 +21,7 @@ SAMPLES = json.loads(Path(__file__).with_name("fixtures").joinpath("statement_pe
 
 
 @contextmanager
-def direct_app(ticker, year="2025"):
+def direct_app(ticker, year="2025", *, unavailable=False):
     samples = {str(s["companyfacts"]["cik"]).zfill(10): s for s in SAMPLES.values()}
     issuers = pd.DataFrame([dict(cik=str(s["companyfacts"]["cik"]).zfill(10),
                                  ticker=t, company=t, sic=None) for t, s in SAMPLES.items()])
@@ -30,6 +31,12 @@ def direct_app(ticker, year="2025"):
         return issuers
 
     def load(url, contact):
+        if unavailable == "index":
+            response = requests.Response()
+            response.status_code = 404
+            raise requests.HTTPError(response=response)
+        if unavailable:
+            raise requests.Timeout()
         cik = url.split("CIK")[-1].split(".")[0]
         sample = samples[cik]
         if "companyfacts" in url:
@@ -52,6 +59,14 @@ def direct_app(ticker, year="2025"):
 
 
 class AppTests(unittest.TestCase):
+    def test_failed_request_disables_download_instead_of_reporting_gaps(self):
+        for failure in (True, "index"):
+            with self.subTest(failure=failure), direct_app("TOL", "2021", unavailable=failure) as app:
+                self.assertFalse(app.exception)
+                self.assertIn("No se pudo verificar", app.error[0].value)
+                self.assertFalse(app.get("download_button"))
+                self.assertFalse(app.dataframe)
+
     def test_toll_brothers_uses_all_four_standalone_quarters(self):
         with direct_app("TOL", "2021") as app:
             app.sidebar.radio[1].set_value("Trimestral").run()

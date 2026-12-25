@@ -4,6 +4,11 @@ import json
 
 BANK_TOTAL = "RevenuesNetOfInterestExpense"
 PRETAX = "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest"
+PRETAX_BEFORE_INVESTMENTS = "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments"
+LOAN_PROVISION = "ProvisionForLoanLossesExpensed"
+PROVISION = "ProvisionForLoanLeaseAndOtherLosses"
+AFTER_PROVISION = "InterestIncomeExpenseAfterProvisionForLoanLoss"
+BANK_DIFFERENCE = "Ingresos sin renglón principal confirmado, distintos del margen más otros ingresos"
 CASH_TOTAL = "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"
 
 # No ticker or industry lookup. An account is offered only if the actual filings support it.
@@ -24,7 +29,7 @@ SECTOR_ACCOUNTS = {
     "net_interest": ("Margen de intereses", "duration", ("InterestIncomeExpenseNet",)),
     "noninterest_income": ("Ingresos distintos de intereses", "duration", ("NoninterestIncome",)),
     "noninterest_expense": ("Gastos distintos de intereses", "duration", ("NoninterestExpense",)),
-    "credit_provision": ("Provisión para pérdidas crediticias y otras", "duration", ("ProvisionForLoanLeaseAndOtherLosses",)),
+    "credit_provision": ("Provisión para pérdidas crediticias y otras", "duration", (PROVISION,)),
     "pretax": ("Resultado antes de impuestos de operaciones continuas", "duration", (PRETAX,)),
     "nci_income": ("Utilidad de participaciones no controladoras", "duration", ("NetIncomeLossAttributableToNoncontrollingInterest",)),
     "profit_loss": ("Utilidad neta consolidada", "duration", ("ProfitLoss",)),
@@ -37,7 +42,9 @@ SECTOR_ACCOUNTS = {
 }
 COMPONENT_FIELDS = ("component_formula", "component_inputs", "ytd_component_inputs")
 COMPONENT_TAGS = {
-    "_after_provision": ("", "duration", ("InterestIncomeExpenseAfterProvisionForLoanLoss",)),
+    "_after_provision": ("", "duration", (AFTER_PROVISION,)),
+    "_pretax_before_investments": ("", "duration", (PRETAX_BEFORE_INVESTMENTS,)),
+    "_loan_provision": ("", "duration", (LOAN_PROVISION,)),
 }
 BANK_SUM = "InterestIncomeExpenseNet + NoninterestIncome"
 SECTOR_ACCOUNTS["bank_income"] = (
@@ -47,17 +54,17 @@ SECTOR_ACCOUNTS["bank_income"] = (
 
 def verified_bank_sum(inputs):
     """An explicitly labelled subtotal, not a substitute for an issuer's reported total."""
+    controls = {PRETAX, PRETAX_BEFORE_INVESTMENTS}.intersection(inputs)
+    charges = {PROVISION, LOAN_PROVISION}.intersection(inputs)
+    if len(controls) != 1 or len(charges) > 1 or not charges and AFTER_PROVISION not in inputs:
+        return None
     net = Decimal(inputs["InterestIncomeExpenseNet"])
     other = Decimal(inputs["NoninterestIncome"])
     expense = Decimal(inputs["NoninterestExpense"])
-    before_tax = Decimal(inputs[PRETAX])
-    if "InterestIncomeExpenseAfterProvisionForLoanLoss" in inputs:
-        after = Decimal(inputs["InterestIncomeExpenseAfterProvisionForLoanLoss"])
-        if ("ProvisionForLoanLeaseAndOtherLosses" in inputs
-                and net - Decimal(inputs["ProvisionForLoanLeaseAndOtherLosses"]) != after):
-            return None
-    else:
-        after = net - Decimal(inputs["ProvisionForLoanLeaseAndOtherLosses"])
+    before_tax = Decimal(inputs[controls.pop()])
+    after = net - Decimal(inputs[charges.pop()]) if charges else Decimal(inputs[AFTER_PROVISION])
+    if AFTER_PROVISION in inputs and Decimal(inputs[AFTER_PROVISION]) != after:
+        return None
     if after + other - expense != before_tax:
         return None
     return net + other
@@ -68,19 +75,38 @@ def component_value(report, start, select):
     if not all(k in report.entries for k in ("net_interest", "noninterest_income")):
         return {"status": "cuenta_ausente"}
     controls = ("net_interest", "noninterest_income", "noninterest_expense", "pretax")
+    missing = ("cuenta_ausente", "periodo_incompatible")
+
+    def fallback(primary, alternative):
+        # If the control is filed only on a cumulative basis, preserve that
+        # evidence. An absent alternative must not suppress a verified
+        # difference of two cumulative subtotals.
+        if primary["status"] not in missing:
+            return primary
+        candidate = select(report, alternative, start)
+        return primary if candidate["status"] == "cuenta_ausente" else candidate
+
     inputs = {}
     for key in controls:
         result = select(report, key, start)
+        # Before equity-method earnings is a different pretax concept. It
+        # can independently check this sum but never populate the pretax series.
+        if key == "pretax":
+            result = fallback(result, "_pretax_before_investments")
         if result["status"] != "observado":
             return result
         inputs[result["tag"]] = result["value"]
     check = select(report, "_after_provision", start)
     provision = select(report, "credit_provision", start)
-    if check["status"] in ("cuenta_ausente", "periodo_incompatible"):
-        check = provision
+    if check["status"] in missing:
+        # Only an explicitly filed loan charge that closes the full identity.
+        # An ambiguous or inconsistent broader provision stops the calculation.
+        provision = fallback(provision, "_loan_provision")
+        if provision["status"] != "cuenta_ausente":
+            check = provision
     elif provision["status"] == "observado":
         inputs[provision["tag"]] = provision["value"]
-    elif provision["status"] not in ("cuenta_ausente", "periodo_incompatible"):
+    elif provision["status"] not in missing:
         return provision
     if check["status"] != "observado":
         return check

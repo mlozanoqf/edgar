@@ -89,6 +89,45 @@ class AnnualTests(unittest.TestCase):
         self.assertEqual(len(rows), 2 * len(ACCOUNTS))
         self.assertEqual({r["status"] for r in rows}, {"error_consulta_red"})
 
+    def test_short_query_keeps_the_same_control_history_as_the_full_panel(self):
+        page = "CIK0000320193-submissions-001.json"
+        self.sub["filings"]["files"] = [{"name": page, "filingTo": "2010-06-01"}]
+        control = {"accessionNumber": ["0000320193-10-000001"], "form": ["8-K"],
+                   "reportDate": ["2010-05-25"], "filingDate": ["2010-05-26"], "items": ["5.01"]}
+
+        def load(url, contact):
+            if url.endswith(page):
+                return control
+            return self.facts if "companyfacts" in url else self.sub
+
+        def query(years):
+            rows = live_rows("0000320193", years, ("assets",), self.cutoff, "", load)
+            return next(row for row in rows if row["fiscal_year"] == 2025)
+
+        single = query([2025])
+        self.assertEqual(single["control_report_date"], "2010-05-25")
+        self.assertEqual(single, query(range(2009, 2026)))
+
+    def test_live_fingerprint_includes_only_presentation_for_this_issuer(self):
+        from statement_evidence import Line
+
+        def load(url, contact):
+            return self.facts if "companyfacts" in url else self.sub
+
+        def query(index):
+            row, = live_rows("0000320193", [2025], ["revenue"], self.cutoff, "", load,
+                             statement_index=index)
+            return row
+
+        plain = query(None)
+        line = Line("0000320193", plain["accession"], "10-K", plain["filed"], "20250930",
+                    "2025", "FY", "1", "2", plain["tag"], "Net sales", "4", plain["value"], "2025q4")
+        self.assertEqual(plain, query({"unrelated": {"4": line}}))
+        evidence = query({line.accession: {"4": line}})
+        self.assertEqual(evidence["statement_caption"], "Net sales")
+        self.assertNotEqual(plain["source_sha256"], evidence["source_sha256"])
+        self.assertEqual(plain["value"], evidence["value"])
+
     def test_submissions_history_and_paths_match(self):
         previous = {k: v[1:] for k, v in self.block.items()}
         self.sub["filings"]["recent"] = {k: v[:1] for k, v in self.block.items()}

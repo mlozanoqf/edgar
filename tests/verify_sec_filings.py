@@ -1,4 +1,4 @@
-"""Optional live validation against the original inline XBRL. Requires a SEC contact."""
+"""Optional live validation against the original XBRL. Requires a SEC contact."""
 import os
 import re
 import xml.etree.ElementTree as ET
@@ -31,6 +31,7 @@ CASES = {
     1713445: ("FY", "Q2"),
 }
 CUTOFF = "2026-12-10"
+INSTANCE = "{http://www.xbrl.org/2003/instance}xbrl"
 
 
 def annual_exhibit(document):
@@ -43,52 +44,133 @@ def annual_exhibit(document):
         label = " ".join("".join(link.itertext()).lower().split())
         name = link.get("href", "").split("#", 1)[0]
         # Only an unambiguous, local HTML attachment in this exact accession.
-        if ("annual report" in label
+        if (("annual report" in label or "audited consolidated financial statements" in label)
                 and re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\.html?", name, re.I)):
             candidates.add(name)
     return next(iter(candidates)) if len(candidates) == 1 else None
 
 
-def statement_evidence(document):
+def statement_evidence(document, cik=None, currency="USD"):
     root = ET.fromstring(document)
     dates = {}
+
+    def text(element, path):
+        # Legacy instances can indent the contents of date, identifier
+        # and measure elements. Preserve absent fields and internal text.
+        value = element.findtext(path)
+        return value.strip() if value is not None else None
+
     for ctx in root.findall(".//{*}context"):
-        if ctx.find(".//{*}segment") is None and ctx.find(".//{*}scenario") is None:
-            dates[ctx.get("id")] = (ctx.findtext(".//{*}startDate"),
-                                    ctx.findtext(".//{*}endDate") or ctx.findtext(".//{*}instant"))
-    usd = {u.get("id") for u in root.findall(".//{*}unit") if u.findtext("{*}measure") == "iso4217:USD"}
-    return dates, usd, root.findall(".//{*}nonFraction")
+        identifier = text(ctx, ".//{*}identifier") or ""
+        if cik is not None and (not identifier.isdigit() or int(identifier) != int(cik)):
+            continue
+        if ctx.find(".//{*}scenario") is not None:
+            continue
+        segment = ctx.find(".//{*}segment")
+        stock_class = None
+        if segment is not None:
+            member = segment.find("{*}explicitMember")
+            if (len(segment) != 1 or member is None or
+                    member.get("dimension") != "us-gaap:StatementClassOfStockAxis"):
+                continue
+            label = (member.text or "").strip().split(":")[-1]
+            if not label.endswith("Member"):
+                continue
+            stock_class = "ClassOfStock=" + label.removesuffix("Member") + ";"
+        dates[ctx.get("id")] = (text(ctx, ".//{*}startDate"),
+                                text(ctx, ".//{*}endDate") or text(ctx, ".//{*}instant"), stock_class)
+    units = {u.get("id") for u in root.findall(".//{*}unit")
+             if len(u) == 1 and text(u, "{*}measure") == "iso4217:" + currency}
+    if root.tag != INSTANCE:
+        return dates, units, root.findall(".//{*}nonFraction")
+    # Standalone XBRL is already in unscaled units. Accept only facts in
+    # the official namespaces, never a similarly named issuer extension.
+    numbers = []
+    for el in root:
+        uri, _, local = el.tag.lstrip("{").partition("}")
+        if re.fullmatch(r"https?://fasb\.org/us-gaap/\d{4}(?:-\d\d-\d\d)?", uri):
+            taxonomy = "us-gaap"
+        elif re.fullmatch(r"https?://xbrl\.ifrs\.org/taxonomy/\d{4}-\d\d-\d\d/ifrs-full", uri):
+            taxonomy = "ifrs-full"
+        else:
+            continue
+        if any(k in el.attrib for k in ("scale", "sign", "format")):
+            continue
+        el.set("name", f"{taxonomy}:{local}")
+        numbers.append(el)
+    return dates, units, numbers
+
+
+def transformed_number(raw, transform):
+    """Parse inline punctuation before applying the separate sign and scale."""
+    rule = transform.lower().split(":")[-1]
+    if rule in ("numunitdecimalin", "numunitdecimal", "num-unit-decimal"):
+        # XBRL Transformation Registry 3, sections 4.31–4.32. The fractional
+        # group is in hundredths even for a single digit. In the Indian form
+        # the separator itself may be a comma, so do not strip commas first.
+        if rule == "numunitdecimalin":
+            pattern = (r"([0-9]+|[0-9]{1,2}[, \xa0](?:[0-9]{2}[, \xa0])*[0-9]{3})"
+                       r"[^0-9]+([0-9]{1,2})[^0-9]*")
+        else:
+            raw = raw.translate(str.maketrans("０１２３４５６７８９，", "0123456789,"))
+            pattern = r"([0-9]+|[0-9]{1,3}(?:[.,][0-9]{3})+)[^0-9,.．]+([0-9]{1,2})[^0-9,.．]*"
+        parts = re.fullmatch(pattern, raw)
+        if not parts:
+            raise ValueError(f"Importe incompatible con {rule}")
+        whole = re.sub(r"[,.\s]", "", parts[1])
+        return Decimal(f"{whole}.{parts[2].zfill(2)}")
+    if rule in ("numcommadecimal", "num-comma-decimal", "numdotcomma", "numspacecomma"):
+        return Decimal(re.sub(r"[.\s]", "", raw).replace(",", "."))
+    if rule in ("numdotdecimal", "numdotdecimalin", "num-dot-decimal", "numcommadot", "numspacedot"):
+        return Decimal(re.sub(r"[,\s]", "", raw))
+    if rule:
+        raise ValueError(f"Transformación numérica sin comprobar: {transform}")
+    return Decimal(raw)
 
 
 def verify_document(document, rows):
-    dates, usd, elements = statement_evidence(document)
+    codes = {int(row["cik"]) for row in rows}
+    assert len(codes) == 1, "El documento debe corresponder a un solo emisor"
+    units = {row.get("unit", "USD") for row in rows if row["status"] in ("observado", "observado_ifrs")}
+    assert len(units) == 1, "Moneda del documento ambigua"
+    dates, accepted, elements = statement_evidence(document, codes.pop(), units.pop())
     evidence = defaultdict(list)
     for el in elements:
         context = dates.get(el.get("contextRef"))
-        if not context or el.get("unitRef") not in usd:
+        if (not context or el.get("unitRef") not in accepted
+                or el.get("{http://www.w3.org/2001/XMLSchema-instance}nil") in ("true", "1")):
             continue
         evidence[el.get("name"), *context].append(el)
     counts = Counter()
     seen = set()
     for row in rows:
-        if row["status"] != "observado":
+        if row["status"] not in ("observado", "observado_ifrs"):
             continue
-        key = "us-gaap:" + row["tag"], row["start"], row["end"]
-        if key in seen:
+        key = row.get("taxonomy", "us-gaap") + ":" + row["tag"], row["start"], row["end"], row.get("stock_class")
+        actual = Decimal(row["value"])
+        if (key, actual) in seen:
             continue
-        seen.add(key)
+        seen.add((key, actual))
         values = []
         for el in evidence[key]:
-            raw = "".join(el.itertext()).strip().replace(",", "").replace("$", "")
+            raw = "".join(el.itertext()).strip()
             if not raw:
                 continue
-            number = Decimal(0) if raw in ("—", "–", "-") else Decimal(raw)
+            # The SEC inline transformation represents an explicit textual
+            # zero. Neither a nil element nor an empty cell establishes zero.
+            words = (el.get("format", "").endswith(":numwordsen")
+                     and raw.lower() in ("no", "none", "zero"))
+            transform = el.get("format", "").lower()
+            dash = raw in ("—", "–", "-", "−", "‐", "‑", "‒")
+            zero = transform.endswith(":fixed-zero") or (dash and transform.endswith((":zerodash", ":numdash")))
+            if dash and not zero:
+                continue
+            number = Decimal(0) if words or zero else transformed_number(raw, transform)
             sign = -1 if el.get("sign") == "-" else 1
             value = sign * number.scaleb(int(el.get("scale", 0)))
             decimals = el.get("decimals", "INF")
             tolerance = Decimal(0) if decimals == "INF" else Decimal("0.5").scaleb(-int(decimals))
             values.append((value, tolerance))
-        actual = Decimal(row["value"])
         assert any(value == actual for value, _ in values), (row["cik"], key, values, actual)
         assert all(abs(value - actual) <= tolerance for value, tolerance in values), (key, values, actual)
         counts["verified"] += 1

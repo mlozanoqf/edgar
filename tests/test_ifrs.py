@@ -41,7 +41,7 @@ def fixture():
     return sub, facts
 
 
-def make_snapshot(folder):
+def make_snapshot(folder, **kwargs):
     sub, facts = fixture()
     for name, doc in (("subs.zip", sub), ("facts.zip", facts)):
         with zipfile.ZipFile(folder / name, "w") as archive:
@@ -56,10 +56,41 @@ def make_snapshot(folder):
         "1": {"cik_str": 320193, "ticker": "AAPL", "title": "Apple"}
     }))
     return build(folder, folder / "facts.zip", folder / "subs.zip", folder / "tickers.json",
-                 2024, 2025, "2026-02-01")
+                 2024, 2025, "2026-02-01", **kwargs)
 
 
 class ForeignReports(unittest.TestCase):
+    def test_install_verifies_data_and_secondary_index_before_changing_versions(self):
+        import pyarrow.parquet as pq
+        from snapshot_release import install, validate
+        from statement_evidence import INDEX_FILE, Line, read_index, table
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            line = Line(CIK, ACC, FORM, AS_OF, "20250331", "2025", "FY", "2", "1", "Revenues",
+                        "Total revenues", "4", "1", "2025q2")
+            source = root / "evidence.parquet"
+            pq.write_table(table([line]), source)
+            make_snapshot(root, statement_index_path=source)
+            package(root, root)
+            target = root / "app"
+            pointer = json.loads((root / "current.json").read_text())
+            install(target, root / BUNDLE, pointer)
+            folder, info = current_snapshot(target)
+            self.assertEqual(read_index(folder / INDEX_FILE), {ACC: {"4": line}})
+            validate(folder, info)
+            with self.assertRaises(ValueError):
+                validate(folder, info | {"verified": info["verified"] | {"inputs": 0}})
+            for name in (INDEX_FILE, "coverage.parquet", "annual.parquet", "ifrs.parquet", "issuers.parquet"):
+                with self.subTest(name=name):
+                    path = folder / name
+                    content = path.read_bytes()
+                    path.write_bytes(content[:10] + bytes([content[10] ^ 1]) + content[11:])
+                    with self.assertRaises(ValueError):
+                        validate(folder, info)
+                    install(target, root / BUNDLE, pointer)
+                    self.assertEqual(path.read_bytes(), content)
+
     def setUp(self):
         _, self.facts = fixture()
         self.tags = self.facts["facts"]["ifrs-full"]

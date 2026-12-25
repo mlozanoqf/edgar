@@ -13,12 +13,21 @@ from annual_data import ACCOUNTS, BASIC, PERIODS
 from annual_sources import current_snapshot
 from financial_query import status_label
 from sector_data import BANK_SUM, SECTOR_ACCOUNTS, verified_bank_sum
+from statement_evidence import INDEX_FILE, BASE_URL
+from balance_evidence import CAPITAL_TAGS, valid_layout
 
 SERIES = {
     "us_years": "US GAAP · anual",
     "us_quarters": "US GAAP · trimestral",
     "ifrs_years": "IFRS · anual",
 }
+SEARCH_FILE = "coverage.parquet"
+
+
+def search_index(folder):
+    """Read the small search index of a verified release, including older installations."""
+    path = folder / SEARCH_FILE
+    return pd.read_parquet(path) if path.is_file() else coverage_index(folder)
 
 
 def coverage_index(folder):
@@ -127,7 +136,8 @@ def verify_downloads(folder, index, ciks, years):
             CREATE TEMP TABLE periods AS
             SELECT cik, fiscal_year, period, count(*) AS cells,
                    bit_or(1::BIGINT << (list_position(?, account) - 1)) AS accounts,
-                   count(value) AS amounts, min("end") AS closing,
+                   count(value) AS amounts, min("end") AS closing, min("start") AS opening,
+                   min(accession) AS accession, bool_or(form LIKE '10-%') AS domestic,
                    count(value) FILTER (account IN (SELECT unnest(?))) AS basics,
                    count(value) FILTER (account = 'revenue') AS revenue,
                    min(accession) IS DISTINCT FROM max(accession)
@@ -162,6 +172,26 @@ def verify_downloads(folder, index, ciks, years):
         """).fetchone()[0]
         if inversions:
             raise ValueError(f"Hay {inversions} cierres incompatibles con el orden fiscal de los informes.")
+        conflicts = db.execute("""
+            WITH checks AS (
+                SELECT cik, fiscal_year,
+                    count(DISTINCT opening) FILTER (period IN ('FY','Q1','H1','9M')) AS starts,
+                    count(DISTINCT accession) FILTER (period IN ('Q2','H1')) AS second_reports,
+                    count(DISTINCT accession) FILTER (period IN ('Q3','9M')) AS third_reports,
+                    count(DISTINCT accession) FILTER (period IN ('FY','Q4')) AS fourth_reports,
+                    max(closing::DATE) FILTER (period='Q1') AS e1,
+                    max(closing::DATE) FILTER (period='Q2') AS e2,
+                    max(closing::DATE) FILTER (period='Q3') AS e3,
+                    max(opening::DATE) FILTER (period='Q2') AS b2,
+                    max(opening::DATE) FILTER (period='Q3') AS b3,
+                    max(opening::DATE) FILTER (period='Q4') AS b4
+                FROM periods WHERE domestic AND amounts > 0 GROUP BY cik, fiscal_year
+            )
+            SELECT count(*) FROM checks WHERE starts > 1 OR second_reports > 1 OR third_reports > 1
+                  OR fourth_reports > 1 OR e1 + 1 <> b2 OR e2 + 1 <> b3 OR e3 + 1 <> b4
+        """).fetchone()[0]
+        if conflicts:
+            raise ValueError(f"Hay {conflicts} ejercicios con fechas o informes de acumulados incompatibles.")
         mismatches = db.execute("""
             SELECT count(*) FROM us a JOIN us q USING (cik, fiscal_year, account)
             WHERE a.period = 'FY' AND q.period = 'Q4' AND a.form LIKE '10-K%'
@@ -260,16 +290,20 @@ def audit_liabilities(folder):
                     raise ValueError("Falta el desglose de pasivos calculados.")
                 continue
             redeemable = "balance_check_redeemable" if "balance_check_redeemable" in columns else "NULL"
+            evidence = ("balance_layout, balance_capitalization, balance_file, balance_report"
+                        if "balance_layout" in columns else "NULL, NULL, NULL, NULL")
             rows = db.execute(f"""
                 SELECT cik, accession, account, period, value, unit, status, taxonomy, tag,
                        balance_inputs, balance_formula, current_value, noncurrent_value, balance_check_assets,
-                       balance_check_equity, balance_check_tag, balance_control, "start", "end", filed, as_of, {redeemable}
+                       balance_check_equity, balance_check_tag, balance_control, "start", "end", filed, as_of,
+                       {redeemable}, {evidence}
                 FROM balances WHERE status = 'calculado_balance' OR balance_inputs IS NOT NULL
             """).fetchall()
             seen, covered = set(), set()
             exact = different = derived = 0
             for (cik, acc, key, period, val, unit, status, tax, tag, inputs, formula, current, long_term,
-                 assets, equity, equity_tag, control, start, end, filed, cutoff, redeemable_value) in rows:
+                 assets, equity, equity_tag, control, start, end, filed, cutoff, redeemable_value,
+                 layout, capital, source_file, report) in rows:
                 source = (cik, acc)
                 if (not all((acc, val, unit, inputs, current, long_term, assets, equity, end, filed, cutoff))
                         or key != account or tax != taxonomy or start is not None or not end <= filed <= cutoff):
@@ -290,7 +324,15 @@ def audit_liabilities(folder):
                     valid |= (components[:2] == [current_tag, "LongTermDebtAndCapitalLeaseObligations"]
                               and ((len(parts) == 3 and components[2] in other)
                                    or components[2:] == ["OtherLiabilitiesNoncurrent", "DeferredIncomeTaxLiabilitiesNet"]))
-                    equity_tags = {"StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"}
+                    if layout:
+                        plan = json.loads(layout)
+                        valid = (bool(source_file and report and source_file.startswith(BASE_URL))
+                                 and valid_layout(plan, components, equity_tag, redeemable_value))
+                        if plan["capital"]:
+                            valid = valid and Decimal(capital) == (
+                                Decimal(parts[components[1]]) + Decimal(equity) + Decimal(redeemable_value or 0))
+                    equity_tags = CAPITAL_TAGS if layout else {
+                        "StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"}
                 else:
                     valid &= redeemable_value is None
                     equity_tags = {"Equity"}
@@ -317,16 +359,121 @@ def audit_liabilities(folder):
                     exact += 1
                 else:
                     different += 1
+            if "balance_layout" in columns:
+                if (folder / INDEX_FILE).is_file():
+                    db.read_parquet(str(folder / INDEX_FILE)).create_view("layouts", replace=True)
+                    bad = db.execute("""
+                        SELECT count(*) FROM balances b LEFT JOIN layouts l
+                        ON l.cik=b.cik AND b.accession=l.accession AND l.form=b.form AND b.filed=l.filed
+                            AND l.quarters='0' AND b.balance_report=l.report AND l.layout=b.balance_layout
+                            AND b.balance_file=? || l.archive || '.zip'
+                        WHERE b.balance_layout IS NOT NULL AND (l.layout IS NULL OR b.balance_inputs IS NULL)
+                    """, [BASE_URL]).fetchone()[0]
+                else:
+                    bad = db.execute("SELECT count(balance_layout) FROM balances").fetchone()[0]
+                if bad:
+                    raise ValueError(f"Hay {bad} desgloses sin respaldo en el balance presentado a la SEC.")
             reports.append((taxonomy, len(covered), derived, exact, different))
     return reports
 
 
+def audit_intervals(folder):
+    """Reconcile the serialized US income statements, independent of the UI.
+
+    A conflict between reported figures is retained for review. A calculated
+    quarter that cannot be reproduced from the two published rows is a
+    release failure, even if its embedded operands happen to be self-consistent.
+    """
+    flows = [k for k, (_, kind, _) in ACCOUNTS.items() if kind == "duration"]
+    with duckdb.connect(config={"threads": 2, "memory_limit": "1GB"}) as db:
+        db.read_parquet(str(folder / "annual.parquet")).create_view("us")
+        # Reconstruct candidate pairs from the serialized rows. If the two
+        # sources exist, an ordinary absence is an extraction error. An
+        # explicit conflict (e.g. a revised but incomplete prior subtotal)
+        # still takes precedence over a subtraction.
+        skipped = db.execute("""
+            WITH inputs AS MATERIALIZED (
+                SELECT cik, account, fiscal_year, period, accession, tag, filed::DATE AS published,
+                       "start"::DATE AS opening, "end"::DATE AS closing, control_report_date::DATE AS change_date
+                FROM us
+                WHERE value IS NOT NULL AND "start" IS NOT NULL
+                  AND status IN ('observado', 'calculado_componentes')
+                  AND ((form='10-K' AND period='FY') OR (form='10-Q' AND period IN ('Q1','H1','9M')))
+            ), pairs AS (
+                SELECT a.cik, a.account, a.fiscal_year, a.accession, a.closing, b.closing AS prior_close,
+                       CASE a.period WHEN 'H1' THEN 'Q2' WHEN '9M' THEN 'Q3' ELSE 'Q4' END AS quarter
+                FROM inputs a JOIN inputs b USING (cik, account, fiscal_year, opening)
+                WHERE b.period=CASE a.period WHEN 'H1' THEN 'Q1' WHEN '9M' THEN 'H1' WHEN 'FY' THEN '9M' END
+                  AND a.tag IS NOT DISTINCT FROM b.tag AND a.accession<>b.accession
+                  AND a.change_date IS NOT DISTINCT FROM b.change_date
+                  AND b.closing<a.closing AND b.published<=a.published
+            )
+            SELECT count(*)
+            FROM pairs a JOIN us q USING (cik, account, fiscal_year, accession)
+            WHERE q.period=a.quarter AND q.status IN ('cuenta_ausente','periodo_incompatible')
+              AND q.value IS NULL AND q."end"::DATE=a.closing AND q."start"::DATE=a.prior_close + 1
+        """).fetchone()[0]
+        if skipped:
+            raise ValueError(f"Se omitieron {skipped} trimestres con acumulados compatibles sin indicar un conflicto.")
+        windows = (("H1", "Q2", "Q1", "q1+q2"),
+                   ("9M", "Q3", "H1", "q1+q2+q3"),
+                   ("FY", "Q4", "9M", "q1+q2+q3+q4"))
+        # Each component and its cumulative reference share their close and
+        # filing by construction, checked separately by verify_downloads.
+        projections = []
+        for p in PERIODS:
+            name = "n9" if p == "9M" else p.lower()
+            projections.append(f"max(amount) FILTER(period='{p}') AS {name}")
+            if p in ("Q1", "H1", "9M", "FY"):
+                projections.append(f"max(event_date) FILTER(period='{p}') AS event_{name}")
+            if p in ("Q2", "Q3", "Q4"):
+                projections.append(f"bool_or(period='{p}' AND derived) AS calculated_{name}")
+                projections.append(f"max(used) FILTER(period='{p}' AND derived) AS used_{name}")
+                projections.append(f"max(original) FILTER(period='{p}' AND derived) AS original_{name}")
+        db.execute(f"""
+            CREATE TEMP TABLE flows AS
+            SELECT cik, fiscal_year, account, {', '.join(projections)}
+            FROM (
+                SELECT cik, fiscal_year, account, period, value::DECIMAL(38,8) AS amount,
+                       ytd_value::DECIMAL(38,8) AS used, original_ytd_value::DECIMAL(38,8) AS original,
+                       coalesce(control_report_date::DATE, DATE '0001-01-01') AS event_date,
+                       status IN ('calculado_acumulados','calculado_q4') AS derived
+                FROM us
+                WHERE value IS NOT NULL AND account IN (SELECT unnest(?))
+                    AND (form LIKE '10-Q%' OR form LIKE '10-K%')
+            ) GROUP BY cik, fiscal_year, account
+        """, [flows])
+        result, calculated = [], []
+        for reference, quarter, prior, parts in windows:
+            total = "n9" if reference == "9M" else reference.lower()
+            previous = "n9" if prior == "9M" else prior.lower()
+            calculated.append(f"calculated_{quarter.lower()}")
+            valid = f"({parts}) IS NOT NULL AND {total} IS NOT NULL AND event_q1=event_{total}"
+            checked, by_difference, discrepancies, invalid = db.execute(f"""
+                SELECT count(*) FILTER (WHERE {valid}),
+                       count(*) FILTER (WHERE {valid} AND ({' OR '.join(calculated)})),
+                       count(*) FILTER (WHERE {valid} AND ({parts})<>{total}),
+                       count(*) FILTER (WHERE {calculated[-1]}
+                           AND ({quarter} IS DISTINCT FROM {total}-used_{quarter}
+                                OR coalesce(original_{quarter}, used_{quarter}) IS DISTINCT FROM {previous}
+                                OR event_{previous} IS DISTINCT FROM event_{total}))
+                FROM flows
+            """).fetchone()
+            if invalid:
+                raise ValueError(f"Hay {invalid} cálculos de {quarter} que no coinciden con sus acumulados publicados.")
+            result.append((reference, checked, by_difference, discrepancies))
+        return result
+
+
 def review_queue(folder):
     """Keep a per-filing review list outside the UI and the code repository."""
-    with duckdb.connect(config={"threads": 2, "memory_limit": "512MB"}) as db:
+    with duckdb.connect(config={"threads": 2, "memory_limit": "1500MB"}) as db:
         db.read_parquet(str(folder / "annual.parquet")).create_view("us")
         db.read_parquet(str(folder / "issuers.parquet")).create_view("cat")
-        return db.execute("""
+        columns = {r[0] for r in db.execute("DESCRIBE us").fetchall()}
+        extras = ", ".join(name if name in columns else f"NULL::VARCHAR AS {name}"
+                           for name in ("quality_flag", "comparative_value", "reported_value", "original_ytd_value"))
+        return db.execute(f"""
             WITH review AS (
                 SELECT cik, fiscal_year, period, "end" AS closing, accession, filing_url,
                        name_at_close, control_accession, control_filing_url,
@@ -334,8 +481,19 @@ def review_queue(folder):
                        string_agg(account || '=' || status, '|' ORDER BY account)
                            FILTER (WHERE value IS NULL) AS reasons,
                        bool_or(balance_control='Diferencia con el desglose') AS mismatch,
+                       string_agg(account || '=' || quality_flag, '|' ORDER BY account)
+                           FILTER (WHERE value IS NOT NULL AND quality_flag IS NOT NULL) AS alertas,
+                       string_agg(account, '|' ORDER BY account)
+                           FILTER (WHERE comparative_value IS NOT NULL) AS comparativos_distintos,
+                       string_agg(account, '|' ORDER BY account)
+                           FILTER (WHERE value IS NOT NULL AND reported_value IS NOT NULL) AS anual_repetido_en_t4,
+                       string_agg(account, '|' ORDER BY account)
+                           FILTER (WHERE value IS NOT NULL AND original_ytd_value IS NOT NULL) AS acumulado_actualizado,
                        count(value) AS present
-                FROM us WHERE account IN (SELECT unnest(?)) AND period IN ('FY','Q1','Q2','Q3','Q4')
+                FROM (SELECT cik, fiscal_year, period, "end", accession, filing_url, name_at_close,
+                             control_accession, control_filing_url, account, value, status, balance_control, {extras}
+                      FROM us)
+                WHERE account IN (SELECT unnest(?)) AND period IN ('FY','Q1','Q2','Q3','Q4')
                 AND accession IS NOT NULL GROUP BY ALL
             ), changes AS (
                 SELECT *, lag(control_accession) OVER (PARTITION BY cik ORDER BY closing, period) AS prior_event,
@@ -344,52 +502,94 @@ def review_queue(folder):
             )
             SELECT c.cik, ticker, c.fiscal_year, c.period, closing, name_at_close, absent, reasons,
                    mismatch AS diferencia_pasivos, control_accession IS DISTINCT FROM prior_event AND last_close IS NOT NULL
-                       AS cambio_control, accession, filing_url, control_filing_url
+                       AS cambio_control, accession, filing_url, control_filing_url,
+                   alertas, comparativos_distintos, anual_repetido_en_t4, acumulado_actualizado
             FROM changes c JOIN cat USING(cik)
             WHERE absent IS NOT NULL OR mismatch OR (control_accession IS DISTINCT FROM prior_event AND last_close IS NOT NULL)
+                OR alertas IS NOT NULL OR comparativos_distintos IS NOT NULL OR anual_repetido_en_t4 IS NOT NULL
+                OR acumulado_actualizado IS NOT NULL
             ORDER BY c.cik, c.fiscal_year, c.period
         """, [list(BASIC)]).df()
 
 
 def audit_headlines(folder):
     """Test omissions against a second account path, not only populated cells."""
-    with duckdb.connect(config={"threads": 2, "memory_limit": "512MB"}) as db:
+    # Offline only. Keep the join of reported totals and their alternative
+    # concepts in memory. Interactive lookups retain their own smaller limit.
+    with duckdb.connect(config={"threads": 2, "memory_limit": "1500MB"}) as db:
         db.read_parquet(str(folder / "annual.parquet")).create_view("us")
-        total, mismatched = db.execute("""
-            SELECT count(*), count(*) FILTER (WHERE h.status IS DISTINCT FROM 'observado'
-                OR h.tag IS DISTINCT FROM 'Revenues' OR h.value IS DISTINCT FROM t.value
-                OR h.accession IS DISTINCT FROM t.accession OR h.unit IS DISTINCT FROM t.unit
-                OR h."start" IS DISTINCT FROM t."start" OR h."end" IS DISTINCT FROM t."end")
+        # The published 'Revenues' concept can also be used in a note. An
+        # override needs a matching primary statement AND a separate tagged row.
+        joins, other = "", "false"
+        if (folder / INDEX_FILE).is_file():
+            db.read_parquet(str(folder / INDEX_FILE)).create_view("face")
+            joins = """
+                LEFT JOIN face f ON f.cik=h.cik AND f.accession=h.accession AND f.form=h.form
+                    AND f.filed=h.filed AND f.tag=h.tag AND f.label=h.statement_caption
+                    AND f.report || '/' || f.line=h.statement_row AND f.tag=h.statement_tag
+                    AND f.quarters=CASE h.period WHEN 'FY' THEN '4' WHEN '9M' THEN '3' WHEN 'H1' THEN '2' ELSE '1' END
+                    AND f.amount::DECIMAL(38,8)=h.value::DECIMAL(38,8)
+                LEFT JOIN (SELECT * FROM us WHERE account IN ('contract_revenue','net_sales','contract_revenue_incl_tax','bank_total')) e
+                    ON e.cik=h.cik AND e.accession=h.accession AND e.period=h.period AND e.tag=h.tag
+                    AND e.status='observado' AND e.value=h.value AND e.unit=h.unit
+                    AND e."start"=h."start" AND e."end"=h."end"
+            """
+            from statement_evidence import PRESENTED_TOTALS
+            other = f"""h.status='observado' AND (e.value IS NOT NULL OR h.tag IN {tuple(PRESENTED_TOTALS)})
+                        AND f.tag IS NOT NULL AND h.statement_file='{BASE_URL}' || f.archive || '.zip'"""
+        repeated = "false"
+        if "reported_value" in {row[0] for row in db.execute("DESCRIBE us").fetchall()}:
+            repeated = """h.status='calculado_q4' AND h.period='Q4' AND h.reported_tag='Revenues'
+                        AND h.reported_value=t.value AND h.annual_value::DECIMAL(38,8)=t.value::DECIMAL(38,8)
+                        AND h.ytd_value::DECIMAL(38,8)<>0 AND h.value_evidence IS NOT NULL
+                        AND h.value::DECIMAL(38,8)=t.value::DECIMAL(38,8)-h.ytd_value::DECIMAL(38,8)"""
+        total, mismatched = db.execute(f"""
+            SELECT count(*), count(*) FILTER (WHERE h.accession IS DISTINCT FROM t.accession
+                OR h.unit IS DISTINCT FROM t.unit OR h."start" IS DISTINCT FROM t."start"
+                OR h."end" IS DISTINCT FROM t."end" OR NOT coalesce(
+                  (h.status='observado' AND h.tag='Revenues' AND h.value=t.value)
+                  OR ({other}) OR ({repeated}), false))
             FROM us t LEFT JOIN (SELECT * FROM us WHERE account='revenue') h
             USING (cik, fiscal_year, period)
+            {joins}
             WHERE t.account='revenues_total' AND t.status='observado'
         """).fetchone()
         if mismatched:
             raise ValueError(f"Hay {mismatched} ingresos totales reportados que faltan o difieren en la cuenta básica.")
-        errors, withheld, cash, controls, transitions = db.execute("""
-            SELECT count(*) FILTER (WHERE
-                (status IN ('calculado_q4','calculado_acumulados') AND (control_report_date > ytd_end OR
-                    (account IN ('revenue','net_sales','contract_revenue','contract_revenue_incl_tax','revenues_total','bank_total','bank_income')
-                     AND value::DECIMAL(38,8)<0)))
-                OR (control_report_date IS NOT NULL AND
-                    (control_report_date>"end" OR control_accession IS NULL OR control_filing_url IS NULL))
-                OR (account='assets' AND tag='AssetsCurrent' AND
-                    (asset_check_tag IS DISTINCT FROM 'LiabilitiesAndStockholdersEquity'
-                     OR asset_check_value::DECIMAL(38,8) IS DISTINCT FROM value::DECIMAL(38,8)))
-                OR (account='cash' AND tag='Cash' AND (cash_check_tag IS NULL OR cash_check_value IS NULL
-                    OR CASE cash_check_tag
-                        WHEN 'CashEquivalentsAtCarryingValue' THEN cash_check_value::DECIMAL(38,8)<>0
-                        WHEN 'CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents'
-                            THEN cash_check_value::DECIMAL(38,8)<>value::DECIMAL(38,8)
-                        ELSE true END))),
-                count(*) FILTER (WHERE account='revenue' AND status='ingreso_t4_no_verificado'),
-                count(*) FILTER (WHERE account='cash' AND tag='Cash' AND period IN ('Q1','Q2','Q3','FY')),
-                count(DISTINCT cik) FILTER (WHERE control_report_date IS NOT NULL),
-                count(DISTINCT cik) FILTER (WHERE period_evidence LIKE '%10-KT %')
-            FROM us
-        """).fetchone()
+        # Separate predicates let Parquet skip unrelated columns and rows.
+        # A combined OR forces the sparse monetary checks over the whole grid.
+        def count(predicate):
+            return db.execute(f"SELECT count(*) FROM us WHERE {predicate}").fetchone()[0]
+
+        errors = count("""
+            status IN ('calculado_q4','calculado_acumulados') AND
+                (control_report_date > ytd_end OR
+                 (account IN ('revenue','net_sales','contract_revenue','contract_revenue_incl_tax',
+                              'revenues_total','bank_total','bank_income') AND value::DECIMAL(38,8)<0))
+        """)
+        errors += count("""
+            control_report_date IS NOT NULL AND
+            (control_report_date>"end" OR control_accession IS NULL OR control_filing_url IS NULL)
+        """)
+        errors += count("""
+            account='assets' AND tag='AssetsCurrent' AND
+            (asset_check_tag IS DISTINCT FROM 'LiabilitiesAndStockholdersEquity'
+             OR asset_check_value::DECIMAL(38,8) IS DISTINCT FROM value::DECIMAL(38,8))
+        """)
+        errors += count("""
+            account='cash' AND tag='Cash' AND (cash_check_tag IS NULL OR cash_check_value IS NULL
+                OR CASE cash_check_tag
+                    WHEN 'CashEquivalentsAtCarryingValue' THEN cash_check_value::DECIMAL(38,8)<>0
+                    WHEN 'CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents'
+                         THEN cash_check_value::DECIMAL(38,8)<>value::DECIMAL(38,8)
+                    ELSE true END)
+        """)
         if errors:
-            raise ValueError(f"Hay {errors} observaciones sin verificar en efectivo, control o T4.")
+            raise ValueError(f"Se encontraron {errors} inconsistencias en efectivo, activos, control o trimestres.")
+        withheld = count("account='revenue' AND status='ingreso_t4_no_verificado'")
+        cash = count("account='cash' AND tag='Cash' AND period IN ('Q1','Q2','Q3','FY')")
+        controls = db.execute("SELECT count(DISTINCT cik) FROM us WHERE control_report_date IS NOT NULL").fetchone()[0]
+        transitions = db.execute("SELECT count(DISTINCT cik) FROM us WHERE period_evidence LIKE '%10-KT %'").fetchone()[0]
         return total, withheld, cash, controls, transitions
 
 
@@ -397,9 +597,11 @@ def audit_sectors(folder):
     """Validate each computed bank subtotal and each additional standalone quarter."""
     with duckdb.connect(config={"threads": 2, "memory_limit": "768MB"}) as db:
         db.read_parquet(str(folder / "annual.parquet")).create_view("us")
-        bad, quarters = db.execute("""
+        columns = {r[0] for r in db.execute("DESCRIBE us").fetchall()}
+        recast = "original_ytd_value IS NOT NULL" if "original_ytd_value" in columns else "false"
+        bad, quarters = db.execute(f"""
             SELECT count(*) FILTER (WHERE period NOT IN ('Q2','Q3') OR form IS DISTINCT FROM '10-Q'
-                   OR ytd_accession IS NULL OR ytd_accession=accession OR ytd_start IS NULL
+                   OR ytd_accession IS NULL OR (ytd_accession=accession) <> ({recast}) OR ytd_start IS NULL
                    OR ytd_end IS NULL OR ytd_start >= ytd_end OR ytd_filed IS NULL
                    OR ytd_filed NOT BETWEEN ytd_end AND filed OR ytd_filing_url IS NULL
                    OR ytd_end::DATE + 1 IS DISTINCT FROM "start"::DATE OR annual_value IS NOT NULL
@@ -504,6 +706,24 @@ def summary(folder, info, previous=None):
                       f"Importes adicionales directos en ejercicios y trimestres · {direct:,}",
                       f"Subtotales bancarios verificados, incluidos acumulados · {bank:,}",
                       f"Trimestres T2 y T3 verificados por diferencia de acumulados · {quarters:,}"])
+    if info.get("verification_policy"):
+        checks = info["verified"]
+        lines.extend(["", "### Comprobación de las fuentes antes de publicar",
+                      f"Importes cotejados, incluidos los acumulados · {checks['amounts']:,}",
+                      f"Insumos verificados en Company Facts · {checks['inputs']:,}",
+                      f"Faltantes contrastados con conceptos individuales · {info.get('checked_direct_gaps', 0):,}",
+                      f"Ingresos cotejados con el estado de resultados · {checks.get('presentation_inputs', 0):,}",
+                      f"Desgloses cotejados con los renglones del balance · {checks.get('balance_presentations', 0):,}",
+                      f"Controles de capital rescatable por serie · {checks.get('stock_class_controls', 0):,}",
+                      f"Importes anuales repetidos en T4 y recalculados · {checks.get('repeated_annual', 0):,}",
+                      f"Trimestres con un acumulado actualizado en el propio informe · {checks.get('revised_inputs', 0):,}",
+                      f"Posibles diferencias de escala entre conceptos de ingresos · {checks.get('scale_alerts', 0):,}",
+                      f"Comparativos posteriores distintos · {checks.get('later_differences', 0):,} de {checks.get('later_checks', 0):,}"])
+        lines.extend(["", "### Resultados US GAAP con todos los periodos y sin cambio de control",
+                      "| Acumulado | Comparaciones | Con trimestres por resta | Diferencias conservadas |",
+                      "|---|---:|---:|---:|"])
+        for ref, checked, derived, differences in audit_intervals(folder):
+            lines.append(f"| {ref} | {checked:,} | {derived:,} | {differences:,} |")
     if "coverage_gap" in issuers:
         reasons = issuers.set_index("cik").coverage_gap
         if not reasons.notna().eq(missing).all():

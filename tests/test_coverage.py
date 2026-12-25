@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -13,6 +14,15 @@ from annual_sources import current_snapshot
 from build_annual_snapshot import coverage_gap
 from coverage_audit import availability_notes, by_issuer, coverage_index, live_index, other_periods, summary
 from tests.test_ifrs import CIK, make_snapshot
+from snapshot_release import digest
+
+
+def update_fixture_hashes(folder):
+    """Only for fixtures intentionally edited to simulate a different issuer or report."""
+    path = folder / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["file_hashes"] = {name: digest(folder / name) for name in manifest["file_hashes"]}
+    path.write_text(json.dumps(manifest))
 
 
 @contextmanager
@@ -32,11 +42,23 @@ def query(symbol):
 
 
 class CoverageTests(unittest.TestCase):
+    def test_local_data_change_blocks_download_even_with_the_same_shape(self):
+        with installed() as (folder, _):
+            path = folder / "annual.parquet"
+            data = pd.read_parquet(path)
+            data.loc[data.value.notna(), "value"] = "0"
+            data.to_parquet(path, index=False)
+            app = query("AAPL")
+            self.assertFalse(app.exception)
+            self.assertIn("verificar la versión local", app.error[0].value)
+            self.assertFalse(app.get("download_button"))
+
     def test_multiple_symbols_share_one_issuer_but_keep_the_requested_label(self):
         with installed() as (folder, _):
             issuers = pd.read_parquet(folder / "issuers.parquet")
             issuers.loc[issuers.ticker.eq("AAPL"), "ticker"] = "AAA / AAPL / AAPL-P"
             issuers.to_parquet(folder / "issuers.parquet", index=False)
+            update_fixture_hashes(folder)
             with patch.object(financial_query, "csv_for", wraps=financial_query.csv_for) as download:
                 app = query("AAPL")
                 self.assertFalse(app.exception)
@@ -116,6 +138,7 @@ class CoverageTests(unittest.TestCase):
                       ["value", "status", "tag", "unit", "taxonomy"]] = ["0", "observado", "Goodwill", "USD", "us-gaap"]
             frame.to_parquet(path, index=False)
             self.assertIn("otras cuentas US GAAP · 2", summary(folder, info))
+            update_fixture_hashes(folder)
             a = query("AAPL")
             self.assertEqual(len(a.multiselect[0].options), 1)
             a.selectbox(key="first_fy").set_value(2025).run()
@@ -137,6 +160,7 @@ class CoverageTests(unittest.TestCase):
             early = rows.cik.eq("0000320193") & rows.fiscal_year.eq(2024)
             rows.loc[early, ["value", "status"]] = [None, "sin_10q_identificado"]
             rows.to_parquet(folder / "annual.parquet", index=False)
+            update_fixture_hashes(folder)
             with patch.object(financial_query, "csv_for", wraps=financial_query.csv_for) as download:
                 app = query("AAPL")
                 self.assertFalse(app.exception)

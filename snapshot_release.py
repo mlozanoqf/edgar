@@ -11,9 +11,13 @@ import duckdb
 import pyarrow.parquet as pq
 import requests
 
-from annual_data import ORIGINAL_ACCOUNTS, PRE_SECTOR_FIELDS, ACCOUNTS, BALANCE_FIELDS, BALANCE_FIELDS_V1, BASE_FIELDS, CATALOG_VERSION, FIELDS, PERIODS
+from annual_data import ORIGINAL_ACCOUNTS, PRE_SECTOR_FIELDS, PRE_CHECK_FIELDS, ACCOUNTS, BALANCE_FIELDS, BALANCE_FIELDS_V1, BASE_FIELDS, CATALOG_VERSION, FIELDS, PERIODS, filing_url
 from annual_sources import current_snapshot
 from ifrs_data import IFRS_ACCOUNTS
+from statement_evidence import INDEX_FILE, INDEX_POLICY, SCHEMA
+from source_checks import DERIVED, DIRECT, VERIFICATION_POLICY
+from joint_history import JOINT_FILE
+from coverage_audit import SEARCH_FILE, coverage_index
 
 BASE = "https://github.com/mlozanoqf/edgar/releases"
 FILES = ("issuers.parquet", "annual.parquet", "ifrs.parquet", "manifest.json")
@@ -35,7 +39,32 @@ def validate(folder, info):
     if not columns_needed:
         raise ValueError("Versión de controles de balance desconocida.")
     if info.get("history_policy"):
-        columns_needed = FIELDS if info.get("sector_policy") else PRE_SECTOR_FIELDS
+        columns_needed = PRE_CHECK_FIELDS if info.get("sector_policy") else PRE_SECTOR_FIELDS
+    if info.get("verification_policy"):
+        if info["verification_policy"] != VERIFICATION_POLICY:
+            raise ValueError("La versión no tiene controles contables compatibles.")
+        if not info.get("file_hashes"):
+            raise ValueError("Faltan las huellas de los archivos verificados.")
+        verified = info["verified"]
+        if (verified["amounts"] != verified["direct"] + verified.get("calculated", 0)
+                or verified["inputs"] < verified["amounts"] or verified["direct"] < info["observed"]):
+            raise ValueError("El conteo de importes cotejados con SEC está incompleto.")
+        columns_needed = FIELDS
+    if info.get("presentation"):
+        evidence = info["presentation"]
+        with pq.ParquetFile(folder / INDEX_FILE) as parquet:
+            if (evidence["policy"] != INDEX_POLICY or parquet.metadata.num_rows != evidence["rows"]
+                    or parquet.schema_arrow != SCHEMA or digest(folder / INDEX_FILE) != evidence["sha256"]):
+                raise ValueError("Índice de estados financieros incompatible.")
+    if info.get("search_sha256") and digest(folder / SEARCH_FILE) != info["search_sha256"]:
+        raise ValueError("El índice de búsqueda no coincide con la versión verificada.")
+    if info.get("cofilers"):
+        other = info["cofilers"]
+        with pq.ParquetFile(folder / JOINT_FILE) as parquet:
+            if (digest(folder / JOINT_FILE) != other["sha256"]
+                    or parquet.metadata.num_rows != expected // info["issuers"] * other["issuers"]
+                    or set(FIELDS) - set(parquet.schema.names)):
+                raise ValueError("El historial separado de declarantes está incompleto.")
     for file, rows, columns in [
         ("issuers.parquet", info["issuers"], ("cik", "company", "ticker", "sic", "sicDescription",
                                              "first_sec_filing", "foreign_forms")),
@@ -45,13 +74,64 @@ def validate(folder, info):
         with pq.ParquetFile(folder / file) as parquet:
             if parquet.metadata.num_rows != rows or set(columns) - set(parquet.schema.names):
                 raise ValueError(f"Versión incompleta en {file}.")
+        if info.get("file_hashes") and digest(folder / file) != info["file_hashes"][file]:
+            raise ValueError(f"Cambió el contenido verificado de {file}.")
+
+
+def audit_verified(folder, info):
+    """Release gate on serialized data. Counts include H1 and 9M and both taxonomies."""
+    if not info.get("verification_policy"):
+        return
+    actual = [0] * 9
+    with duckdb.connect(config={"threads": 2, "memory_limit": "512MB"}) as db:
+        for name in ("annual", "ifrs"):
+            values = db.execute("""
+                SELECT count(value), count(*) FILTER (WHERE source_check=?),
+                       count(*) FILTER (WHERE source_check=?), count(comparative_value),
+                       count(reported_value) FILTER (WHERE value IS NOT NULL),
+                       count(statement_file) FILTER (WHERE value IS NOT NULL) +
+                       count(prior_statement_file) FILTER (WHERE value IS NOT NULL),
+                       count(balance_layout) FILTER (WHERE value IS NOT NULL),
+                       count(original_ytd_value) FILTER (WHERE value IS NOT NULL),
+                       count(*) FILTER (WHERE value IS NOT NULL AND contains(balance_layout, '"stock_classes"')),
+                       count(*) FILTER (WHERE
+                         (value IS NULL) <> (source_check IS NULL) OR
+                         (value IS NOT NULL AND (
+                           source_check IS DISTINCT FROM CASE WHEN status IN ('observado','observado_ifrs')
+                               THEN ? ELSE ? END
+                           OR (comparative_value IS NOT NULL AND (comparative_filed IS NULL OR
+                               comparative_filed <= filed OR comparative_filed > as_of OR comparative_url IS NULL
+                               OR comparative_accession IS NULL OR comparative_accession=accession
+                               OR value::DECIMAL(38,8)=comparative_value::DECIMAL(38,8)))
+                           OR (original_ytd_value IS NOT NULL AND (
+                               status NOT IN ('calculado_acumulados','calculado_q4')
+                               OR ytd_accession IS DISTINCT FROM accession OR ytd_filed IS DISTINCT FROM filed
+                               OR ytd_filing_url IS DISTINCT FROM filing_url OR value_evidence IS NULL
+                               OR ytd_value IS NULL OR original_ytd_accession IS NULL OR original_ytd_accession=accession
+                               OR original_ytd_filed IS NULL OR original_ytd_filing_url IS NULL
+                               OR original_ytd_filed NOT BETWEEN ytd_end AND filed
+                               OR original_ytd_value::DECIMAL(38,8)=ytd_value::DECIMAL(38,8)))
+                           OR (reported_value IS NOT NULL AND (status<>'calculado_q4' OR period<>'Q4'
+                               OR reported_tag IS NULL OR value_evidence IS NULL OR ytd_value::DECIMAL(38,8)=0
+                               OR reported_value::DECIMAL(38,8) IS DISTINCT FROM annual_value::DECIMAL(38,8))))))
+                FROM read_parquet(?)
+            """, [DIRECT, DERIVED, DIRECT, DERIVED, str(folder / f"{name}.parquet")]).fetchone()
+            if values[-1]:
+                raise ValueError(f"Faltan controles de origen o de importes en {name}.")
+            actual = [a+b for a, b in zip(actual, values)]
+    keys = ("amounts", "direct", "calculated", "later_differences", "repeated_annual",
+            "presentation_inputs", "balance_presentations", "revised_inputs", "stock_class_controls")
+    if actual != [info["verified"].get(key, 0) for key in keys]:
+        raise ValueError("El archivo no conserva todos los importes cotejados.")
 
 
 def audit_statements(folder):
     """Check every issuer before publication, without adding work to app startup."""
     with duckdb.connect(config={"threads": 2}) as db:
         db.read_parquet(str(folder / "annual.parquet")).create_view("statements")
-        errors = db.execute("""
+        columns = {r[0] for r in db.execute("DESCRIBE statements").fetchall()}
+        recast = "original_ytd_value IS NOT NULL" if "original_ytd_value" in columns else "false"
+        errors = db.execute(f"""
             SELECT count(*) FROM statements WHERE
                 (value IS NOT NULL) <> (status IN ('observado', 'calculado_q4', 'calculado_balance', 'calculado_componentes', 'calculado_acumulados'))
                 OR (value IS NOT NULL AND
@@ -63,7 +143,7 @@ def audit_statements(folder):
                      OR period NOT IN ('Q1', 'Q2', 'Q3', 'H1', '9M')))
                 OR (status = 'calculado_q4' AND (
                     period <> 'Q4' OR annual_value IS NULL OR ytd_value IS NULL
-                    OR ytd_accession IS NULL OR ytd_accession = accession
+                    OR ytd_accession IS NULL OR (ytd_accession = accession) <> ({recast})
                     OR CAST(ytd_end AS DATE) + 1 IS DISTINCT FROM CAST("start" AS DATE)
                     OR CAST(annual_value AS DECIMAL(38, 8)) - CAST(ytd_value AS DECIMAL(38, 8))
                        IS DISTINCT FROM CAST(value AS DECIMAL(38, 8))))
@@ -103,11 +183,50 @@ def audit_ifrs(folder):
         """).fetchone()
 
 
+def audit_cofilers(folder, info):
+    """Never let a related registrant become part of the active sector grid."""
+    meta = info["cofilers"]
+    listed = set(pq.read_table(folder / "issuers.parquet", columns=["cik"]).column(0).to_pylist())
+    with duckdb.connect(config={"threads": 1, "memory_limit": "192MB"}) as db:
+        db.read_parquet(str(folder / JOINT_FILE)).create_view("extra")
+        groups = db.execute("""
+            SELECT cik, count(*), count(DISTINCT (fiscal_year, account, period)),
+                   count(value), count(source_check)
+              FROM extra GROUP BY cik
+        """).fetchall()
+        valid = set(db.execute("""
+            SELECT DISTINCT cik, fiscal_year, period FROM extra WHERE value IS NOT NULL
+        """).fetchall())
+    expected = (info["last_year"] - info["first_year"] + 1) * len(ACCOUNTS) * len(PERIODS)
+    codes = {row[0] for row in groups}
+    if (codes & listed or len(groups) != meta["issuers"] or sum(r[3] for r in groups) != meta["amounts"]
+            or any(n != expected or unique != n or values != checked for _, n, unique, values, checked in groups)):
+        raise ValueError("El historial separado contiene datos incompletos o duplicados.")
+    linked = set()
+    for primary, items in meta["links"].items():
+        for item in items:
+            code = item["cik"]
+            if (primary not in listed or primary != item["joint_cik"] or code not in codes
+                    or not re.fullmatch(r"\d{10}-\d{2}-\d{6}", item["joint_accession"])
+                    or item["joint_filing_url"] != filing_url(code, item["joint_accession"])
+                    or not item["joint_report_date"] <= item["joint_filed"] <= info["as_of"]
+                    or item["joint_form"] not in ("10-K", "10-Q") or not item["earlier"]
+                    or any((code, y, p) not in valid for y, p in item["earlier"])):
+                raise ValueError("El vínculo entre declarantes no corresponde a los periodos disponibles.")
+            linked.add(code)
+    if linked != codes:
+        raise ValueError("Falta el vínculo al informe conjunto de un declarante.")
+
+
 def package(root, destination):
     folder, info = current_snapshot(root)
     validate(folder, info)
+    audit_verified(folder, info)
     coverage = audit_statements(folder)
     companies, values, currencies = audit_ifrs(folder)
+    if info.get("cofilers"):
+        audit_statements((folder / JOINT_FILE).parent)
+        audit_cofilers(folder, info)
     summary = os.getenv("GITHUB_STEP_SUMMARY")
     if summary:
         with Path(summary).open("a", encoding="utf-8") as output:
@@ -117,9 +236,18 @@ def package(root, destination):
             for tag, status, issuers, rows in coverage:
                 output.write(f"| {tag} | {status} | {issuers:,} | {rows:,} |\n")
     bundle = destination / BUNDLE
-    with zipfile.ZipFile(bundle, "w") as archive:
+    with zipfile.ZipFile(bundle, "w") as archive, tempfile.TemporaryDirectory(dir=destination) as tmp:
+        index = Path(tmp) / SEARCH_FILE
+        coverage_index(folder).to_parquet(index, compression="zstd", index=False)
+        archive.write(index, SEARCH_FILE)
+        archive.writestr("manifest.json", json.dumps({**info, "search_sha256": digest(index)}, indent=2))
         for name in FILES:
-            archive.write(folder / name, name)
+            if name != "manifest.json":
+                archive.write(folder / name, name)
+        if info.get("cofilers"):
+            archive.write(folder / JOINT_FILE, JOINT_FILE)
+        if info.get("presentation"):
+            archive.write(folder / INDEX_FILE, INDEX_FILE)
         if (folder / "revision.csv").is_file():
             archive.write(folder / "revision.csv", "revision.csv", compress_type=zipfile.ZIP_DEFLATED)
     pointer = {"version": info["version"], "catalog_version": CATALOG_VERSION,
@@ -142,6 +270,9 @@ def install(root, bundle, pointer):
         with zipfile.ZipFile(bundle) as archive:
             for name in FILES:
                 archive.extract(name, incoming)
+            for name in (INDEX_FILE, SEARCH_FILE, JOINT_FILE):
+                if name in archive.namelist():
+                    archive.extract(name, incoming)
         folder, info = current_snapshot(stage)
         if any(info[key] != pointer[key] for key in ("as_of", "catalog_version")):
             raise ValueError("La versión recibida difiere del manifiesto.")

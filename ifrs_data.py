@@ -6,6 +6,9 @@ import re
 
 from annual_data import (ACCOUNTS, CONCEPTS, TAG_ACCOUNTS, Report, allowed_lengths, empty_row,
                          filing_url, liability_total, select_value, us_liabilities, verify_assets, verify_cash)
+from statement_evidence import attach_headlines
+from balance_evidence import SOURCE_TAGS
+from period_evidence import matching_balances
 
 IFRS_FORMS = {"20-F", "20-F/A", "40-F", "40-F/A"}
 # Standard consolidated IFRS concepts only. Equity and profit include non-controlling interests.
@@ -33,6 +36,39 @@ def currency_for(observations):
     units = anchors or [set(units) for units in observations.values() if units]
     common = set.intersection(*units) if units else set()
     return next(iter(common)) if len(common) == 1 else None
+
+
+def first_annual(facts, taxonomy, entries, tags, acc, form, filed, end, year):
+    """Require the full year in two concepts plus both comparative balance identities."""
+    if form.endswith("/A"):
+        return None, None
+    units = {unit for tag, unit, start, _ in entries if tag == "Assets" and start is None}
+    if len(units) != 1:
+        return None, None
+    unit, = units
+    if taxonomy == "us-gaap" and unit != "USD":
+        return None, None
+    durations = defaultdict(lambda: defaultdict(set))
+    close = date.fromisoformat(end)
+    for tag, currency, start, value in entries:
+        if (start and currency == unit and tags[tag][1] == "duration"
+                and (close - date.fromisoformat(start)).days + 1 in allowed_lengths("FY")):
+            durations[start][tag].add(Decimal(str(value)))
+    if len(durations) != 1:
+        return None, None
+    start, = durations
+    concepts = {k for k, values in durations[start].items() if len(values) == 1}
+    anchors = {"Revenue", "ProfitLoss", "ProfitLossFromOperatingActivities", "NetIncomeLoss",
+               "OperatingIncomeLoss", "Revenues"}
+    if len(concepts) < 2 or not concepts.intersection(anchors):
+        return None, None
+    prior = (date.fromisoformat(start) - timedelta(days=1)).isoformat()
+    total = "EquityAndLiabilities" if taxonomy == "ifrs-full" else "LiabilitiesAndStockholdersEquity"
+    if not matching_balances(facts["facts"][taxonomy], acc, form, filed, unit, total,
+                             (prior, end), (str(year), "FY")):
+        return None, None
+    return start, (f"Balances en {unit} conciliados al {prior} y {end} en {acc}. "
+                   f"Inicio {start} confirmado por {', '.join(sorted(concepts))}.")
 
 
 def annual_reports(facts, filings, cutoff, taxonomy, tags):
@@ -77,17 +113,20 @@ def annual_reports(facts, filings, cutoff, taxonomy, tags):
         acc = max(amendments, key=lambda a: reports[a][2]) if amendments else base[0]
         form, _, filed = reports[acc]
         previous = max((d for d in originals if d < end), default=None)
-        start = None
+        year, = keys
+        start, evidence = None, None
         if previous:
             prior = date.fromisoformat(previous)
             if (date.fromisoformat(end) - prior).days in allowed_lengths("FY"):
                 start = (prior + timedelta(days=1)).isoformat()
+        else:
+            start, evidence = first_annual(facts, taxonomy, items[acc], tags, acc, form, filed, end, year)
         observations = defaultdict(lambda: defaultdict(set))
         for tag, unit, since, value in items[acc]:
             duration = tags[tag][1] == "duration"
             if (duration and start and since == start) or (not duration and since is None):
                 observations[tag][unit].add(Decimal(str(value)))
-        calendar[next(iter(keys))].append((acc, form, filed, end, start, observations))
+        calendar[year].append((acc, form, filed, end, start, observations, evidence))
     return calendar
 
 
@@ -101,7 +140,7 @@ def extract_ifrs(cik, facts, filings, years, as_of):
         report = candidates[0] if len(candidates) == 1 else None
         status = "filing_ambiguo" if candidates else "sin_anual_ifrs"
         if report:
-            acc, form, filed, end, start, observations = report
+            acc, form, filed, end, start, observations, evidence = report
             currency = currency_for({t: v for t, v in observations.items() if t in IFRS_ACCOUNTS})
         for tag, (_, kind) in IFRS_ACCOUNTS.items():
             row = empty_row(cik, year, tag, as_of, status)
@@ -112,6 +151,7 @@ def extract_ifrs(cik, facts, filings, years, as_of):
             units = observations.get(tag, {})
             values = units.get(currency, set())
             row.update(accession=acc, form=form, filed=filed, end=end, reported_fp="FY",
+                       reported_fy=str(year), period_evidence=evidence if kind == "duration" else None,
                        start=start if kind == "duration" else None, filing_url=filing_url(cik, acc),
                        reported_units=", ".join(sorted(units)) or None)
             if kind == "duration" and not start:
@@ -138,9 +178,10 @@ def extract_ifrs(cik, facts, filings, years, as_of):
 
 
 US_TAGS = {tag: CONCEPTS[keys[0]] for tag, keys in TAG_ACCOUNTS.items()}
+US_TAGS.update({tag: ("", "instant", (tag,)) for tag in SOURCE_TAGS})
 
 
-def include_foreign_us_annual(cik, facts, filings, as_of, rows):
+def include_foreign_us_annual(cik, facts, filings, as_of, rows, statement_index=None):
     """Use 20-F/40-F US GAAP facts in USD only for a missing entire annual report."""
     if not facts.get("facts", {}).get("us-gaap"):
         return
@@ -160,19 +201,24 @@ def include_foreign_us_annual(cik, facts, filings, as_of, rows):
             for row in annual:
                 row["status"] = "filing_ambiguo"
             continue
-        acc, form, filed, end, start, observations = candidates[0]
+        acc, form, filed, end, start, observations, evidence = candidates[0]
         if end in domestic_closes:
             continue
         report = Report(acc, form, end, filed, defaultdict(list))
         for tag, units in observations.items():
             since = start if US_TAGS[tag][1] == "duration" else None
-            for key in TAG_ACCOUNTS[tag]:
+            if statement_index and tag in SOURCE_TAGS and "USD" in units:
+                report.face_values[tag].update(units["USD"])
+            for key in TAG_ACCOUNTS.get(tag, ()):
                 for unit, values in units.items():
                     report.entries[key].extend((tag, unit, since, value) for value in values)
+        if statement_index:
+            attach_headlines(report, {"FY": start}, statement_index, cik, {(year, "FY")})
         for row in annual:
             key = row["account"]
             duration = ACCOUNTS[key][1] == "duration"
             row.update(accession=acc, form=form, filed=filed, end=end, reported_fp="FY",
+                       reported_fy=str(year), period_evidence=evidence if duration else None,
                        start=start if duration else None, filing_url=filing_url(cik, acc))
             if duration and not start:
                 row["status"] = "inicio_anual_no_verificado"

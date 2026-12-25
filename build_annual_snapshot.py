@@ -3,7 +3,9 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import tempfile
+import time
 import uuid
 import zipfile
 from collections import Counter
@@ -18,20 +20,61 @@ import requests
 from sector_data import SECTOR_ACCOUNTS
 from ifrs_data import IFRS_FORMS, extract_ifrs, include_foreign_us_annual
 from annual_data import ACCOUNTS, BASIC, FORMS, CATALOG_VERSION, FIELDS, PERIODS, extract_statements, missing_rows
-from annual_sources import add_issuer_history, DEFAULT_ROOT, TICKERS, foreign_history, get_json, history, issuer_catalog, issuer_history, valid_contact
+from annual_sources import (add_issuer_history, current_snapshot, DEFAULT_ROOT, TICKERS, foreign_history,
+                            get_json, history, issuer_catalog, issuer_history, valid_contact, wait_for_sec)
+from source_checks import VERIFICATION_POLICY, verify_sources
+from statement_evidence import INDEX_FILE, INDEX_POLICY, prepare_index, read_index
+from joint_history import JOINT_FILE, build_joint_history
 
 BULK = "https://www.sec.gov/Archives/edgar/daily-index/xbrl/companyfacts.zip"
 SUBS = "https://www.sec.gov/Archives/edgar/daily-index/bulkdata/submissions.zip"
 SCHEMA = pa.schema([(k, pa.int32() if k == "fiscal_year" else pa.string()) for k in FIELDS])
 
 
+class StatementWriter:
+    """Bound Python object memory but keep the Parquet footer small for Streamlit."""
+    def __init__(self, writer):
+        self.writer = writer
+        self.pending = []
+        self.blocks = []
+        self.size = 0
+
+    def extend(self, rows):
+        self.pending.extend(rows)
+        if len(self.pending) >= 8192:
+            self.flush()
+
+    def flush(self, final=False):
+        if self.pending:
+            self.blocks.append(pa.Table.from_pylist(self.pending, schema=SCHEMA))
+            self.size += len(self.pending)
+            self.pending.clear()
+        if self.size and (final or self.size >= 80_000):
+            self.writer.write_table(pa.concat_tables(self.blocks))
+            self.blocks.clear()
+            self.size = 0
+
+
 def download_file(url, contact, target):
+    if not valid_contact(contact):
+        raise ValueError("Se requiere un contacto SEC.")
     agent = contact if " " in contact else f"EDGAR Explorer ({contact})"
-    with requests.get(url, headers={"User-Agent": agent}, timeout=120, stream=True) as response:
-        response.raise_for_status()
-        with open(target, "wb") as output:
-            for chunk in response.iter_content(1024 * 1024):
-                output.write(chunk)
+    for attempt in range(3):
+        wait_for_sec()
+        try:
+            with requests.get(url, headers={"User-Agent": agent}, timeout=(15, 120), stream=True) as response:
+                response.raise_for_status()
+                with open(target, "wb") as output:
+                    for chunk in response.iter_content(1024 * 1024):
+                        output.write(chunk)
+                return
+        except requests.RequestException as exc:
+            if attempt == 2 or (exc.response is not None and exc.response.status_code not in (429, 502, 503, 504)):
+                raise
+            retry = exc.response.headers.get("Retry-After") if exc.response is not None else None
+            if retry and (not retry.isdigit() or int(retry) > 120):
+                raise
+            time.sleep(int(retry) if retry else 2 ** (attempt + 1))
 
 
 def content_hash(path):
@@ -58,12 +101,11 @@ def coverage_gap(rows, extra, filings, as_of):
 
 
 def check_direct_gaps(rows, facts, counts=None):
-    """Look up basic gaps in unprocessed Company Facts, independent of the tag index."""
+    """Look up gaps for every individual US GAAP tag in unprocessed Company Facts."""
     from decimal import Decimal
 
-    direct = {k: ACCOUNTS[k][2][0] for k in BASIC}
+    direct = {k: tags[0] for k, (_, _, tags) in ACCOUNTS.items() if len(tags) == 1}
     direct["revenue"] = "Revenues"
-    direct.update({k: tags[0] for k, (_, _, tags) in SECTOR_ACCOUNTS.items() if len(tags) == 1})
     checks = {}
     for row in rows:
         if (row["account"] not in direct or row["value"] is not None or not row["accession"]
@@ -84,13 +126,15 @@ def check_direct_gaps(rows, facts, counts=None):
                 expected[key].add(Decimal(str(fact["val"])))
         for key, values in expected.items():
             if len(values) == 1:
-                raise ValueError(f"Falta un dato básico disponible en Company Facts · {tag}, informe {key[0]}, cierre {key[-1]}.")
+                raise ValueError(f"Falta un dato disponible en Company Facts · {tag}, informe {key[0]}, cierre {key[-1]}.")
     if counts is not None:
         counts["additional"] += sum(len(checks.get(direct[k], ())) for k in SECTOR_ACCOUNTS if k in direct)
+        counts["basic"] += sum(len(checks.get(direct[k], ())) for k in BASIC)
     return sum(map(len, checks.values()))
 
 
-def build(root, facts_path, subs_path, ticker_path, first, last, as_of):
+def build(root, facts_path, subs_path, ticker_path, first, last, as_of, *,
+          statement_index_path=None, presentation_archives=None, include_joint=False):
     if first > last or last > int(as_of[:4]) + 1:
         raise ValueError("Intervalo fiscal incompatible")
     root.mkdir(parents=True, exist_ok=True)
@@ -98,10 +142,19 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of):
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         stage = Path(tmp) / version
         stage.mkdir()
+        statement_index, presentation = None, None
+        if statement_index_path:
+            path = stage / INDEX_FILE
+            shutil.copyfile(statement_index_path, path)
+            statement_index = read_index(path)
+            presentation = {"policy": INDEX_POLICY, "archives": presentation_archives or {},
+                            "sha256": content_hash(path), "rows": pq.read_metadata(path).num_rows}
+        verified = Counter()
+        cofilers = None
         tickers = json.loads(ticker_path.read_bytes())
         ciks = sorted({int(item["cik_str"]) for item in tickers.values()})
         years = range(first, last + 1)
-        metadata, batch, international = [], [], []
+        metadata = []
         ifrs_count = 0
         gaps_checked = 0
         gap_counts = Counter()
@@ -109,6 +162,8 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of):
         with (zipfile.ZipFile(facts_path) as facts_zip, zipfile.ZipFile(subs_path) as subs_zip,
               pq.ParquetWriter(stage / "ifrs.parquet", SCHEMA, compression="zstd") as foreign_writer,
               pq.ParquetWriter(stage / "annual.parquet", SCHEMA, compression="zstd") as writer):
+            batch = StatementWriter(writer)
+            international = StatementWriter(foreign_writer)
             for i, cik in enumerate(ciks, start=1):
                 name = f"CIK{cik:010}.json"
                 if name in subs_zip.NameToInfo:
@@ -125,22 +180,23 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of):
                 elif name not in facts_zip.NameToInfo:
                     rows = missing_rows(cik, years, ACCOUNTS, as_of, "sin_companyfacts", PERIODS)
                 else:
-                    facts = json.loads(facts_zip.read(name))
+                    facts = json.loads(facts_zip.read(name), parse_float=str)
                     controls = []
                     filings = history(sub["filings"], first, lambda page: json.loads(subs_zip.read(page)),
                                       FORMS | IFRS_FORMS, controls=controls)
                     metadata[-1]["foreign_forms"] = foreign_history(filings, as_of)
-                    rows = extract_statements(cik, facts, filings, years, ACCOUNTS, as_of)
+                    rows = extract_statements(cik, facts, filings, years, ACCOUNTS, as_of,
+                                              statement_index=statement_index)
                     if metadata[-1]["foreign_forms"]:
-                        include_foreign_us_annual(cik, facts, filings, as_of, rows)
+                        include_foreign_us_annual(cik, facts, filings, as_of, rows, statement_index)
                         extra = extract_ifrs(cik, facts, filings, years, as_of)
                         add_issuer_history(extra, sub, controls, as_of)
+                    add_issuer_history(rows, sub, controls, as_of)
+                    verified.update(verify_sources(cik, rows + extra, facts, filings, as_of,
+                                                   statement_index=statement_index))
+                    if extra:
                         international.extend(extra)
                         ifrs_count += len(extra)
-                        if len(international) >= 8192:
-                            foreign_writer.write_table(pa.Table.from_pylist(international, schema=SCHEMA))
-                            international.clear()
-                    add_issuer_history(rows, sub, controls, as_of)
                     if facts.get("cik") and int(facts["cik"]) == cik:
                         gaps_checked += check_direct_gaps(rows, facts, gap_counts)
                 metadata[-1]["coverage_gap"] = coverage_gap(rows, extra, filings, as_of)
@@ -148,20 +204,23 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of):
                 if i % 1000 == 0:
                     print(f"{i:,} / {len(ciks):,} emisores procesados", flush=True)
                 batch.extend(rows)
-                if len(batch) >= 8192:
-                    writer.write_table(pa.Table.from_pylist(batch, schema=SCHEMA))
-                    batch.clear()
-            if international:
-                foreign_writer.write_table(pa.Table.from_pylist(international, schema=SCHEMA))
-            if batch:
-                writer.write_table(pa.Table.from_pylist(batch, schema=SCHEMA))
+            international.flush(final=True)
+            batch.flush(final=True)
+            if include_joint:
+                cofilers = build_joint_history(stage, facts_zip, subs_zip, ciks, years, as_of, statement_index, SCHEMA)
+                if cofilers:
+                    cofilers["sha256"] = content_hash(stage / JOINT_FILE)
         if not statuses["observado"]:
             raise ValueError("Carga sin valores observados. Se conserva la versión anterior.")
         issuer_catalog(tickers, pd.DataFrame(metadata)).to_parquet(stage / "issuers.parquet", index=False)
         manifest = {
             "version": version, "catalog_version": CATALOG_VERSION, "as_of": as_of,
-            "sector_policy": 1, "fiscal_policy": 4, "balance_policy": 2, "history_policy": 1,
-            "checked_basic_gaps": gaps_checked - gap_counts["additional"],
+            "sector_policy": 1, "fiscal_policy": 5, "balance_policy": 2, "history_policy": 1,
+            "verification_policy": VERIFICATION_POLICY, "verified": dict(verified), "presentation": presentation,
+            "cofilers": cofilers,
+            "file_hashes": {name: content_hash(stage / name) for name in
+                            ("annual.parquet", "ifrs.parquet", "issuers.parquet")},
+            "checked_basic_gaps": gap_counts["basic"], "checked_direct_gaps": gaps_checked,
             "checked_sector_gaps": gap_counts["additional"], "built_at": datetime.now(timezone.utc).isoformat(), "first_year": first, "last_year": last,
             "periods": PERIODS, "issuers": len(ciks), "observed": statuses["observado"], "statuses": dict(statuses),
             "ifrs_rows": ifrs_count, "expected": len(ciks) * len(years) * len(ACCOUNTS) * len(PERIODS),
@@ -180,6 +239,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
     parser.add_argument("--archives", type=Path, help="Carpeta con companyfacts.zip, submissions.zip y tickers.json")
+    parser.add_argument("--statement-index", type=Path, help="Índice local de presentación de estados financieros SEC")
     parser.add_argument("--first-year", type=int, default=2009)
     parser.add_argument("--last-year", type=int)
     parser.add_argument("--as-of", type=date.fromisoformat, default=date.today())
@@ -188,6 +248,7 @@ def main():
     last = args.last_year or (args.as_of.year + 1)
     with tempfile.TemporaryDirectory() as tmp:
         folder = args.archives or Path(tmp)
+        path, archives = args.statement_index, None
         if not args.archives:
             contact = os.getenv("SEC_USER_AGENT") or os.getenv("SEC_CONTACT_EMAIL")
             if not valid_contact(contact):
@@ -195,8 +256,25 @@ def main():
             for url, filename in [(BULK, "companyfacts.zip"), (SUBS, "submissions.zip")]:
                 download_file(url, contact, str(folder / filename))
             (folder / "tickers.json").write_text(json.dumps(get_json(TICKERS, contact)))
+            if not path:
+                from snapshot_release import refresh, validate
+                previous = None
+                try:
+                    previous = current_snapshot(args.root)
+                    if not previous:
+                        refresh(folder / "prior")
+                        previous = current_snapshot(folder / "prior")
+                    if previous:
+                        validate(*previous)
+                except (KeyError, ValueError, OSError, zipfile.BadZipFile):
+                    previous = None
+                    print("Sin índice previo utilizable. Se consultarán los archivos de la SEC.", flush=True)
+                path = folder / INDEX_FILE
+                archives = prepare_index(path, args.as_of, lambda url, out: download_file(url, contact, out),
+                                         previous=previous)
         result = build(args.root, folder / "companyfacts.zip", folder / "submissions.zip",
-                       folder / "tickers.json", args.first_year, last, args.as_of.isoformat())
+                       folder / "tickers.json", args.first_year, last, args.as_of.isoformat(),
+                       statement_index_path=path, presentation_archives=archives, include_joint=True)
         print(json.dumps(result, indent=2))
 
 

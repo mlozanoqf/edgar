@@ -12,6 +12,8 @@ import requests
 
 from ifrs_data import IFRS_FORMS, extract_ifrs, include_foreign_us_annual
 from annual_data import CATALOG_VERSION, FORMS, extract_statements, missing_rows, statement_filings, filing_url
+from source_checks import verify_sources
+from sector_data import BANK_DIFFERENCE
 
 TICKERS = "https://www.sec.gov/files/company_tickers.json"
 SUBMISSIONS = "https://data.sec.gov/submissions/"
@@ -46,7 +48,9 @@ def get_json(url, contact):
             time.sleep(int(retry) if retry else 2 ** attempt)
             continue
         response.raise_for_status()
-        return response.json()
+        # Preserve decimal tokens as published. Passing a monetary fact
+        # through a binary float can lose digits before it is verified.
+        return response.json(parse_float=str)
 
 
 def issuer_catalog(tickers, sic):
@@ -83,7 +87,9 @@ def issuer_history(sub, as_of):
 
 
 def history(filing_data, first_year, load_page, forms=FORMS, *, controls=None):
-    # Read the rows of every required SEC index page just once.
+    # Use the same historical window for a one-year panel and a full series.
+    # An old 8-K control change or 10-K year label can still affect a later row.
+    history_start = min(first_year, 2009) - 2
     def collect(block):
         if controls is not None and "items" in block:
             for acc, form, end, filed, items in zip(*(block[k] for k in
@@ -95,7 +101,7 @@ def history(filing_data, first_year, load_page, forms=FORMS, *, controls=None):
 
     filings = collect(filing_data["recent"])
     for page in filing_data["files"]:
-        if page.get("filingTo", "9999") < f"{first_year-2:04d}-01-01":
+        if page.get("filingTo", "9999") < f"{history_start:04d}-01-01":
             continue
         name = page["name"]
         if not re.fullmatch(r"CIK\d{10}-submissions-\d+\.json", name):
@@ -135,7 +141,8 @@ def add_issuer_history(rows, sub, controls, as_of):
             row.update(status="cambio_control_t4" if row["period"] == "Q4" else "cambio_control_trimestre", value=None, tag=None, unit=None)
 
 
-def live_rows(cik, years, accounts, as_of, contact, load=get_json, periods=("FY",), *, include_ifrs=False):
+def live_rows(cik, years, accounts, as_of, contact, load=get_json, periods=("FY",), *,
+              include_ifrs=False, statement_index=None):
     try:
         try:
             sub = load(f"{SUBMISSIONS}CIK{cik}.json", contact)
@@ -158,14 +165,19 @@ def live_rows(cik, years, accounts, as_of, contact, load=get_json, periods=("FY"
             if exc.response.status_code == 404:
                 return [row | metadata for row in missing_rows(cik, years, accounts, as_of, "sin_companyfacts", periods)]
             raise
-        rows = extract_statements(cik, facts, filings, years, accounts, as_of, periods)
+        rows = extract_statements(cik, facts, filings, years, accounts, as_of, periods,
+                                  statement_index=statement_index)
         if include_ifrs and metadata["foreign_forms"]:
-            include_foreign_us_annual(cik, facts, filings, as_of, rows)
+            include_foreign_us_annual(cik, facts, filings, as_of, rows, statement_index)
             rows.extend(extract_ifrs(cik, facts, filings, years, as_of))
         add_issuer_history(rows, sub, controls, as_of)
-        # Fingerprint the exact facts and filing index used by this live query.
-        digest = hashlib.sha256(json.dumps([facts, sorted(filings), sorted(controls), sub.get("formerNames", [])], sort_keys=True,
-                                           separators=(",", ":")).encode()).hexdigest()
+        verify_sources(cik, rows, facts, filings, as_of, statement_index=statement_index)
+        # The same Company Facts can lead to a different selection when a
+        # primary statement is available. Include that evidence for this CIK.
+        presentation = {a: statement_index[a] for a, _, _, day in filings
+                        if statement_index and day <= as_of and a in statement_index}
+        evidence = [facts, sorted(filings), sorted(controls), sub.get("formerNames", []), presentation]
+        digest = hashlib.sha256(json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         for row in rows:
             row.update(metadata)
             row["source_sha256"] = digest
@@ -174,7 +186,7 @@ def live_rows(cik, years, accounts, as_of, contact, load=get_json, periods=("FY"
         reason = f"error_consulta_http_{exc.response.status_code}"
     except requests.RequestException:
         reason = "error_consulta_red"
-    except (ValueError, TypeError, KeyError):
+    except (ValueError, TypeError, KeyError, ArithmeticError):
         reason = "respuesta_sec_invalida"
     return missing_rows(cik, years, accounts, as_of, reason, periods)
 
@@ -211,21 +223,28 @@ def snapshot_ifrs(folder, ciks, years):
         """, [str(folder / "ifrs.parquet"), list(ciks), list(years)]).to_arrow_table().to_pandas(types_mapper=pd.ArrowDtype)
 
 
+def selection_sql(**selection):
+    """Use bound constants so Parquet can skip unrelated groups even for an industry."""
+    clauses, params = [], []
+    for field, values in selection.items():
+        if field not in {"cik", "fiscal_year", "account", "period"}:
+            raise ValueError("Filtro de estados financieros desconocido.")
+        if not len(values):
+            return "FALSE", []
+        clauses.append(f"{field} = ?" if len(values) == 1
+                       else f"{field} IN ({', '.join('?' for _ in values)})")
+        params.extend(values)
+    return " AND ".join(clauses), params
+
+
 def snapshot_batches(folder, ciks, years, accounts, periods=("FY",), *, batch_rows=None):
     # Read the filtered columns in bounded batches, even for all years of an industry.
     # The builder writes a complete grid per CIK. A single scan thread keeps
     # adjacent company rows together for paged downloads without a global sort.
     with duckdb.connect(config={"threads": 1 if batch_rows else 2, "memory_limit": "192MB"}) as db:
-        # Use bound IN lists for short filters. Four subquery joins can reorder
-        # the grid by period, requiring extra reads to reconstruct issuer groups.
-        if not len(years) or not len(accounts) or not len(periods):
-            return
-        where = " AND ".join(
-            f"{field} IN ({', '.join('?' for _ in values)})"
-            for field, values in (("fiscal_year", years), ("account", accounts), ("period", periods))
-        )
-        rel = db.execute(f"SELECT * FROM read_parquet(?) WHERE cik IN (SELECT unnest(?)) AND {where}",
-                         [str(folder / "annual.parquet"), list(ciks), *years, *accounts, *periods])
+        where, params = selection_sql(cik=ciks, fiscal_year=years, account=accounts, period=periods)
+        rel = db.execute(f"SELECT * FROM read_parquet(?) WHERE {where}",
+                         [str(folder / "annual.parquet"), *params])
         for batch in rel.to_arrow_reader(batch_rows or 16384):
             yield batch.to_pandas(types_mapper=pd.ArrowDtype)
 
@@ -265,13 +284,18 @@ def snapshot_pages(folder, ciks, years, accounts, periods, page_size):
 
 def snapshot_coverage(folder, ciks, years, periods, allow_calculated=True):
     with duckdb.connect(config={"threads": 2, "memory_limit": "192MB"}) as db:
-        return db.execute("""
+        where, params = selection_sql(cik=ciks, fiscal_year=years, period=periods)
+        path = str(folder / "annual.parquet")
+        # Keep the previous release readable during deployment.
+        has_checks = "quality_flag" in db.read_parquet(path).columns
+        bank = "bool_or(contains(quality_flag::VARCHAR, ?))" if has_checks else "FALSE"
+        return db.execute(f"""
             SELECT account, count(*) AS available, count(DISTINCT cik) AS issuers,
                    count(*) FILTER (WHERE status IN ('calculado_q4', 'calculado_balance', 'calculado_componentes', 'calculado_acumulados')) AS calculated,
-                   CASE WHEN count(tag) = count(*) AND min(tag) = max(tag) THEN min(tag) END AS single_tag
+                   CASE WHEN count(tag) = count(*) AND min(tag) = max(tag) THEN min(tag) END AS single_tag,
+                   coalesce({bank}, false) AS bank_difference
             FROM read_parquet(?)
-            WHERE cik IN (SELECT unnest(?)) AND fiscal_year IN (SELECT unnest(?))
-              AND period IN (SELECT unnest(?))
+            WHERE {where}
               AND (status = 'observado' OR (? AND status IN ('calculado_q4', 'calculado_balance', 'calculado_componentes', 'calculado_acumulados')))
             GROUP BY account
-        """, [str(folder / "annual.parquet"), list(ciks), list(years), list(periods), allow_calculated]).df()
+        """, [*([BANK_DIFFERENCE] if has_checks else []), path, *params, allow_calculated]).df()
