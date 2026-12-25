@@ -23,7 +23,7 @@ from snapshot_release import BASE as RELEASES, digest, file_stamp, refresh, vali
 from source_checks import VERIFICATION_POLICY
 from statement_evidence import INDEX_FILE, INDEX_POLICY, read_index
 from financial_query import (
-    KEYS, suggested_accounts, account_coverage, apply_policy, csv_for, ifrs_export, ifrs_table, live_coverage, period_label, reconciliations,
+    KEYS, suggested_accounts, account_coverage, apply_policy, csv_for, ifrs_export, ifrs_panel, ifrs_table, live_coverage, period_label, reconciliations,
     export_periods, quality_summary, scale_warnings, status_label, table_for, validate_grid, zipped_csv,
 )
 
@@ -673,8 +673,13 @@ def render_explorer():
             live = history[history.fiscal_year.isin(years)]
         is_ifrs = live.taxonomy.eq("ifrs-full").fillna(False)
         native = live[is_ifrs]
+        # Preserve the actual 404 reason before the first-filing policy
+        # specializes it for dates preceding the issuer's history.
+        foreign = live.loc[~is_ifrs & live.foreign_forms.notna(), [
+            "cik", "foreign_forms", "first_sec_filing", "sic", "sicDescription", "source_sha256", "status"]].copy()
+        foreign["coverage_gap"] = foreign.pop("status").where(lambda s: s.eq("sin_companyfacts"))
+        foreign = foreign.drop_duplicates()
         live = apply_policy(live[~is_ifrs])
-        foreign = live.loc[live.foreign_forms.notna(), ["cik", "foreign_forms"]].drop_duplicates()
         coverage = live_coverage(live, periods)
     else:
         foreign = selected[selected.foreign_forms.notna()]
@@ -717,14 +722,19 @@ def render_explorer():
         return
     queried_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     if not foreign.empty:
-        companies = selected[["cik", "ticker", "company"]] if use_live else selected
-        native = native.merge(companies, on="cik", validate="many_to_one")
-        native["source"] = "SEC API" if use_live else "SEC bulk"
-        native["source_version"] = None if use_live else dataset[1]["version"]
-        native["queried_at"] = queried_at
-        has_us_annual = (live.loc[live.period.eq("FY"), "value"].notna().any() if use_live
-                         else totals.loc[list(ciks), "us_years"].gt(0).any())
-        foreign_panel(foreign, native, years, periods, only_foreign, has_us_annual)
+        try:
+            native = ifrs_panel(native, foreign, years, cutoff)
+        except ValueError:
+            st.error("No se pudo verificar el panel IFRS completo. Se detuvo la descarga IFRS.")
+        else:
+            companies = selected[["cik", "ticker", "company"]] if use_live else selected
+            native = native.merge(companies, on="cik", validate="many_to_one")
+            native["source"] = "SEC API" if use_live else "SEC bulk"
+            native["source_version"] = None if use_live else dataset[1]["version"]
+            native["queried_at"] = queried_at
+            has_us_annual = (live.loc[live.period.eq("FY"), "value"].notna().any() if use_live
+                             else totals.loc[list(ciks), "us_years"].gt(0).any())
+            foreign_panel(foreign, native, years, periods, only_foreign, has_us_annual)
         if only_foreign:
             return
     if coverage.empty and len(ciks) == 1:

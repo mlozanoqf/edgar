@@ -64,6 +64,57 @@ def direct_app(ticker, year="2025", *, unavailable=False):
 
 
 class AppTests(unittest.TestCase):
+    def test_live_foreign_404_retains_blank_rows_and_network_errors_block_download(self):
+        from tests.test_ifrs import CIK, fixture
+        import financial_query
+
+        sub, facts = fixture()
+        missing = "0000000003"
+        companies = pd.DataFrame([dict(cik=c, ticker=t, company=t, sic=None)
+                                  for c, t in ((CIK, "RYAAY"), (missing, "NOFACTS"))])
+        outputs = []
+        export = financial_query.ifrs_export
+        failure = 404
+
+        def capture(frame):
+            outputs.append(export(frame))
+            return outputs[-1]
+
+        def load(url, contact):
+            if missing in url:
+                if "companyfacts" in url:
+                    response = requests.Response()
+                    response.status_code = failure
+                    raise requests.HTTPError(response=response)
+                return sub | {"cik": missing}
+            return facts if "companyfacts" in url else sub
+
+        cache_data.clear()
+        self.addCleanup(cache_data.clear)
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ),
+              patch.object(annual_sources, "DEFAULT_ROOT", Path(tmp)),
+              patch.object(annual_sources, "valid_contact", return_value=True),
+              patch.object(annual_sources, "live_catalog", lambda contact, folder: companies),
+              patch.object(annual_sources, "get_json", load), patch.object(financial_query, "ifrs_export", capture)):
+            os.environ.pop("EDGAR_SNAPSHOT_ROOT", None)
+            app = AppTest.from_file(str(Path(__file__).parents[1] / "app.py"), default_timeout=30)
+            app.query_params.update(fuente="sec", ticker="RYAAY", desde="2025", hasta="2025")
+            app.run()
+            app.text_area[0].input("RYAAY NOFACTS").run()
+            next(b for b in app.button if b.label == "Consultar la SEC").click().run()
+            self.assertFalse(app.exception or app.error)
+            self.assertEqual(len(outputs[-1]), 20)
+            blanks = outputs[-1].loc[outputs[-1].cik.eq(missing)]
+            self.assertEqual(len(blanks), 10)
+            self.assertTrue(blanks.status.eq("sin_companyfacts").all())
+            self.assertTrue(blanks.value.isna().all() and blanks.unit.isna().all())
+            failure = 503
+            cache_data.clear()
+            next(b for b in app.button if b.label == "Consultar la SEC").click().run()
+            self.assertFalse(app.exception)
+            self.assertTrue(app.error)
+            self.assertFalse(app.get("download_button"))
+
     def test_cutoff_changes_only_the_available_filings_never_the_requested_panel(self):
         with direct_app("TOL", "2021") as app:
             today = app.date_input[0].value

@@ -5,16 +5,17 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 import pandas as pd
 from streamlit.testing.v1 import AppTest
 
 import financial_query
-from annual_sources import current_snapshot
-from build_annual_snapshot import coverage_gap
+from annual_sources import current_snapshot, snapshot_ifrs
+from build_annual_snapshot import build, coverage_gap
 from coverage_audit import (audit_exports, audit_suggestions, audit_unchanged_issuers, availability_notes,
                             by_issuer, coverage_index, export_sample, live_index, other_periods, summary)
-from tests.test_ifrs import CIK, make_snapshot
+from tests.test_ifrs import CIK, fixture, make_snapshot
 from snapshot_release import digest
 
 
@@ -43,6 +44,63 @@ def query(symbol):
 
 
 class CoverageTests(unittest.TestCase):
+    def test_ifrs_grid_rejects_partial_unknown_duplicate_or_mixed_sources(self):
+        with installed() as (folder, info):
+            firms = pd.read_parquet(folder / "issuers.parquet").query("cik == @CIK")
+            years = (2024, 2025)
+            rows = snapshot_ifrs(folder, [CIK], years)
+            cutoff = info["as_of"]
+            panel = financial_query.ifrs_panel
+            self.assertEqual(len(panel(rows, firms, years, cutoff)), 20)
+            for invalid in (rows.iloc[:-1], rows.iloc[0:0], pd.concat([rows.iloc[1:], rows.iloc[[1]]]),
+                            rows.assign(as_of="2020-01-01"), rows.assign(taxonomy="us-gaap")):
+                with self.assertRaises(ValueError):
+                    panel(invalid, firms, years, cutoff)
+            for reason in ("error_consulta_red", "sin_importes_verificados", None):
+                with self.assertRaises(ValueError):
+                    panel(rows.iloc[:0], firms.assign(coverage_gap=reason), years, cutoff)
+
+    def test_foreign_filers_without_facts_stay_in_download_and_release_audit(self):
+        with installed() as (folder, _):
+            root = folder.parent
+            tickers = json.loads((root / "tickers.json").read_text())
+            with zipfile.ZipFile(root / "subs.zip", "a") as subs:
+                for number, symbol in ((3, "NOFACTS"), (4, "NOID")):
+                    report = fixture()[0]["filings"]["recent"]
+                    recent = {k: [v[-1]] for k, v in report.items()}
+                    recent["accessionNumber"] = [f"{number:010}-25-000001"]
+                    sub = {"cik": number, "filings": {"recent": recent, "files": []}}
+                    subs.writestr(f"CIK{number:010}.json", json.dumps(sub))
+                    tickers[str(number)] = {"cik_str": number, "ticker": symbol, "title": symbol}
+            with zipfile.ZipFile(root / "facts.zip", "a") as facts:
+                facts.writestr("CIK0000000004.json", json.dumps({"facts": {}}))
+            (root / "tickers.json").write_text(json.dumps(tickers))
+            build(root, root / "facts.zip", root / "subs.zip", root / "tickers.json",
+                  2024, 2025, "2026-02-01")
+            folder, info = current_snapshot(root)
+            firms = pd.read_parquet(folder / "issuers.parquet")
+            self.assertEqual(audit_exports(folder, info, coverage_index(folder), firms)[-1], 30)
+            outputs = []
+            export = financial_query.ifrs_export
+
+            def capture(frame):
+                outputs.append(export(frame))
+                return outputs[-1]
+
+            with patch("financial_query.ifrs_export", capture):
+                app = query("RYAAY")
+                app.text_area[0].input("RYAAY, NOFACTS, NOID, AAPL").run()
+                app.sidebar.radio[-1].set_value("Anual").run()
+                self.assertFalse(app.exception or app.error)
+                self.assertEqual(len(app.get("download_button")), 2)
+            data = outputs[-1]
+            self.assertEqual(data.groupby("ticker").size().to_dict(), {"RYAAY": 20, "NOFACTS": 20, "NOID": 20})
+            missing = data.loc[data.cik.ne(CIK)]
+            self.assertTrue(missing.estado_dato.eq("Faltante").all())
+            self.assertTrue(missing[["value", "unit", "tag", "filing_url", "accession"]].isna().all().all())
+            self.assertEqual(set(missing.status), {"sin_companyfacts", "cik_no_verificable", "antes_del_historial_sec"})
+            self.assertEqual(set(data.unit.dropna()), {"EUR"})
+
     def test_suggestions_are_checked_for_each_company_and_industry_at_both_frequencies(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -340,6 +398,13 @@ class CoverageTests(unittest.TestCase):
             # A later date and a different global ZIP do not explain a
             # disappearance when the issuer's own evidence is unchanged.
             later = info | {"as_of": "2026-02-02", "sources_sha256": {"companyfacts": "other"}}
+            # A later release has a later cutoff in its rows as well.
+            # First prove that merely relabeling the manifest fails.
+            with patch("builtins.print"), self.assertRaisesRegex(ValueError, "corte del panel IFRS"):
+                summary(other, later, (folder, info))
+            for name in ("annual.parquet", "ifrs.parquet"):
+                table = other / name
+                pd.read_parquet(table).assign(as_of=later["as_of"]).to_parquet(table, index=False)
             with patch("builtins.print"), self.assertRaisesRegex(ValueError, "0000320193"):
                 summary(other, later, (folder, info))
             path = other / "issuers.parquet"

@@ -12,7 +12,7 @@ import pandas as pd
 
 from annual_data import ACCOUNTS, BASIC, CALCULATED, PERIODS, QUARTERS
 from annual_sources import current_snapshot, snapshot_ifrs, snapshot_pages
-from financial_query import (KEYS, apply_policy, csv_for, export_periods, ifrs_export,
+from financial_query import (KEYS, apply_policy, csv_for, export_periods, ifrs_export, ifrs_panel,
                              reconciliations, status_label, suggested_accounts)
 from sector_data import BANK_DIFFERENCE, BANK_SUM, SECTOR_ACCOUNTS, verified_bank_sum
 from statement_evidence import INDEX_FILE, BASE_URL
@@ -833,9 +833,13 @@ def audit_exports(folder, info, index, issuers):
             for periods in (("FY",), QUARTERS):
                 original = data.loc[data.period.isin(periods)]
                 us += check_csv(original, csv_for(export_periods(data, periods, checks)))
-    foreign = active.loc[active.ifrs_years.gt(0), "cik"].tolist()
+    foreign_issuers = issuers.loc[issuers.foreign_forms.notna()]
+    foreign = foreign_issuers.cik.tolist()
+    if not set(active.loc[active.ifrs_years.gt(0), "cik"]).issubset(foreign):
+        raise ValueError("Hay importes IFRS de emisores sin un informe extranjero identificado.")
     if foreign:
-        data = prepare(snapshot_ifrs(folder, foreign, [year]))
+        raw = snapshot_ifrs(folder, foreign, [year])
+        data = prepare(ifrs_panel(raw, foreign_issuers, [year], info["as_of"]))
         intl = check_csv(data, ifrs_export(data).to_csv(index=False).encode("utf-8-sig"))
     return year, active.sic.nunique(), len(selected | set(foreign)), us, intl
 

@@ -7,7 +7,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import pandas as pd
 
 from annual_data import (ACCOUNTS, BASIC, BALANCE_FIELDS, CALCULATED, CHECK_FIELDS, CONFIRMATION_FIELDS,
-                         HISTORY_FIELDS, REPORT_PERIOD, REVENUE_BASES, REVENUE_COMPARISONS, filing_url)
+                         HISTORY_FIELDS, REPORT_PERIOD, REVENUE_BASES, REVENUE_COMPARISONS, filing_url,
+                         missing_rows)
 from ifrs_data import IFRS_ACCOUNTS
 from sector_data import BANK_DIFFERENCE, COMPONENT_FIELDS
 
@@ -234,6 +235,35 @@ def validate_grid(rows, ciks, years, periods, accounts):
             or rows.duplicated(KEYS).any()
             or any(set(rows[key].unique()) != set(values) for key, values in axes.items())):
         raise ValueError("El panel no contiene exactamente las empresas, periodos y cuentas solicitados.")
+
+
+def ifrs_panel(rows, issuers, years, cutoff):
+    """Preserve every selected foreign filer, including known source gaps.
+
+    Company Facts can be absent even when Submissions lists a 20-F or 40-F.
+    Only a documented issuer-wide gap may explain a missing CIK. A truncated
+    series, a failed request or a missing period in an existing grid is an error.
+    """
+    codes = issuers.cik.tolist()
+    if len(codes) != len(set(codes)) or issuers.foreign_forms.isna().any():
+        raise ValueError("El catálogo de declarantes extranjeros es inconsistente.")
+    absent = set(codes) - set(rows.cik)
+    if absent:
+        gaps = []
+        for issuer in issuers.loc[issuers.cik.isin(absent)].itertuples(index=False):
+            status = getattr(issuer, "coverage_gap", None)
+            if pd.isna(status) or status not in ("sin_companyfacts", "cik_no_verificable"):
+                raise ValueError("Falta un declarante en el panel IFRS sin una causa verificada.")
+            fields = {k: getattr(issuer, k, None) for k in
+                      ("first_sec_filing", "foreign_forms", "sic", "sicDescription", "source_sha256")}
+            for row in missing_rows(issuer.cik, years, IFRS_ACCOUNTS, cutoff, status):
+                gaps.append(row | fields | {"taxonomy": "ifrs-full"})
+        missing = pd.DataFrame.from_records(gaps, columns=rows.columns).astype(rows.dtypes.to_dict())
+        rows = pd.concat([rows, missing], ignore_index=True)
+    validate_grid(rows, codes, years, ("FY",), IFRS_ACCOUNTS)
+    if not (rows.taxonomy.eq("ifrs-full") & rows.as_of.eq(cutoff)).fillna(False).all():
+        raise ValueError("La norma o el corte del panel IFRS es incompatible.")
+    return rows
 
 
 def zipped_csv(batches, name, expected, *, selection=None):

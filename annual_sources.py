@@ -239,12 +239,14 @@ def current_snapshot(root):
 
 
 def snapshot_ifrs(folder, ciks, years):
-    with duckdb.connect(config={"threads": 2, "memory_limit": "192MB"}) as db:
-        return db.execute("""
+    # A global SQL sort of every wide XBRL row exceeds the bounded DuckDB
+    # working set for long panels. Read once and sort the Arrow-backed frame.
+    with duckdb.connect(config={"threads": 1, "memory_limit": "192MB"}) as db:
+        frame = db.execute("""
             SELECT * FROM read_parquet(?)
             WHERE cik IN (SELECT unnest(?)) AND fiscal_year IN (SELECT unnest(?))
-            ORDER BY cik, fiscal_year, account
         """, [str(folder / "ifrs.parquet"), list(ciks), list(years)]).to_arrow_table().to_pandas(types_mapper=pd.ArrowDtype)
+    return frame.sort_values(["cik", "fiscal_year", "account"], ignore_index=True)
 
 
 def selection_sql(**selection):
