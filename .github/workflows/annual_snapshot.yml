@@ -36,3 +36,6 @@ jobs:
           gh release create "sec-$VERSION" current.json statements-*.zip \
             --target "$GITHUB_SHA" --title "Estados financieros SEC · $(date -u +%F)" \
             --notes "Balance y resultados US GAAP en USD y anuales IFRS separados en las monedas reportadas. Incluye el catálogo SIC de Submissions." --latest
+  compare:
+    needs: publish
+    uses: ./.github/workflows/coverage_reports.yml

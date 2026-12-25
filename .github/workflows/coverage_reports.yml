@@ -1,0 +1,28 @@
+name: Comparación de cobertura SEC
+on:
+  workflow_call:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  compare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt
+      - name: Comparar las dos últimas cargas y adjuntar los CSV
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag=$(python coverage_reports.py)
+          test -n "$tag"
+          gh release view "$tag" --json assets --jq '.assets[].name' > published.txt
+          for report in reports/*.csv; do
+            if ! grep -Fxq "$(basename "$report")" published.txt; then
+              gh release upload "$tag" "$report"
+            fi
+          done
