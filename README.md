@@ -84,6 +84,8 @@ Las consultas por empresa usan la API si hay un contacto SEC configurado. En su 
 
 ## Desarrollo local
 
+Streamlit Cloud y GitHub Actions usan las mismas versiones directas de `requirements.txt`. Antes de cambiarlas, prueba una instalación limpia, el arranque y una descarga anual y trimestral. Al desplegar cambios en los módulos importados, comprueba una consulta en la app pública. Si Cloud ha conservado una versión antigua de esos módulos en memoria y falla al importarlos, reinicia la app desde el panel de administración. No hace falta reconstruir los datos por un reinicio.
+
 Con Python 3.12, desde la raíz del proyecto, en Bash
 
 ```bash

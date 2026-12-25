@@ -1,5 +1,6 @@
-streamlit>=1.68.0,<2
-requests>=2.32.0
-pandas>=2.2.0
-duckdb>=1.5,<2
-pyarrow>=15
+# Keep Streamlit Cloud and the SEC release checks on the tested stack.
+streamlit==1.68.0
+requests==2.34.2
+pandas==3.1.2
+duckdb==1.5.6
+pyarrow==26.0.1
