@@ -4,7 +4,7 @@ No use of Report, the extraction calendar, select_value or its intermediate
 indexes. The check proves transcription and arithmetic, not audit assurance.
 """
 from collections import Counter, defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 import json
 import re
@@ -28,14 +28,21 @@ REVENUE_CONCEPTS = frozenset(("revenues_total", "contract_revenue", "net_sales",
 
 
 def warn(row, message):
-    row["quality_flag"] = " · ".join(filter(None, (row.get("quality_flag"), message)))
+    flags = row.get("quality_flag") or ""
+    if message not in flags.split(" · "):
+        row["quality_flag"] = " · ".join(filter(None, (flags, message)))
 
 
-def verify_sources(cik, rows, facts, filings, as_of, *, statement_index=None):
+def verify_sources(cik, rows, facts, filings, as_of, *, statement_index=None, accepted_at=None):
     """Validate every displayed number, including every component of a derived value."""
     counts = Counter()
     cache = {}
+    declared_focus = defaultdict(set)
+    checked_quarters = set()
     reports = {(a, form, filed): end for a, form, end, filed in filings if end <= filed <= as_of}
+    same_day = defaultdict(list)
+    for (acc, form, filed), end in reports.items():
+        same_day[form.split("/")[0], end, filed].append(acc)
     code = str(cik).zfill(10)
 
     def require(condition):
@@ -62,6 +69,8 @@ def verify_sources(cik, rows, facts, filings, as_of, *, statement_index=None):
                 value = Decimal(str(item["val"]))
                 context = (a, form, filed, start, end)
                 amounts[context].add(value)
+                if item.get("fy") is not None and item.get("fp"):
+                    declared_focus[tax, unit, tag, context].add((str(item["fy"]), item["fp"]))
                 # A comparative in a later original report can differ for many
                 # reasons. Record it separately. Never overwrite the original.
                 if end < report_end and form in ("10-K", "10-Q", "20-F", "40-F"):
@@ -72,7 +81,27 @@ def verify_sources(cik, rows, facts, filings, as_of, *, statement_index=None):
     def check(tag, value, context):
         require(tag and value is not None and Decimal(value).is_finite())
         require(inputs(tag)[0].get(context) == {Decimal(value)})
+        if context[0] == row["accession"] and context[4] == row["end"]:
+            require((row["reported_fy"], row["reported_fp"]) in declared_focus[tax, unit, tag, context])
         counts["inputs"] += 1
+
+    def verify_quarter(acc, close, target):
+        if (acc, target) in checked_quarters:
+            return
+        # Independent of the extraction calendar. Locate the physical
+        # original 10-Q inside the five filings named in its evidence.
+        years = [d for (_, family, _), d in reports.items() if family == "10-K"]
+        before = max((d for d in years if d < close), default=None)
+        after = min((d for d in years if d > close), default=None)
+        require(before and after and (date.fromisoformat(after) - date.fromisoformat(before)).days
+                in (364, 365, 366, 371))
+        within = sorted((d, name) for (name, family, _), d in reports.items()
+                        if family == "10-Q" and before < d < after)
+        require(len(within) == 3 and within[int(target[1]) - 1][0] == close)
+        require(all(day in row["period_evidence"] for day in [before, after, *(d for d, _ in within)]))
+        require(not any(before < d <= after and family.startswith("10-KT")
+                        for (_, family, _), d in reports.items()))
+        checked_quarters.add((acc, target))
 
     def validate_close(context, original):
         a, form, filed, _, close = context
@@ -149,6 +178,51 @@ def verify_sources(cik, rows, facts, filings, as_of, *, statement_index=None):
                 warn(row, "Posible diferencia de escala en el comparativo posterior")
             counts["later_differences"] += 1
 
+    def verify_amendment(acc, form, filed, close):
+        candidates = same_day[form[:-2], close, filed]
+        originals = {other for other in candidates if (other, form[:-2], filed) in reports}
+        if not originals and acc not in (row["period_evidence"] or ""):
+            return
+        # Read Submissions independently. The trace has to name the actual
+        # original, and end with the amendment used by this row.
+        evidence = row["period_evidence"] or ""
+        if not originals and "Recepción SEC" not in evidence:
+            return
+        stamps = [(other, (accepted_at or {}).get(other)) for other in candidates if f"{other} (" in evidence]
+        require(len(stamps) >= 2 and len(originals) <= 1 and all(a in evidence for a in originals))
+        require(all(t and t.endswith("Z") and f"{a} ({t})" in evidence for a, t in stamps))
+        ordered = sorted((datetime.fromisoformat(t), a) for a, t in stamps)
+        require(len({t for t, _ in ordered}) == len(stamps) and ordered[-1][1] == acc
+                and (not originals or ordered[0][1] in originals))
+        counts["same_day_amendments"] += 1
+
+    def check_versions(context, values, prior_values=None):
+        """Rebuild the amendment chain from Submissions, independently of Report."""
+        selected, form, day, first, close = context
+        if not form.endswith("/A"):
+            return day
+        family = form[:-2]
+        versions = [(x, f, d) for (x, f, d), e in reports.items()
+                    if e == close and f in (family, form)]
+        dates = [d for x, f, d in versions if f == family]
+        require(len(dates) == 1 and day == max(d for _, _, d in versions))
+        proof = row.get("value_evidence") or ""
+        for x, f, d in versions:
+            require(dates[0] <= d and f"{f} {x} ({d})" in proof)
+            source = (x, f, d, first, close)
+            for concept, number in values.items():
+                if x != selected:
+                    check(concept, number, source)
+                require(declared_focus[tax, unit, concept, source] ==
+                        declared_focus[tax, unit, concept, context])
+            if prior_values:
+                for concept, number in prior_values.items():
+                    comparison = inputs(concept)[0].get((x, f, d, first, row["ytd_end"]))
+                    require(not comparison or comparison == {Decimal(number)})
+                if x != selected:
+                    require(not any(inputs(t)[0].get((x, f, d, row["start"], close)) for t in allowed))
+        return dates[0]
+
     for row in rows:
         status, account = row["status"], row["account"]
         if row["value"] is None:
@@ -166,6 +240,13 @@ def verify_sources(cik, rows, facts, filings, as_of, *, statement_index=None):
         require((foreign and period == "FY" and account in IFRS_ACCOUNTS and re.fullmatch("[A-Z]{3}", unit))
                 or (tax == "us-gaap" and unit == "USD" and account in ACCOUNTS))
         validate_close(direct, row.get("submissions_end"))
+        if form.endswith("/A"):
+            verify_amendment(a, form, filed, end)
+        if (row["reported_fy"], row["reported_fp"]) != (str(row["fiscal_year"]), REPORT_PERIOD[period]):
+            require(row["period_evidence"])
+            if form.startswith("10-Q") and row["reported_fp"] not in ("FY", REPORT_PERIOD[period]):
+                verify_quarter(a, end, REPORT_PERIOD[period])
+            counts["corroborated_labels"] += 1
         require((form.startswith("10-K") and period in ("FY", "Q4")) or
                 (form.startswith("10-Q") and period in ("Q1", "Q2", "Q3", "H1", "9M")) or
                 (form.split("/")[0] in ("20-F", "40-F") and period == "FY"))
@@ -194,14 +275,16 @@ def verify_sources(cik, rows, facts, filings, as_of, *, statement_index=None):
         else:
             fourth = period == "Q4"
             require(duration and not foreign and
-                    ((fourth and status == "calculado_q4" and form == "10-K"
+                    ((fourth and status == "calculado_q4" and form in ("10-K", "10-K/A")
                       and row["annual_value"] == row["cumulative_value"]) or
                      (period in ("Q2", "Q3") and status == "calculado_acumulados"
-                      and form == "10-Q" and row["annual_value"] is None)))
+                      and form in ("10-Q", "10-Q/A") and row["annual_value"] is None)))
             first, prior = row["ytd_start"], row["ytd_end"]
             recast = row.get("original_ytd_value") is not None
             source = "original_ytd_" if recast else "ytd_"
-            previous = (row[source + "accession"], "10-Q", row[source + "filed"], first, prior)
+            prev_acc, prev_day = row[source + "accession"], row[source + "filed"]
+            prior_form = "10-Q/A" if (prev_acc, "10-Q/A", prev_day) in reports else "10-Q"
+            previous = (prev_acc, prior_form, prev_day, first, prior)
             validate_close(previous, row.get("ytd_submissions_end"))
             cumulative = (a, form, filed, first, end)
             require(first < prior < end and prior <= previous[2] <= filed and previous[0] != a
@@ -248,6 +331,15 @@ def verify_sources(cik, rows, facts, filings, as_of, *, statement_index=None):
                     counts["repeated_annual"] += 1
                 else:
                     require(not inputs(tag)[0].get(direct))
+            if form.endswith("/A") or prior_form.endswith("/A"):
+                require(not recast and row.get("reported_value") is None and not row.get("ytd_submissions_end"))
+                if prior_form.endswith("/A"):
+                    verify_amendment(prev_acc, prior_form, prev_day, prior)
+                upper = json.loads(row["component_inputs"]) if account == "bank_income" else {tag: total}
+                lower = json.loads(row["ytd_component_inputs"]) if account == "bank_income" else {tag: ytd}
+                require(prev_day < check_versions(cumulative, upper, lower))
+                check_versions(previous, lower)
+                counts["amended_residuals"] += 1
             windows = {"Q2": ("H1", "Q1"), "Q3": ("9M", "H1"), "Q4": ("FY", "9M")}
             current_window, previous_window = windows[period]
             statement("", cumulative, current_window, total)
@@ -299,6 +391,10 @@ def verify_sources(cik, rows, facts, filings, as_of, *, statement_index=None):
                 counts["balance_presentations"] += 1
             if status == "calculado_balance":
                 require(subtotal == amount)
+        if unit == "USD" and amount.as_tuple().exponent < -2:
+            cents = amount.scaleb(2)
+            if cents != cents.to_integral_value():
+                warn(row, "El importe en USD incluye fracciones de centavo")
         if account in NONNEGATIVE and amount < 0:
             warn(row, "Saldo negativo en el informe")
         if account in ("cash", "current_assets", "CashAndCashEquivalents", "CurrentAssets"):

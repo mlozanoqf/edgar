@@ -1,4 +1,5 @@
 """Index availability for all issuers and check monthly coverage by filing family."""
+from io import BytesIO
 from pathlib import Path
 import os
 import json
@@ -9,10 +10,11 @@ import zipfile
 import duckdb
 import pandas as pd
 
-from annual_data import ACCOUNTS, BASIC, PERIODS
-from annual_sources import current_snapshot
-from financial_query import status_label
-from sector_data import BANK_SUM, SECTOR_ACCOUNTS, verified_bank_sum
+from annual_data import ACCOUNTS, BASIC, CALCULATED, PERIODS, QUARTERS
+from annual_sources import current_snapshot, snapshot_ifrs, snapshot_pages
+from financial_query import (KEYS, apply_policy, csv_for, export_periods, ifrs_export,
+                             reconciliations, status_label, suggested_accounts)
+from sector_data import BANK_DIFFERENCE, BANK_SUM, SECTOR_ACCOUNTS, verified_bank_sum
 from statement_evidence import INDEX_FILE, BASE_URL
 from balance_evidence import CAPITAL_TAGS, valid_layout
 
@@ -172,13 +174,33 @@ def verify_downloads(folder, index, ciks, years):
         """).fetchone()[0]
         if inversions:
             raise ValueError(f"Hay {inversions} cierres incompatibles con el orden fiscal de los informes.")
+        # A mislabelled balance can pass the ordering check when a neighbor
+        # is missing. Test the quarter against two actual annual boundaries.
+        misplaced = db.execute("""
+            WITH annual AS (
+                SELECT cik, fiscal_year, closing::DATE AS d FROM periods
+                WHERE domestic AND period = 'FY' AND closing IS NOT NULL AND amounts > 0
+            ), gaps AS (
+                SELECT q.period, q.closing::DATE - prev.d AS days FROM periods q
+                JOIN annual current_year USING (cik, fiscal_year)
+                JOIN annual prev ON q.cik = prev.cik AND q.fiscal_year = prev.fiscal_year + 1
+                WHERE q.domestic AND q.period IN ('Q1','Q2','Q3') AND q.amounts > 0
+                    AND current_year.d - prev.d IN (364,365,366,371)
+            )
+            SELECT count(*) FROM gaps WHERE (days BETWEEN 84 AND 119 AND period <> 'Q1')
+                OR (days BETWEEN 168 AND 203 AND period <> 'Q2')
+                OR (days BETWEEN 252 AND 287 AND period <> 'Q3')
+        """).fetchone()[0]
+        if misplaced:
+            raise ValueError(f"Hay {misplaced} trimestres asignados a otro periodo entre dos cierres anuales.")
         conflicts = db.execute("""
             WITH checks AS (
                 SELECT cik, fiscal_year,
                     count(DISTINCT opening) FILTER (period IN ('FY','Q1','H1','9M')) AS starts,
-                    count(DISTINCT accession) FILTER (period IN ('Q2','H1')) AS second_reports,
-                    count(DISTINCT accession) FILTER (period IN ('Q3','9M')) AS third_reports,
-                    count(DISTINCT accession) FILTER (period IN ('FY','Q4')) AS fourth_reports,
+                    count(DISTINCT (accession, closing)) FILTER (period IN ('Q2','H1')) AS second_reports,
+                    count(DISTINCT (accession, closing)) FILTER (period IN ('Q3','9M')) AS third_reports,
+                    count(DISTINCT (accession, closing)) FILTER (period IN ('FY','Q4')) AS fourth_reports,
+                    max(closing::DATE) - min(closing::DATE) AS span_days,
                     max(closing::DATE) FILTER (period='Q1') AS e1,
                     max(closing::DATE) FILTER (period='Q2') AS e2,
                     max(closing::DATE) FILTER (period='Q3') AS e3,
@@ -188,7 +210,7 @@ def verify_downloads(folder, index, ciks, years):
                 FROM periods WHERE domestic AND amounts > 0 GROUP BY cik, fiscal_year
             )
             SELECT count(*) FROM checks WHERE starts > 1 OR second_reports > 1 OR third_reports > 1
-                  OR fourth_reports > 1 OR e1 + 1 <> b2 OR e2 + 1 <> b3 OR e3 + 1 <> b4
+                  OR fourth_reports > 1 OR span_days >= 364 OR e1 + 1 <> b2 OR e2 + 1 <> b3 OR e3 + 1 <> b4
         """).fetchone()[0]
         if conflicts:
             raise ValueError(f"Hay {conflicts} ejercicios con fechas o informes de acumulados incompatibles.")
@@ -426,16 +448,23 @@ def audit_intervals(folder):
             projections.append(f"max(amount) FILTER(period='{p}') AS {name}")
             if p in ("Q1", "H1", "9M", "FY"):
                 projections.append(f"max(event_date) FILTER(period='{p}') AS event_{name}")
+            if p in ("Q1", "H1", "9M"):
+                projections.append(f"max(document) FILTER(period='{p}') AS doc_{name}")
             if p in ("Q2", "Q3", "Q4"):
                 projections.append(f"bool_or(period='{p}' AND derived) AS calculated_{name}")
                 projections.append(f"max(used) FILTER(period='{p}' AND derived) AS used_{name}")
                 projections.append(f"max(original) FILTER(period='{p}' AND derived) AS original_{name}")
+                projections.append(f"max(prior_document) FILTER(period='{p}' AND derived) AS prior_{name}")
         db.execute(f"""
             CREATE TEMP TABLE flows AS
             SELECT cik, fiscal_year, account, {', '.join(projections)}
             FROM (
                 SELECT cik, fiscal_year, account, period, value::DECIMAL(38,8) AS amount,
                        ytd_value::DECIMAL(38,8) AS used, original_ytd_value::DECIMAL(38,8) AS original,
+                       accession || '/' || filed AS document,
+                       CASE WHEN original_ytd_value IS NULL THEN ytd_accession || '/' || ytd_filed
+                            WHEN ytd_accession=accession AND ytd_filed=filed
+                                THEN original_ytd_accession || '/' || original_ytd_filed END AS prior_document,
                        coalesce(control_report_date::DATE, DATE '0001-01-01') AS event_date,
                        status IN ('calculado_acumulados','calculado_q4') AS derived
                 FROM us
@@ -456,6 +485,7 @@ def audit_intervals(folder):
                        count(*) FILTER (WHERE {calculated[-1]}
                            AND ({quarter} IS DISTINCT FROM {total}-used_{quarter}
                                 OR coalesce(original_{quarter}, used_{quarter}) IS DISTINCT FROM {previous}
+                                OR doc_{previous} IS NULL OR prior_{quarter} IS DISTINCT FROM doc_{previous}
                                 OR event_{previous} IS DISTINCT FROM event_{total}))
                 FROM flows
             """).fetchone()
@@ -600,7 +630,7 @@ def audit_sectors(folder):
         columns = {r[0] for r in db.execute("DESCRIBE us").fetchall()}
         recast = "original_ytd_value IS NOT NULL" if "original_ytd_value" in columns else "false"
         bad, quarters = db.execute(f"""
-            SELECT count(*) FILTER (WHERE period NOT IN ('Q2','Q3') OR form IS DISTINCT FROM '10-Q'
+            SELECT count(*) FILTER (WHERE period NOT IN ('Q2','Q3') OR form IS NULL OR form NOT IN ('10-Q','10-Q/A')
                    OR ytd_accession IS NULL OR (ytd_accession=accession) <> ({recast}) OR ytd_start IS NULL
                    OR ytd_end IS NULL OR ytd_start >= ytd_end OR ytd_filed IS NULL
                    OR ytd_filed NOT BETWEEN ytd_end AND filed OR ytd_filing_url IS NULL
@@ -656,6 +686,98 @@ def basic_coverage(folder):
         """, [list(BASIC)]).fetchall()
 
 
+def check_csv(source, payload):
+    """Read as text so zero, currency, precision and leading CIK zeros survive the check."""
+    fields = KEYS + ["ticker", "company", "value", "unit", "status", "taxonomy", "tag", "start",
+                     "end", "form", "filed", "accession", "filing_url", "source_check", "source_version"]
+    decoded = pd.read_csv(BytesIO(payload), encoding="utf-8-sig", dtype="string", keep_default_na=False,
+                          usecols=fields + ["estado_dato", "revision"])
+    if len(source) != len(decoded) or decoded.duplicated(KEYS).any():
+        raise ValueError("El CSV contiene filas repetidas o incompletas.")
+    expected = source[fields].astype("string").fillna("").set_index(KEYS)
+    actual = decoded[fields].set_index(KEYS)
+    if not expected.index.is_unique or not expected.reindex(actual.index).equals(actual):
+        raise ValueError("El CSV no conserva los valores y las referencias de la fuente.")
+    states = pd.Series("Reportado", index=decoded.index, dtype="string")
+    states.loc[decoded.status.isin(CALCULATED)] = "Calculado"
+    states.loc[decoded.revision.ne("")] = "Revisar"
+    states.loc[decoded.value.eq("")] = "Faltante"
+    if not states.equals(decoded.estado_dato):
+        raise ValueError("El estado de una cifra del CSV contradice su valor, origen o revisión.")
+    return len(decoded)
+
+
+def audit_suggestions(folder, first, last):
+    """Exercise the app's defaults against actual amounts, including zeros and partial series."""
+    with duckdb.connect(config={"threads": 2, "memory_limit": "512MB"}) as db:
+        db.read_parquet(str(folder / "annual.parquet")).create_view("us")
+        db.read_parquet(str(folder / "issuers.parquet")).create_view("firms")
+        groups = db.execute("""
+            WITH amounts AS (
+                SELECT cik, nullif(sic::VARCHAR, '') AS industry, period='FY' AS annual, account,
+                       contains(quality_flag::VARCHAR, ?) AS differs
+                FROM us JOIN firms USING(cik)
+                WHERE fiscal_year BETWEEN ? AND ? AND period IN ('FY','Q1','Q2','Q3','Q4')
+                  AND value IS NOT NULL
+            )
+            SELECT grouping(cik) AS by_sic, coalesce(cik, industry) AS identifier, annual, account,
+                   count(*) AS available, coalesce(bool_or(differs), false) AS bank_difference
+            FROM amounts
+            GROUP BY GROUPING SETS ((cik, annual, account), (industry, annual, account))
+            HAVING coalesce(cik, industry) IS NOT NULL
+        """, [BANK_DIFFERENCE, first, last]).df()
+    totals = [0, 0]
+    for (by_sic, code, annual), accounts in groups.groupby(["by_sic", "identifier", "annual"], sort=False):
+        available = set(accounts.account)
+        counts = accounts.set_index("account")[["available", "bank_difference"]].reindex(ACCOUNTS)
+        counts["available"] = counts.available.fillna(0).astype(int)
+        counts["bank_difference"] = counts.bank_difference.eq(True)
+        chosen = suggested_accounts(counts)
+        required = available.intersection(BASIC)
+        if counts.at["revenue", "bank_difference"] and "bank_income" in available:
+            required.add("bank_income")
+        if (not chosen or len(chosen) != len(set(chosen))
+                or not required.issubset(chosen) or not available.issuperset(chosen)):
+            key = "SIC" if by_sic else "CIK"
+            frequency = "anual" if annual else "trimestral"
+            raise ValueError(f"Selección de cuentas incompatible con la cobertura de {key} {code} ({frequency}).")
+        totals[by_sic] += 1
+    return tuple(totals)
+
+
+def audit_exports(folder, info, index, issuers):
+    """Run actual CSV preparation for every represented SIC and all annual IFRS filers."""
+    year = max(info["first_year"], min(info["last_year"], int(info["as_of"][:4]) - 1))
+    firms = issuers.drop(columns="coverage_gap", errors="ignore")
+    active = index.loc[index.fiscal_year.eq(year)].merge(firms[["cik", "sic"]], on="cik", validate="one_to_one")
+    # Include both annual and quarterly filers even when they are different
+    # companies. Exercise partial series alongside fully populated ones.
+    selected = set()
+    for kind in ("us_years", "us_quarters"):
+        candidates = active.loc[active[kind].gt(0)].sort_values([kind, "cik"])
+        for keep in ("first", "last"):
+            selected.update(candidates.drop_duplicates("sic", keep=keep).cik)
+
+    def prepare(page):
+        data = page.merge(firms, on="cik", validate="many_to_one")
+        data["source_version"] = info["version"]
+        return apply_policy(data)
+
+    us = intl = 0
+    if selected:
+        for page in snapshot_pages(folder, sorted(selected), [year], ACCOUNTS, PERIODS, 64):
+            data = prepare(page)
+            checks = reconciliations(data)
+            for periods in (("FY",), QUARTERS):
+                original = data.loc[data.period.isin(periods)]
+                us += check_csv(original, csv_for(export_periods(data, periods, checks)))
+    foreign = active.loc[active.ifrs_years.gt(0), "cik"].tolist()
+    if foreign:
+        data = prepare(snapshot_ifrs(folder, foreign, [year]))
+        intl = check_csv(data, ifrs_export(data).to_csv(index=False).encode("utf-8-sig"))
+    return year, active.sic.nunique(), len(selected | set(foreign)), us, intl
+
+
 def summary(folder, info, previous=None):
     issuers = pd.read_parquet(folder / "issuers.parquet")
     ciks = issuers.cik
@@ -708,6 +830,14 @@ def summary(folder, info, previous=None):
                       f"Trimestres T2 y T3 verificados por diferencia de acumulados · {quarters:,}"])
     if info.get("verification_policy"):
         checks = info["verified"]
+        year, industries, sampled, us, intl = audit_exports(folder, info, current, issuers)
+        start = max(info["first_year"], year - 5)
+        firms, sectors = audit_suggestions(folder, start, year)
+        lines.extend(["", f"### Selecciones iniciales con datos · {start}–{year}",
+                      f"Consultas anuales y trimestrales verificadas · {firms:,} por emisor y {sectors:,} por SIC",
+                      "", f"### Prueba de descarga del ejercicio {year}",
+                      f"Emisores seleccionados · {sampled:,} en {industries:,} códigos SIC identificados",
+                      f"Filas del CSV verificadas contra la base · {us:,} US GAAP y {intl:,} IFRS"])
         lines.extend(["", "### Comprobación de las fuentes antes de publicar",
                       f"Importes cotejados, incluidos los acumulados · {checks['amounts']:,}",
                       f"Insumos verificados en Company Facts · {checks['inputs']:,}",
@@ -717,6 +847,7 @@ def summary(folder, info, previous=None):
                       f"Controles de capital rescatable por serie · {checks.get('stock_class_controls', 0):,}",
                       f"Importes anuales repetidos en T4 y recalculados · {checks.get('repeated_annual', 0):,}",
                       f"Trimestres con un acumulado actualizado en el propio informe · {checks.get('revised_inputs', 0):,}",
+                      f"Trimestres verificados con acumulados sin cambios en enmiendas · {checks.get('amended_residuals', 0):,}",
                       f"Posibles diferencias de escala entre conceptos de ingresos · {checks.get('scale_alerts', 0):,}",
                       f"Comparativos posteriores distintos · {checks.get('later_differences', 0):,} de {checks.get('later_checks', 0):,}"])
         lines.extend(["", "### Resultados US GAAP con todos los periodos y sin cambio de control",

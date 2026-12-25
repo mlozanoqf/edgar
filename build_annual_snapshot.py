@@ -23,6 +23,7 @@ from annual_data import ACCOUNTS, BASIC, FORMS, CATALOG_VERSION, FIELDS, PERIODS
 from annual_sources import (add_issuer_history, current_snapshot, DEFAULT_ROOT, TICKERS, foreign_history,
                             get_json, history, issuer_catalog, issuer_history, valid_contact, wait_for_sec)
 from source_checks import VERIFICATION_POLICY, verify_sources
+from period_evidence import FISCAL_POLICY
 from statement_evidence import INDEX_FILE, INDEX_POLICY, prepare_index, read_index
 from joint_history import JOINT_FILE, build_joint_history
 
@@ -181,19 +182,20 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of, *,
                     rows = missing_rows(cik, years, ACCOUNTS, as_of, "sin_companyfacts", PERIODS)
                 else:
                     facts = json.loads(facts_zip.read(name), parse_float=str)
-                    controls = []
+                    controls, accepted = [], {}
                     filings = history(sub["filings"], first, lambda page: json.loads(subs_zip.read(page)),
-                                      FORMS | IFRS_FORMS, controls=controls)
+                                      FORMS | IFRS_FORMS, controls=controls, accepted_at=accepted)
                     metadata[-1]["foreign_forms"] = foreign_history(filings, as_of)
                     rows = extract_statements(cik, facts, filings, years, ACCOUNTS, as_of,
-                                              statement_index=statement_index)
+                                              statement_index=statement_index, accepted_at=accepted)
                     if metadata[-1]["foreign_forms"]:
-                        include_foreign_us_annual(cik, facts, filings, as_of, rows, statement_index)
-                        extra = extract_ifrs(cik, facts, filings, years, as_of)
+                        include_foreign_us_annual(cik, facts, filings, as_of, rows, statement_index,
+                                                  accepted_at=accepted)
+                        extra = extract_ifrs(cik, facts, filings, years, as_of, accepted_at=accepted)
                         add_issuer_history(extra, sub, controls, as_of)
                     add_issuer_history(rows, sub, controls, as_of)
                     verified.update(verify_sources(cik, rows + extra, facts, filings, as_of,
-                                                   statement_index=statement_index))
+                                                   statement_index=statement_index, accepted_at=accepted))
                     if extra:
                         international.extend(extra)
                         ifrs_count += len(extra)
@@ -215,7 +217,7 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of, *,
         issuer_catalog(tickers, pd.DataFrame(metadata)).to_parquet(stage / "issuers.parquet", index=False)
         manifest = {
             "version": version, "catalog_version": CATALOG_VERSION, "as_of": as_of,
-            "sector_policy": 1, "fiscal_policy": 5, "balance_policy": 2, "history_policy": 1,
+            "sector_policy": 1, "fiscal_policy": FISCAL_POLICY, "balance_policy": 2, "history_policy": 1,
             "verification_policy": VERIFICATION_POLICY, "verified": dict(verified), "presentation": presentation,
             "cofilers": cofilers,
             "file_hashes": {name: content_hash(stage / name) for name in

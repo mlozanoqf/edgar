@@ -12,7 +12,8 @@ from streamlit.testing.v1 import AppTest
 import financial_query
 from annual_sources import current_snapshot
 from build_annual_snapshot import coverage_gap
-from coverage_audit import availability_notes, by_issuer, coverage_index, live_index, other_periods, summary
+from coverage_audit import (audit_exports, audit_suggestions, availability_notes, by_issuer, coverage_index,
+                            live_index, other_periods, summary)
 from tests.test_ifrs import CIK, make_snapshot
 from snapshot_release import digest
 
@@ -42,6 +43,78 @@ def query(symbol):
 
 
 class CoverageTests(unittest.TestCase):
+    def test_suggestions_are_checked_for_each_company_and_industry_at_both_frequencies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pd.DataFrame({"cik": ["1", "2", "3"], "sic": ["6021", "6021", None]}).to_parquet(root / "issuers.parquet")
+            data = [
+                ("1", "FY", "assets", "0"), ("2", "FY", "cash", "5"),
+                ("1", "Q1", "bank_income", "13"), ("2", "Q1", "liabilities", None),
+                ("3", "Q1", "deposits", "10"),
+            ]
+            samples = pd.DataFrame(data, columns=["cik", "period", "account", "value"])
+            samples.assign(fiscal_year=2025, quality_flag=None).to_parquet(root / "annual.parquet")
+            self.assertEqual(audit_suggestions(root, 2020, 2025), (4, 2))
+
+            def omit_zero_only_in_group(counts):
+                if counts.at["assets", "available"] and counts.at["cash", "available"]:
+                    return ["cash"]
+                return financial_query.suggested_accounts(counts)
+
+            with patch("coverage_audit.suggested_accounts", omit_zero_only_in_group), self.assertRaisesRegex(
+                    ValueError, "SIC 6021"):
+                audit_suggestions(root, 2020, 2025)
+            for choices in ([], ["liabilities"], ["assets", "assets"]):
+                with patch("coverage_audit.suggested_accounts", return_value=choices), self.assertRaisesRegex(
+                        ValueError, "Selección de cuentas"):
+                    audit_suggestions(root, 2020, 2025)
+
+    def test_cached_network_check_does_not_expose_a_changed_local_file(self):
+        from snapshot_release import validate
+        with installed() as (folder, _), patch("annual_sources.DEFAULT_ROOT", folder.parent):
+            os.environ.pop("EDGAR_SNAPSHOT_ROOT")
+            with patch("snapshot_release.refresh", side_effect=lambda root: validate(*current_snapshot(root))) as sync:
+                app = query("AAPL")
+                self.assertTrue(app.get("download_button"))
+                self.assertTrue(any(f"/releases/tag/sec-{folder.name}" in c.value for c in app.caption))
+                app.run()
+                self.assertEqual(sync.call_count, 1)
+                path = folder / "annual.parquet"
+                good = path.read_bytes()
+                frame = pd.read_parquet(path)
+                frame.loc[frame.value.notna(), "value"] = "0"
+                frame.to_parquet(path, index=False)
+                app.run()
+                self.assertFalse(app.exception)
+                self.assertEqual(sync.call_count, 2)
+                self.assertFalse(app.get("download_button"))
+                path.write_bytes(good)
+                app.run()
+                self.assertFalse(app.exception)
+                self.assertTrue(app.get("download_button"))
+
+    def test_release_round_trips_both_downloads_and_rejects_silent_csv_changes(self):
+        with installed() as (folder, info):
+            firms = pd.read_parquet(folder / "issuers.parquet")
+            args = folder, info, coverage_index(folder), firms
+            year, _, filers, us, intl = audit_exports(*args)
+            self.assertEqual((year, filers, us, intl), (2025, 2, 275, 10))
+
+            def drop_leading_zeros(data):
+                return financial_query.csv_for(data).replace(b"0000320193", b"320193", 1)
+
+            def replace_gap(data):
+                return financial_query.csv_for(data).replace(b"Faltante", b"Reportado", 1)
+
+            def change_unit(data):
+                return financial_query.ifrs_export(data).assign(unit="USD")
+
+            for fn in (drop_leading_zeros, replace_gap):
+                with patch("coverage_audit.csv_for", fn), self.assertRaisesRegex(ValueError, "CSV"):
+                    audit_exports(*args)
+            with patch("coverage_audit.ifrs_export", change_unit), self.assertRaisesRegex(ValueError, "CSV"):
+                audit_exports(*args)
+
     def test_local_data_change_blocks_download_even_with_the_same_shape(self):
         with installed() as (folder, _):
             path = folder / "annual.parquet"
@@ -126,6 +199,32 @@ class CoverageTests(unittest.TestCase):
             frame.loc[frame.fiscal_year.eq(2025), "end"] = "2024-01-01"
             frame.to_parquet(path, index=False)
             with self.assertRaisesRegex(ValueError, "orden fiscal"):
+                summary(folder, info)
+
+    def test_audit_checks_quarter_and_ytd_closes_even_with_the_same_accession(self):
+        with installed() as (folder, info):
+            path = folder / "annual.parquet"
+            frame = pd.read_parquet(path)
+            issuer = frame.cik.eq("0000320193") & frame.fiscal_year.eq(2025)
+            for p, end in (("Q2", "2025-03-29"), ("H1", "2025-03-28")):
+                scope = issuer & frame.period.eq(p)
+                frame.loc[scope, ["form", "accession", "end"]] = ["10-Q", "second", end]
+                frame.loc[scope & frame.account.eq("revenue"), ["value", "tag", "status", "unit"]] = [
+                    "700", "Revenues", "observado", "USD"]
+            frame.to_parquet(path, index=False)
+            with self.assertRaisesRegex(ValueError, "acumulados incompatibles"):
+                summary(folder, info)
+
+    def test_misplaced_q1_balance_fails_even_without_a_q2(self):
+        with installed() as (folder, info):
+            path = folder / "annual.parquet"
+            frame = pd.read_parquet(path)
+            first = frame.cik.eq("0000320193") & frame.fiscal_year.eq(2025) & frame.period.eq("Q1")
+            frame.loc[first, ["form", "accession", "end"]] = ["10-Q", "first", "2025-03-29"]
+            frame.loc[first & frame.account.eq("assets"), ["value", "tag", "status", "unit"]] = [
+                "700", "Assets", "observado", "USD"]
+            frame.to_parquet(path, index=False)
+            with self.assertRaisesRegex(ValueError, "otro periodo"):
                 summary(folder, info)
 
     def test_non_basic_zero_is_downloadable_and_manual_choices_are_preserved(self):

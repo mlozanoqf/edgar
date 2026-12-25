@@ -5,7 +5,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import pandas as pd
 
-from annual_data import ACCOUNTS, BASIC, BALANCE_FIELDS, CALCULATED, CHECK_FIELDS, HISTORY_FIELDS, REVENUE_BASES
+from annual_data import ACCOUNTS, BASIC, BALANCE_FIELDS, CALCULATED, CHECK_FIELDS, HISTORY_FIELDS, REPORT_PERIOD, REVENUE_BASES
 from ifrs_data import IFRS_ACCOUNTS
 from sector_data import BANK_DIFFERENCE, COMPONENT_FIELDS
 
@@ -29,9 +29,11 @@ REASONS = {
     "solo_reportados": "Solo disponible por cálculo",
     "antes_del_historial_sec": "Año anterior a la primera presentación de este CIK en EDGAR",
     "sin_10k_identificado": "Sin informe anual US GAAP identificable para ese ejercicio al corte",
+    "sin_contexto_anual": "Existe el 10-K. Falta su contexto de cierre en Company Facts",
     "sin_10q_identificado": "Sin 10-Q identificable para ese trimestre al corte",
     "cuenta_ausente": "Existe el informe. Falta la etiqueta de esta cuenta en Company Facts",
     "periodo_incompatible": "La etiqueta existe con otra duración o fecha de inicio",
+    "cierre_sin_confirmar": "El cierre del informe difiere del índice y no se pudo confirmar con los acumulados",
     "unidad_incompatible": "La cuenta está en otra unidad o moneda",
     "valor_ambiguo": "Hay importes distintos para el mismo concepto y periodo",
     "inicio_anual_no_verificado": "No se pudo verificar el inicio del ejercicio",
@@ -40,6 +42,7 @@ REASONS = {
     "ingreso_t4_no_verificado": "El acumulado de nueve meses supera los ingresos anuales. T4 sin verificar",
     "sin_base_q4_compatible": "Falta un acumulado compatible de nueve meses",
     "acumulado_previo_ambiguo": "El informe presenta un acumulado anterior incompatible o ambiguo",
+    "acumulado_enmendado_sin_confirmar": "No se confirmó el mismo acumulado en el original y sus enmiendas",
     "sin_formulario_compatible": "El índice de la SEC no contiene un 10-K, 10-Q, 20-F o 40-F compatible al corte",
     "sin_importes_verificados": "Hay informes en la SEC, pero no se verificaron importes para las cuentas y periodos cubiertos",
     "sin_companyfacts": "La SEC no ofrece Company Facts para este CIK",
@@ -123,8 +126,8 @@ RELATED = {
 
 def suggested_accounts(counts):
     """Keep partially available originals. Never splice alternatives into the same series."""
-    selected = set(BASIC)
     n = counts.available.to_dict()
+    selected = {key for key in BASIC if n[key]}
     for main, choices in RELATED.items():
         if main == "revenue":
             if (n[main] and n["bank_income"] and "bank_difference" in counts
@@ -141,13 +144,13 @@ def suggested_accounts(counts):
         best = max(choices, key=lambda key: n[key])
         if n[best] <= n[main]:
             continue
-        if not n[main]:
-            selected.discard(main)
         selected.add(best)
         if best in ("net_interest", "noninterest_income"):
             selected.update(("net_interest", "noninterest_income"))
             if n["bank_income"]:
                 selected.add("bank_income")
+    if not selected:
+        return [key for key in ACCOUNTS if n[key]]
     return [key for key in ACCOUNTS if key in selected]
 
 
@@ -186,6 +189,9 @@ def table_for(frame, accounts, scale):
         review["name"] = review.account.map({k: v[0] for k, v in ACCOUNTS.items()})
         names = review.groupby(["ticker", "Periodo"]).name.agg(", ".join)
         result.insert(2, "Revisar", names.reindex(wide.index).fillna("").to_numpy())
+    if "end" in frame:
+        close = display.assign(fecha=frame.end.where(frame.value.notna())).groupby(["ticker", "Periodo"]).fecha.first()
+        result.insert(2, "Cierre", close.reindex(wide.index).fillna("—").to_numpy())
     if "name_at_close" in frame and frame.name_at_close.notna().any():
         # Keep the present ticker as the lookup key but separate historical identities.
         names = display.assign(nombre=frame.name_at_close).groupby(["ticker", "Periodo"]).nombre.first()
@@ -297,8 +303,48 @@ def reconciliations(frame):
                                                 "acumulado_mas_trimestre", "diferencia_acumulado_usd"])
 
 
+RESIDUAL_SOURCES = {"Q2": ("H1", "Q1"), "Q3": ("9M", "H1"), "Q4": ("FY", "9M")}
+
+
+def validate_residuals(frame):
+    """Link both operands to their actual rows, even when two filings have equal amounts."""
+    derived = frame.status.isin(["calculado_q4", "calculado_acumulados"]) & frame.value.notna()
+    if not derived.any():
+        return
+    fields = ["accession", "filed", "start", "end", "value"]
+    inputs = ["cumulative_value", "ytd_accession", "ytd_filed", "ytd_start", "ytd_end", "ytd_value"]
+    original = ["original_ytd_accession", "original_ytd_filed", "original_ytd_value"]
+    if not set(fields + inputs).issubset(frame):
+        raise ValueError("Faltan referencias a los acumulados de un trimestre calculado.")
+    sources = frame.loc[frame.period.isin(["Q1", "H1", "9M", "FY"]) & frame.value.notna(), KEYS + fields]
+    lookup = {(r.cik, r.fiscal_year, r.period, r.account): r for r in sources.dropna().itertuples(index=False)}
+    rows = frame.loc[derived].reindex(columns=KEYS + fields + inputs + original)
+    message = "Los acumulados del trimestre no coinciden con los informes de la consulta."
+    if rows[fields + inputs].isna().any().any() or not rows.period.isin(RESIDUAL_SOURCES).all():
+        raise ValueError(message)
+    for q in rows.itertuples(index=False):
+        current, previous = RESIDUAL_SOURCES[q.period]
+        a = lookup.get((q.cik, q.fiscal_year, current, q.account))
+        b = lookup.get((q.cik, q.fiscal_year, previous, q.account))
+        # A revised prior amount used in the subtraction belongs to the
+        # current filing. Its original must still match the earlier 10-Q.
+        prior, day, earlier = q.ytd_accession, q.ytd_filed, q.ytd_value
+        old = (q.original_ytd_accession, q.original_ytd_filed, q.original_ytd_value)
+        if any(pd.notna(v) for v in old):
+            if any(pd.isna(v) for v in old) or (prior, day) != (q.accession, q.filed):
+                raise ValueError(message)
+            prior, day, earlier = old
+        if (not a or not b or (a.accession, a.filed, a.start, a.end) != (q.accession, q.filed, q.ytd_start, q.end)
+                or (b.accession, b.filed, b.start, b.end) != (prior, day, q.ytd_start, q.ytd_end)
+                or Decimal(a.value) != Decimal(q.cumulative_value) or Decimal(b.value) != Decimal(earlier)
+                or Decimal(q.cumulative_value) - Decimal(q.ytd_value) != Decimal(q.value)):
+            raise ValueError(message)
+
+
 def export_periods(frame, periods, checks):
     """The annual, half-year and nine-month checks travel with both downloads."""
+    validate_closes(frame)
+    validate_residuals(frame)
     keys = ["cik", "fiscal_year", "account"]
     annual = checks.loc[checks.referencia.eq("FY"), keys + [
         "control", "diferencia_usd", "t4_calculado", "cambio_etiqueta", "diferencia_acumulado_usd"]].rename(columns={
@@ -308,6 +354,25 @@ def export_periods(frame, periods, checks):
     data = select_periods(frame, periods).merge(annual, on=keys, how="left", validate="many_to_one")
     if data.control_anual.isna().any():
         raise ValueError("Falta un control anual en la descarga.")
+    # The issuer history or the sign check can disqualify a residual after
+    # its inputs have been identified. Keep them, but never describe a
+    # discarded calculation as the value selected for download.
+    if "value_evidence" in data:
+        for field, note in (
+            ("original_ytd_value", "El informe incluye otro importe para el acumulado anterior."),
+            ("reported_value", "El dato de T4 repite el importe anual."),
+        ):
+            if field in data:
+                discarded = data.value.isna() & data[field].notna()
+                data.loc[discarded, "value_evidence"] = note + " Cálculo descartado."
+    if "ytd_accession" in data and "form" in frame:
+        # Resolve the actual form of the prior amount, including amendments
+        # and revised YTD figures carried by the current filing.
+        forms = frame.loc[frame.accession.notna(), ["cik", "accession", "form"]].drop_duplicates()
+        data = data.merge(forms.rename(columns={"accession": "ytd_accession", "form": "ytd_form"}),
+                          on=["cik", "ytd_accession"], how="left", validate="many_to_one")
+        if (data.value.notna() & data.ytd_accession.notna() & data.ytd_form.isna()).any():
+            raise ValueError("El acumulado no tiene un formulario en la consulta.")
     for reference, label in (("H1", "semestre"), ("9M", "nueve_meses")):
         controls = ["control", "diferencia_usd", "cambio_etiqueta"]
         if reference == "9M":
@@ -330,10 +395,9 @@ def export_periods(frame, periods, checks):
             rows = frame.loc[frame.quality_flag.notna(), columns + ["quality_flag"]]
             alerts = dict(rows.set_index(columns).quality_flag.items())
         if changed or alerts:
-            windows = {"Q2": ("H1", "Q1"), "Q3": ("9M", "H1"), "Q4": ("FY", "9M")}
             for i, code, year, account, period in data.loc[computed, columns].itertuples(index=True, name=None):
                 revised = "original_ytd_value" in data and pd.notna(data.at[i, "original_ytd_value"])
-                used = windows[period][:1] if revised else windows[period]
+                used = RESIDUAL_SOURCES[period][:1] if revised else RESIDUAL_SOURCES[period]
                 sources = [(code, year, account, p) for p in used]
                 current = data.at[i, "quality_flag"] if "quality_flag" in data else None
                 reasons = [] if pd.isna(current) else current.split(" · ")
@@ -422,8 +486,62 @@ def select_periods(frame, periods, accumulated=False):
     return subset.sort_values(["ticker", "fiscal_year", "period", "account"]).reset_index(drop=True)
 
 
+def validate_closes(frame, *, ifrs=False):
+    """Check the fiscal grid at the CSV boundary, including live API queries."""
+    keys = ["cik", "fiscal_year", "period"]
+    fields = keys + ["end", "accession", "unit"]
+    if not frame.value.notna().any():
+        return
+    required = fields + ["start", "account"]
+    if not set(required).issubset(frame):
+        raise ValueError("Faltan datos de inicio, cierre, informe o moneda.")
+    filled = frame.loc[frame.value.notna(), required]
+    actual = filled[fields].drop_duplicates()
+    actual["period"] = actual.period.map(REPORT_PERIOD)
+    actual = actual.drop_duplicates()
+    if (actual.isna().any().any() or actual.duplicated(keys).any()
+            or actual.accession.str.strip().eq("").any()
+            or pd.to_datetime(actual.end, format="%Y-%m-%d", errors="coerce").isna().any()):
+        raise ValueError("Hay importes sin un cierre, informe y moneda únicos para la empresa y periodo.")
+    if not actual.unit.str.fullmatch("[A-Z]{3}" if ifrs else "USD").all():
+        raise ValueError("Moneda incompatible con la descarga.")
+    # H1, 9M and FY have already been mapped to the reports that closed
+    # them. An accession must never stand for two different reports.
+    actual["period"] = actual.period.replace({"FY": "Q4"})
+    ordered = actual.sort_values(keys)
+    prior = ordered.groupby("cik").end.shift()
+    span = pd.to_datetime(ordered.end).groupby([ordered.cik, ordered.fiscal_year]).agg(["min", "max"])
+    if (ordered.duplicated(["cik", "accession"]).any() or ordered.end.le(prior).any()
+            or (span["max"] - span["min"]).dt.days.ge(364).any()
+            or (ifrs and not filled.period.eq("FY").all())):
+        raise ValueError("El orden de los cierres o de los informes es incompatible.")
+
+    definitions = IFRS_ACCOUNTS if ifrs else ACCOUNTS
+    flows = [key for key, spec in definitions.items() if spec[1] == "duration"]
+    if not filled.account.isin(definitions).all() or filled.start.notna().ne(filled.account.isin(flows)).any():
+        raise ValueError("La fecha de inicio no corresponde al tipo de cuenta.")
+    ranges = filled.loc[filled.start.notna(), keys + ["start", "end"]].drop_duplicates()
+    if ranges.empty:
+        return
+    if (ranges.duplicated(keys).any() or ranges.start.ge(ranges.end).any()
+            or pd.to_datetime(ranges.start, format="%Y-%m-%d", errors="coerce").isna().any()):
+        raise ValueError("Los intervalos de resultados tienen fechas de inicio incompatibles.")
+    cumulative = ranges.loc[ranges.period.isin(["Q1", "H1", "9M", "FY"])]
+    if cumulative.groupby(["cik", "fiscal_year"]).start.nunique().gt(1).any():
+        raise ValueError("Los acumulados no comparten el inicio del ejercicio.")
+    # A missing neighbor cannot establish a boundary. Where it exists,
+    # the next standalone quarter must begin on the very next day.
+    following = ranges.loc[ranges.period.isin(["Q2", "Q3", "Q4"]), keys + ["start"]].copy()
+    if not following.empty:
+        following["period"] = following.period.map({"Q2": "Q1", "Q3": "Q2", "Q4": "Q3"})
+        pairs = following.merge(actual[keys + ["end"]], on=keys, validate="one_to_one")
+        if (pd.to_datetime(pairs.start) - pd.to_datetime(pairs.end)).ne(pd.Timedelta(days=1)).any():
+            raise ValueError("El inicio del trimestre no sigue al cierre anterior.")
+
+
 def ifrs_export(frame):
     """Unscaled annual IFRS figures, including gaps and their evidence."""
+    validate_closes(frame, ifrs=True)
     data = annotate(apply_policy(frame).sort_values(["ticker", "fiscal_year", "account"]).copy())
     data["cuenta"] = data.account.map({tag: name for tag, (name, _) in IFRS_ACCOUNTS.items()})
     data["base"] = data.account.map({tag: "saldo_al_cierre" if kind == "instant" else "anual"
@@ -433,7 +551,8 @@ def ifrs_export(frame):
             "estado_dato", "revision", "account", "base", "status", "taxonomy", "tag", "reported_units", "start", "end", "form", "filed",
             "accession", "filing_url", "as_of", "source", "source_version", "source_sha256", "queried_at",
             "catalog_version", "sic", "sicDescription", *HISTORY_FIELDS, *BALANCE_FIELDS,
-            "source_check", "period_evidence", "comparative_value", "comparative_accession", "comparative_filed", "comparative_url"]
+            "source_check", "reported_fy", "reported_fp", "period_evidence", "comparative_value",
+            "comparative_accession", "comparative_filed", "comparative_url"]
     return data[[c for c in cols if c in data]]
 
 
@@ -452,6 +571,9 @@ def ifrs_table(data):
         review["name"] = review.account.map({tag: spec[0] for tag, spec in IFRS_ACCOUNTS.items()})
         names = review.groupby(index).name.agg(", ".join)
         wide.insert(1, "Revisar", names.reindex(wide.index).fillna(""))
+    if "end" in data:
+        close = data.assign(fecha=data.end.where(data.value.notna())).groupby(index).fecha.first()
+        wide.insert(0, "Cierre", close.reindex(wide.index).fillna("—"))
     return wide.reset_index().rename(columns={
         "ticker": "Empresa", "fiscal_year": "Ejercicio",
         **{tag: spec[0] for tag, spec in IFRS_ACCOUNTS.items()}})

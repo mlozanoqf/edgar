@@ -59,6 +59,28 @@ def direct_app(ticker, year="2025", *, unavailable=False):
 
 
 class AppTests(unittest.TestCase):
+    def test_live_results_expire_when_fiscal_rules_change(self):
+        with direct_app("WMT") as app:
+            self.assertTrue(app.get("download_button"))
+            with patch("period_evidence.FISCAL_POLICY", 999):
+                app.run()
+                self.assertFalse(app.exception)
+                self.assertFalse(app.get("download_button"))
+                self.assertIn("Consultar la SEC", app.info[0].value)
+
+    def test_live_results_expire_when_new_statement_evidence_is_installed(self):
+        from statement_evidence import INDEX_FILE, INDEX_POLICY
+        with direct_app("WMT") as app, tempfile.TemporaryDirectory() as tmp:
+            self.assertTrue(app.get("download_button"))
+            path = Path(tmp) / INDEX_FILE
+            path.write_bytes(b"new evidence")
+            meta = {"presentation": {"policy": INDEX_POLICY, "sha256": snapshot_release.digest(path)}}
+            with patch.object(annual_sources, "current_snapshot", return_value=(path.parent, meta)):
+                app.run()
+                self.assertFalse(app.exception)
+                self.assertFalse(app.get("download_button"))
+                self.assertIn("Consultar la SEC", app.info[0].value)
+
     def test_failed_request_disables_download_instead_of_reporting_gaps(self):
         for failure in (True, "index"):
             with self.subTest(failure=failure), direct_app("TOL", "2021", unavailable=failure) as app:
@@ -75,6 +97,7 @@ class AppTests(unittest.TestCase):
             self.assertFalse(app.sidebar.checkbox)
             data = app.dataframe[0].value
             self.assertEqual(data["Ingresos"].tolist(), ["1,563.376", "1,930.124", "2,255.481", "3,041.38 *"])
+            self.assertEqual(data["Cierre"].tolist(), ["2021-01-31", "2021-04-30", "2021-07-31", "2021-10-31"])
             self.assertNotIn(ACCOUNTS["contract_revenue_incl_tax"][0], [c.label for c in app.checkbox])
             app.get("segmented_control")[0].set_value("Fuentes").run()
             source = app.dataframe[0].value
@@ -103,7 +126,8 @@ class AppTests(unittest.TestCase):
             self.assertNotIn(ACCOUNTS["contract_revenue"][0], labels)
             data = app.dataframe[0].value
             self.assertEqual(data.iloc[-1]["Ingresos"], "213,386 *")
-            self.assertEqual(data.iloc[-1]["Pasivos totales"], "—")
+            self.assertNotIn("Pasivos totales", data)
+            self.assertFalse(app.checkbox(key="pick_liabilities").value)
             next(b for b in app.button if b.label == "Elegir las completas").click().run()
             data = app.dataframe[0].value
             self.assertNotIn("Pasivos totales", data)
@@ -114,6 +138,7 @@ class AppTests(unittest.TestCase):
             self.assertNotIn("Impuesto a las utilidades", app.dataframe[0].value)
             app.checkbox(key="pick_liabilities").check().run()
             self.assertIn("Pasivos totales", app.dataframe[0].value)
+            self.assertEqual(app.dataframe[0].value["Pasivos totales"].tolist(), ["—"] * 4)
             self.assertFalse(app.exception)
 
     def test_bulk_and_live_collapse_only_the_same_complete_tag(self):

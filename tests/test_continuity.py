@@ -162,6 +162,21 @@ class ContinuityTests(unittest.TestCase):
         add_issuer_history(earlier, sub, controls, "2024-12-02")
         self.assertEqual(earlier[4]["value"], "15")
 
+    def test_discarded_q4_does_not_claim_the_residual_was_used(self):
+        self.revenues()
+        self.add(self.annual, "Revenues", 100, "2024-10-01")
+        rows = self.read()
+        self.assertEqual(rows[4]["value"], "15")
+        add_issuer_history(rows, {"name": "New"}, [("2024-12-01", "2024-12-03", "x")], "2025-05-01")
+        frame = pd.DataFrame(rows).assign(ticker="EX", company="New")
+        q4 = export_periods(frame, ("Q4",), reconciliations(frame)).iloc[0]
+        self.assertEqual((q4.status, q4.estado_dato), ("cambio_control_t4", "Faltante"))
+        self.assertTrue(pd.isna(q4.value))
+        self.assertEqual((q4.reported_value, q4.annual_value, q4.ytd_value), ("100", "100", "85"))
+        self.assertIn("Cálculo descartado", q4.value_evidence)
+        self.assertNotIn("Se usó", q4.value_evidence)
+        self.assertIn("Se usó", frame.loc[4, "value_evidence"])
+
     def bank(self, report, n, start="2024-01-01"):
         from sector_data import PRETAX
         for tag, amount in (("InterestIncomeExpenseNet", 7), ("NoninterestIncome", 3),
@@ -254,9 +269,20 @@ class ContinuityTests(unittest.TestCase):
         counts.at["net_income", "available"] = 3
         selected = suggested_accounts(counts)
         self.assertTrue({"net_income", "profit_loss", "pretax", "total_equity", "bank_cash", "net_interest", "noninterest_income"} <= set(selected))
+        self.assertTrue(all(counts.at[key, "available"] > 0 for key in selected))
         self.assertFalse({"revenue", "operating_income", "cash", "equity"} & set(selected))
         counts.at["noninterest_income", "available"] = 0
         self.assertNotIn("net_interest", suggested_accounts(counts))
+
+    def test_suggestions_do_not_add_empty_series_to_specialized_filings(self):
+        from annual_data import ACCOUNTS
+        from financial_query import suggested_accounts
+        counts = pd.DataFrame(0, index=ACCOUNTS.keys(), columns=["available"])
+        self.assertEqual(suggested_accounts(counts), [])
+        counts.at["goodwill", "available"] = 1
+        self.assertEqual(suggested_accounts(counts), ["goodwill"])
+        counts.at["assets", "available"] = 1
+        self.assertEqual(suggested_accounts(counts), ["assets"])
 
     def test_suggestions_do_not_prefer_incidental_lines_to_sector_disclosures(self):
         from annual_data import ACCOUNTS

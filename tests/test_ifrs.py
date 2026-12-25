@@ -60,6 +60,17 @@ def make_snapshot(folder, **kwargs):
 
 
 class ForeignReports(unittest.TestCase):
+    def test_inconsistent_annual_close_blocks_publication_even_with_same_currency_and_filing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            make_snapshot(Path(tmp))
+            folder, _ = current_snapshot(Path(tmp))
+            path = folder / "ifrs.parquet"
+            frame = pd.read_parquet(path)
+            frame.loc[frame.value.notna() & frame.account.eq("Assets"), "end"] = "2025-03-30"
+            frame.to_parquet(path, index=False)
+            with self.assertRaisesRegex(ValueError, "periodos incompatibles"):
+                audit_ifrs(folder)
+
     def test_install_verifies_data_and_secondary_index_before_changing_versions(self):
         import pyarrow.parquet as pq
         from snapshot_release import install, validate
@@ -149,6 +160,21 @@ class ForeignReports(unittest.TestCase):
         report = self.extract(revised, "2025-06-10")
         self.assertEqual(report["Assets"]["value"], "10")
         self.assertIsNone(report["Revenue"]["value"])
+
+    def test_foreign_amendment_requires_distinct_acceptance_times_and_preserves_currency(self):
+        revised = "0001558370-25-007981"
+        self.tags["Assets"]["units"]["EUR"].append(fact(550, form="20-F/A", accn=revised))
+        filings = FILINGS + [(revised, "20-F/A", CLOSE, AS_OF)]
+        missing = self.extract(filings)["Assets"]
+        self.assertEqual(missing["status"], "filing_ambiguo")
+        accepted = {ACC: AS_OF + "T17:15:00.000Z", revised: AS_OF + "T19:14:17.000Z"}
+        rows = extract_ifrs(CIK, self.facts, filings, [2025], AS_OF, accepted_at=accepted)
+        balance = next(r for r in rows if r["account"] == "Assets")
+        self.assertEqual((balance["accession"], balance["value"], balance["unit"]), (revised, "550", "EUR"))
+        self.assertIn(accepted[ACC], balance["period_evidence"])
+        self.assertIsNone(next(r["value"] for r in rows if r["account"] == "Revenue"))
+        self.assertEqual(self.extract(filings + [("also", "20-F", CLOSE, AS_OF)])["Assets"]["status"],
+                         "filing_ambiguo")
 
     def test_bulk_matches_live_and_refresh_repairs_stale_installations(self):
         sub, facts = fixture()

@@ -5,6 +5,7 @@ Requires a real SEC contact. Run with PYTHONPATH=. and a verified snapshot.
 """
 import argparse
 from collections import Counter, defaultdict
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -95,7 +96,7 @@ def primary_inputs(rows):
     return inputs
 
 
-def inline_set(body, fetch, *, required=()):
+def inline_set(body, fetch, *, required=(), companion=None):
     """Join contexts and amounts only within the same accession's local exhibits."""
     if exhibit := annual_exhibit(body):
         return fetch(exhibit)
@@ -114,10 +115,20 @@ def inline_set(body, fetch, *, required=()):
                 name = link.get("href", "").split("#")[0]
                 if re.fullmatch(r"[\w-][\w.-]*\.html?", name, re.I):
                     names.add(name)
+    if len(names) != 1 and required and companion and not present:
+        # A split 40-F/A can contain no exhibit links, or references to
+        # earlier annual reports alongside the actual financial statements.
+        forms = {"".join(el.itertext()).strip() for el in root.findall(".//{*}nonNumeric")
+                 if el.get("name") == "dei:DocumentType"}
+        if len(forms) == 1 and (name := companion(forms.pop())):
+            names = {name}
     if len(names) == 1:
-        extra = ET.fromstring(fetch(names.pop()))
+        attached = fetch(names.pop())
+        extra = ET.fromstring(attached)
         if not extra.findall(".//{*}nonFraction"):
             return body
+        if not present and root.find(".//{*}context") is None and root.find(".//{*}unit") is None:
+            return attached
 
         def signature(node):
             return (node.tag, sorted(node.attrib.items()), (node.text or "").strip(),
@@ -138,22 +149,93 @@ def inline_set(body, fetch, *, required=()):
     return body
 
 
-def original_facts(body, fetch, cik, accession, *, required=()):
-    """Resolve a standalone instance only inside the same SEC filing directory."""
+def original_facts(body, fetch, cik, accession, *, required=(), primary=None):
+    """Resolve financial inputs only inside the same SEC filing directory."""
+    def listing():
+        directory = json.loads(fetch("index.json"))["directory"]
+        path = f"/Archives/edgar/data/{int(cik)}/{accession.replace('-', '')}"
+        if directory["name"] != path:
+            raise ValueError("Directorio SEC ajeno al emisor o al informe.")
+        return {item["name"] for item in directory["item"]}
+
+    def companion(form):
+        # Require the SEC to list the primary and exactly one other
+        # financial input of the same form. Never infer it from a suffix.
+        files = listing()
+        if primary not in files or "FilingSummary.xml" not in files:
+            return None
+        summary = ET.fromstring(fetch("FilingSummary.xml"))
+        inputs = [node for node in summary.findall("./InputFiles/File") if node.get("doctype") == form]
+        # Earlier SEC summaries identify the inline set by doctype and
+        # original only. Never treat an explicit negative marker as absent.
+        marked = any(node.get("isDefinitelyFs") is not None for node in inputs)
+        names = set()
+        for node in inputs:
+            if marked and node.get("isDefinitelyFs") != "true":
+                continue
+            name = node.get("original", "")
+            if (name != (node.text or "").strip() or name not in files
+                    or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\.html?", name, re.I)):
+                return None
+            names.add(name)
+        if len(names) == 2 and primary in names:
+            return (names - {primary}).pop()
+        return None
+
     try:
-        data = inline_set(body, fetch, required=required)
+        data = inline_set(body, fetch, required=required, companion=companion if primary else None)
     except ET.ParseError:
         if b"nonfraction" in body.lower():
-            raise
+            # Some very long HTML responses contain line breaks inside
+            # XML names. Verify the original member of the SEC's XBRL
+            # archive instead of editing tag names or numeric text.
+            archive_name = f"{accession}-xbrl.zip"
+            if not primary:
+                raise
+            files = listing()
+            if not {primary, archive_name}.issubset(files):
+                raise
+            with ZipFile(BytesIO(fetch(archive_name))) as archive:
+                members = [item for item in archive.infolist() if item.filename == primary]
+                if len(members) != 1 or members[0].file_size > 2 * len(body):
+                    raise ValueError("El ZIP de la SEC no identifica una copia única del informe.")
+                original = archive.read(members[0])
+            try:
+                return inline_set(original, fetch, required=required, companion=companion)
+            except ET.ParseError:
+                # Some filed HTML has crossed formatting tags even in the
+                # original ZIP. Do not repair XML. The SEC's extracted instance
+                # can be checked only for a single, named financial document.
+                stem, _, ext = primary.rpartition(".")
+                extracted = f"{stem}_{ext}.xml"
+                if (not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\.html?", primary, re.I)
+                        or not {extracted, "FilingSummary.xml"}.issubset(files)):
+                    raise
+                summary = ET.fromstring(fetch("FilingSummary.xml"))
+                # The "Book" is the SEC's table of contents for all reports.
+                names = {r.get("instance") for r in summary.findall("./MyReports/Report")
+                         if r.get("instance") or r.findtext("ReportType") != "Book"}
+                forms = [node.get("doctype") for node in summary.findall("./InputFiles/File")
+                         if node.get("original") == primary and (node.text or "").strip() == primary]
+                if names != {primary} or len(forms) != 1 or not forms[0]:
+                    raise ValueError("La SEC no vincula la instancia a un informe único.")
+                data = fetch(extracted)
+                instance = ET.fromstring(data)
+                if instance.tag != INSTANCE:
+                    raise ValueError("La copia extraída no es una instancia XBRL.")
+                identities = defaultdict(set)
+                for node in instance:
+                    match = re.fullmatch(r"\{https?://xbrl\.sec\.gov/dei/\d{4}(?:-\d\d-\d\d)?\}(.+)", node.tag)
+                    if match:
+                        identities[match[1]].add((node.text or "").strip())
+                if (identities["DocumentType"] != set(forms) or
+                        identities["EntityCentralIndexKey"] != {str(cik).zfill(10)}):
+                    raise ValueError("La instancia extraída tiene otro formulario o CIK.")
+                return data
     else:
         if b"nonfraction" in data.lower():
             return data
-    directory = json.loads(fetch("index.json"))["directory"]
-    path = f"/Archives/edgar/data/{int(cik)}/{accession.replace('-', '')}"
-    if directory["name"] != path:
-        raise ValueError("Directorio SEC ajeno al emisor o al informe.")
-    names = [item["name"] for item in directory["item"]
-             if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*-\d{8}\.xml", item["name"])]
+    names = [name for name in listing() if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*-\d{8}\.xml", name)]
     if len(names) != 1:
         raise ValueError("No se identificó una sola instancia XBRL en el informe.")
     data = fetch(names[0])
@@ -185,8 +267,10 @@ def document(cik, accession, contact, cache, submissions, *, inputs=()):
     name, = names
 
     def fetch(filename):
-        if not (re.fullmatch(r"(?:[\w-][\w.-]*\.html?|index\.json|[\w-][\w.-]*-\d{8}\.xml)", filename, re.I)
-                and re.fullmatch(r"\d{10}-\d{2}-\d{6}", accession)):
+        allowed = re.fullmatch(r"(?:[\w-][\w.-]*\.(?:html?|txt)|index\.json|FilingSummary\.xml|[\w-][\w.-]*(?:-\d{8}|_html?)\.xml)",
+                               filename, re.I)
+        if (not re.fullmatch(r"\d{10}-\d{2}-\d{6}", accession)
+                or not (allowed or filename == f"{accession}-xbrl.zip")):
             raise ValueError("Ruta de informe incorrecta")
         dest = cache / accession / filename
         if not dest.is_file():
@@ -198,7 +282,7 @@ def document(cik, accession, contact, cache, submissions, *, inputs=()):
         return dest.read_bytes()
 
     required = {row["taxonomy"] + ":" + row["tag"] for row in inputs}
-    return original_facts(fetch(name), fetch, cik, accession, required=required)
+    return original_facts(fetch(name), fetch, cik, accession, required=required, primary=name)
 
 
 def main():

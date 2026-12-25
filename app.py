@@ -18,7 +18,8 @@ from annual_sources import (
 )
 from coverage_audit import availability_notes, by_issuer, has_coverage, live_index, other_periods, search_index
 from joint_history import JOINT_FILE, related_issuers
-from snapshot_release import digest, refresh, validate
+from period_evidence import FISCAL_POLICY
+from snapshot_release import BASE as RELEASES, digest, file_stamp, refresh, validate
 from source_checks import VERIFICATION_POLICY
 from statement_evidence import INDEX_FILE, INDEX_POLICY, read_index
 from financial_query import (
@@ -42,7 +43,7 @@ def sync_release(root, catalog_version):
     dataset = current_snapshot(root)
     if not dataset or dataset[1]["catalog_version"] != catalog_version:
         raise ValueError("La actualización del catálogo no se ha completado.")
-    return dataset[1]["version"]
+    return file_stamp(*dataset)
 
 
 def monthly_dataset(root):
@@ -52,23 +53,27 @@ def monthly_dataset(root):
             validate(*local)
         return local
     try:
-        sync_release(root, CATALOG_VERSION)
+        verified = sync_release(root, CATALOG_VERSION)
+        try:
+            local = current_snapshot(root)
+            unchanged = local is not None and file_stamp(*local) == verified
+        except (OSError, ValueError, KeyError):
+            unchanged = False
+        if not unchanged:
+            # A cached network check does not establish local integrity.
+            # Reinstall or validate a replacement before serving any rows.
+            sync_release.clear(root, CATALOG_VERSION)
+            verified = sync_release(root, CATALOG_VERSION)
+            local = current_snapshot(root)
+            if not local or file_stamp(*local) != verified:
+                raise ValueError("La versión local cambió durante la verificación.")
+        return local
     except (OSError, ValueError, KeyError, BadZipFile):
         local = current_snapshot(root)
         if local:
             validate(*local)
             st.caption("La actualización está pendiente. Se utiliza la última carga compatible disponible.")
         return local
-    # Recover even if the local catalog changed or disappeared during the cache TTL.
-    try:
-        local = current_snapshot(root)
-    except (OSError, ValueError, KeyError):
-        local = None
-    if not local:
-        sync_release.clear(root, CATALOG_VERSION)
-        sync_release(root, CATALOG_VERSION)
-        local = current_snapshot(root)
-    return local
 
 
 def configured_contact():
@@ -174,22 +179,23 @@ def installed_evidence(root):
         if cached and (cached[1].get("presentation") or {}).get("policy") == INDEX_POLICY:
             path = cached[0] / INDEX_FILE
             if digest(path) == cached[1]["presentation"]["sha256"]:
-                return path
+                return path, cached[1]["presentation"]["sha256"]
     except (OSError, ValueError, KeyError):
         pass
-    return None
+    return None, None
 
 
 def read_live(selected, years, contact, cutoff, root):
     # For a single company retain the published history to suggest years without a second query.
     query_years = tuple(range(2009, int(cutoff[:4]) + 2)) if len(selected) == 1 else years
-    signature = (CATALOG_VERSION, VERIFICATION_POLICY, INDEX_POLICY, tuple(selected.cik), query_years, cutoff)
+    evidence, evidence_hash = installed_evidence(root)
+    signature = (CATALOG_VERSION, VERIFICATION_POLICY, FISCAL_POLICY, INDEX_POLICY,
+                 evidence_hash, tuple(selected.cik), query_years, cutoff)
     if len(selected) > 20:
         st.caption(f"Esta consulta en vivo puede requerir {2 * len(selected):,} solicitudes o más.")
     if st.button("Consultar la SEC", type="primary"):
         bar = st.progress(0)
         batches = []
-        evidence = installed_evidence(root)
         for i, cik in enumerate(selected.cik, 1):
             index = read_index(evidence, cik) if evidence else None
             rows = live_rows(cik, query_years, ACCOUNTS, cutoff, contact, cached_json, PERIODS,
@@ -230,11 +236,9 @@ def account_pickers(coverage, total):
     defaults = suggested_accounts(counts)
     chosen = st.session_state["selected_accounts"] if manual else defaults
     available = [a for a in ACCOUNTS if counts.at[a, "available"]]
-    if available and not set(chosen).intersection(available):
-        if manual:
-            st.info("Hay cifras en otras cuentas.")
-        else:
-            chosen = available
+    no_matches = not set(chosen).intersection(available)
+    if manual and available and no_matches:
+        st.info("Hay cifras en otras cuentas.")
     # Preserve an explicitly chosen tag across queries. Do not export it twice.
     duplicate = "revenue" if alias in chosen else alias
     visible = [a for a in ACCOUNTS if a != duplicate and (a in BASIC or a in available or a in chosen)]
@@ -243,9 +247,10 @@ def account_pickers(coverage, total):
     complete = [a for a in visible if counts.at[a, "available"] == total]
     head, action = st.columns([2, 1], vertical_alignment="center")
     complete_label = "cuenta sin faltantes" if len(complete) == 1 else "cuentas sin faltantes"
-    head.caption(f"{total:,} observaciones por cuenta · {len(complete)} {complete_label}")
+    head.caption(f"{total:,} observaciones por cuenta · {len(complete)} {complete_label}",
+                 help="El contador mide cobertura. Incluye importes calculados y cifras que requieren revisión.")
     with action.container(horizontal=True, horizontal_alignment="right"):
-        if manual and (not complete or chosen == complete):
+        if manual and (not complete or chosen == complete or no_matches):
             st.button("Volver a las sugeridas", on_click=restore_selection)
         elif complete:
             st.button("Elegir las completas", on_click=select_accounts,
@@ -256,7 +261,7 @@ def account_pickers(coverage, total):
         if not manual or widget not in st.session_state:
             st.session_state[widget] = key in chosen
         n = counts.at[key, "available"]
-        color = "green" if n == total else "orange" if n else "gray"
+        color = "blue" if n == total else "orange" if n else "gray"
         label = ACCOUNTS[key][0]
         with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center", gap="xsmall"):
             st.checkbox(label, key=widget, on_change=change_account, args=(key,))
@@ -312,8 +317,12 @@ def show_results(frame, accounts, periods, years, full_export=None):
     if frame.duplicated(KEYS).any():
         st.error("Hay más de una observación para la misma empresa, periodo y cuenta.")
         return
-    checks = reconciliations(frame)
-    data = export_periods(frame, periods, checks)
+    try:
+        checks = reconciliations(frame)
+        data = export_periods(frame, periods, checks)
+    except ValueError:
+        st.error("No se pudieron verificar los informes, cierres o importes. Se detuvo la descarga.")
+        return
     missing = data.value.isna()
     derived = data.status.isin(CALCULATED)
     left, right = st.columns([2, 1], vertical_alignment="center")
@@ -367,7 +376,7 @@ def show_results(frame, accounts, periods, years, full_export=None):
         detail = show_evidence(data)
         basis = [k for k in ("source_check", "statement_caption", "statement_tag", "statement_file",
                               "statement_row", "reported_fy", "value_evidence", "reported_value", "reported_tag",
-                              "submissions_end", "comparative_value", "comparative_filed", "comparative_url",
+                              "submissions_end", "ytd_form", "comparative_value", "comparative_filed", "comparative_url",
                               "original_ytd_value", "original_ytd_filed", "original_ytd_filing_url", "original_ytd_component_inputs",
                               "balance_file", "balance_report", "balance_capitalization",
                               *COMPONENT_FIELDS, "cumulative_value", "ytd_value", "name_at_close", "control_report_date", "control_filing_url", "cash_check_tag", "cash_check_value", "asset_check_tag", "asset_check_value", "balance_check_assets_tag", *BALANCE_FIELDS) if k in detail and detail[k].notna().any()]
@@ -378,7 +387,7 @@ def show_results(frame, accounts, periods, years, full_export=None):
                      column_config={"component_formula": "Fórmula", "component_inputs": "Cifras y controles",
                                     "revision": "Revisar", "value": "USD", "source_check": "Comprobación",
                                     "submissions_end": "Cierre en el índice SEC",
-                                    "reported_fy": "Ejercicio declarado", "reported_tag": "Etiqueta original",
+                                    "reported_fy": "Ejercicio en Company Facts", "reported_tag": "Etiqueta original",
                                     "value_evidence": "Criterio del cálculo", "reported_value": "T4 original",
                                     "statement_caption": "Renglón de ingresos", "statement_tag": "Etiqueta del estado",
                                     "statement_file": st.column_config.LinkColumn("Archivo SEC", display_text="ZIP"),
@@ -388,6 +397,7 @@ def show_results(frame, accounts, periods, years, full_export=None):
                                     "comparative_filed": "Publicado el",
                                     "comparative_url": st.column_config.LinkColumn("Informe posterior", display_text="Ver"),
                                     "ytd_component_inputs": "Componentes del acumulado anterior",
+                                    "ytd_form": "Informe del acumulado restado",
                                     "cumulative_value": "Acumulado", "ytd_value": "Acumulado restado",
                                     "original_ytd_value": "Acumulado en el 10-Q original",
                                     "original_ytd_filed": "Fecha del 10-Q original",
@@ -395,7 +405,7 @@ def show_results(frame, accounts, periods, years, full_export=None):
                                     "original_ytd_component_inputs": "Componentes originales del 10-Q",
                                     "name_at_close": "Nombre al cierre", "control_report_date": "Fecha informe de control",
                                     "control_filing_url": st.column_config.LinkColumn("Cambio de control", display_text="8-K"),
-                                    "definicion_ingresos": "Definición de ingresos", "reported_fp": "Periodo declarado",
+                                    "definicion_ingresos": "Definición de ingresos", "reported_fp": "Periodo en Company Facts",
                                     "balance_formula": "Suma", "balance_inputs": "Componentes",
                                     "balance_control": "Control de pasivos", "current_value": "Pasivo corriente",
                                     "noncurrent_value": "Pasivo no corriente", "period_evidence": "Verificación del periodo",
@@ -430,7 +440,7 @@ def offer_fiscal_year(year, quarterly, rows):
     if quarterly:
         close = date.fromisoformat(first.end).strftime("%d/%m/%Y")
         st.write(f"El primer trimestre disponible de ese ejercicio ({first.period.replace('Q', 'T')}) "
-                 f"cerró el {close}. La búsqueda usa el año fiscal que figura en el informe.")
+                 f"cerró el {close}. La búsqueda usa ejercicios fiscales.")
     else:
         st.write(f"El informe {first.form} contiene importes anuales para ese ejercicio.")
     st.button(f"Ver {label} de {year}", type="primary", on_click=select_fiscal_year, args=(year, quarterly))
@@ -443,7 +453,11 @@ def switch_to_annual():
 
 
 def show_ifrs(data, years):
-    export = ifrs_export(data)
+    try:
+        export = ifrs_export(data)
+    except ValueError:
+        st.error("No se pudieron verificar los informes, cierres o monedas IFRS. Se detuvo la descarga.")
+        return
     calculated = export.status.isin(CALCULATED)
     currencies = sorted(export.unit.dropna().unique())
     label = currencies[0] if len(currencies) == 1 else "moneda por fila"
@@ -635,6 +649,8 @@ def render_explorer():
             requested = requested or (st.query_params.get("ticker", "").upper(),)
         issuers_caption = issuer_label(selected.iloc[0], requested)
     source = "API de la SEC" if use_live else "Carga mensual SEC"
+    if not use_live and "EDGAR_SNAPSHOT_ROOT" not in os.environ:
+        source = f"[{source}]({RELEASES}/tag/sec-{info['version']})"
     basis = "Anual" if periods == ("FY",) else "Trimestres individuales"
     if use_live:
         if len(ciks) == 1:

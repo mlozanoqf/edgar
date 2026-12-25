@@ -7,8 +7,10 @@ import json
 
 from sector_data import (BANK_TOTAL, BANK_DIFFERENCE, COMPONENT_FIELDS, COMPONENT_TAGS, SECTOR_ACCOUNTS,
                          component_value, verified_bank_sum)
-from period_evidence import (allowed_lengths, confirm_annual_sequence, corroborate_periods,
-                             different_scale, index_represented_periods, possible_length)
+from period_evidence import (allowed_lengths, amended_focus, comparative_boundary, confirm_annual_sequence,
+                             confirm_quarter_sequence, corroborate_periods, different_scale,
+                             index_represented_periods, latest_submission, missing_annual_context,
+                             possible_length, reconcile_annual_labels)
 from statement_evidence import attach_headlines, attribution, PRESENTED_TOTALS
 from balance_evidence import (CAPITALIZATION, CONSOLIDATED_PARTNERS, CURRENT, EQUITY,
                               SEPARATE_EQUITY, SOURCE_TAGS, TOTAL, capital_tag, stock_class_total, valid_layout)
@@ -164,6 +166,7 @@ class Report:
     balance_line: object | None = None
     face_values: dict = field(default_factory=lambda: defaultdict(set))
     prior_amounts: dict = field(default_factory=lambda: defaultdict(set))
+    earlier_versions: tuple = field(default=(), repr=False, compare=False)
 
 
 def filing_url(cik, accession):
@@ -276,23 +279,89 @@ def conflicting_closes(calendar):
     annual = [(year, r.end) for (year, p), r in calendar.items() if p == "FY"]
     quarters = sorted(key for key in calendar if key[1] != "FY")
     conflicts = set()
+    outside = defaultdict(set)
+
+    def openings(key):
+        report = calendar[key]
+        close = date.fromisoformat(report.end)
+        window = CUMULATIVE[QUARTERS.index(key[1])]
+        return {start for k in CALENDAR_FACTS for _, unit, start, _ in report.entries.get(k, ())
+                if unit == "USD" and start and possible_length(window, (close - date.fromisoformat(start)).days + 1)}
+
     for key in quarters:
-        year, _ = key
+        year, fp = key
         end = calendar[key].end
         if (abs(year - int(end[:4])) > 1 or
                 any((end <= close if prior < year else end >= close) for prior, close in annual)):
             conflicts.add(key)
+            continue
+        prior = calendar.get((year - 1, "FY"))
+        current = calendar.get((year, "FY"))
+        if current and (date.fromisoformat(current.end) - date.fromisoformat(end)).days >= 364:
+            conflicts.add(key)
+            outside[year].update(openings(key))
+            continue
+        # A later 10-Q may still report on the old calendar. Its H1
+        # or 9M start links it to the excluded quarter, even if the
+        # individual quarter happens to end in the new fiscal year.
+        if year in outside and openings(key).intersection(outside[year]):
+            conflicts.add(key)
+            continue
+        if prior and current and not current.transition_end:
+            previous = date.fromisoformat(prior.end)
+            if not possible_length("FY", (date.fromisoformat(current.end) - previous).days):
+                continue
+            # A March balance marked Q3 in a December year remains unsafe
+            # even if Q1 and Q2 are absent. Do not infer the replacement
+            # period, or reject a genuinely atypical retail duration.
+            days = (date.fromisoformat(end) - previous).days
+            if any(q != fp and possible_length(window, days)
+                   for q, window in (("Q1", "Q1"), ("Q2", "H1"), ("Q3", "9M"))):
+                conflicts.add(key)
     # If the annual boundaries do not settle the conflict, don't choose a side.
     remaining = [k for k in quarters if k not in conflicts]
     for i, left in enumerate(remaining):
         for right in remaining[i + 1:]:
             if calendar[left].end >= calendar[right].end:
                 conflicts.update((left, right))
+    # Only surviving closes can establish the span of an open year.
+    by_year = defaultdict(list)
+    for key in remaining:
+        if key not in conflicts:
+            by_year[key[0]].append(key)
+    for keys in by_year.values():
+        first, last = (date.fromisoformat(calendar[k].end) for k in (keys[0], keys[-1]))
+        if (last - first).days >= 364:
+            conflicts.update((keys[0], keys[-1]))
     return conflicts
 
 
-def transition_boundaries(groups, transitions, errors):
+def transition_report(prior, bridge, current):
     """Use a short 10-KT only as an evidenced boundary between full annual reports."""
+    if not prior.filed < bridge.filed < current.filed:
+        return None
+    first = date.fromisoformat(prior.end) + timedelta(days=1)
+    new_start = date.fromisoformat(bridge.end) + timedelta(days=1)
+    if not 0 < (new_start - first).days < 364:
+        return None
+    if (date.fromisoformat(current.end) - date.fromisoformat(bridge.end)).days not in allowed_lengths("FY"):
+        return None
+    # Both adjacent reports must supply the same monetary concept with the
+    # precise start date. A change in reported fiscal labels alone is insufficient.
+    for key in ("revenues_total", "contract_revenue", "net_sales", "operating_income", "net_income"):
+        short = select_value(bridge, key, first.isoformat())
+        full = select_value(current, key, new_start.isoformat())
+        if short["status"] == full["status"] == "observado":
+            break
+    else:
+        return None
+    evidence = (f"Cambio de ejercicio. 10-KT {bridge.accession} del {first} al {bridge.end}. "
+                f"Inicio del ejercicio completo {new_start} verificado en {current.accession}.")
+    return bridge.end, evidence
+
+
+def transition_boundaries(groups, transitions, errors, reports, taxonomy, anchors, rejected):
+    """Keep a quarter from an old calendar out of the new full year."""
     for (year, period), annual in groups.items():
         if period != "FY" or len(annual) != 1 or (year, period) in errors:
             continue
@@ -301,49 +370,41 @@ def transition_boundaries(groups, transitions, errors):
             continue
         prior, current = previous[0], annual[0]
         candidates = [r for r in transitions if prior.end < r.end < current.end]
-        if len(candidates) != 1 or candidates[0].form != "10-KT":
-            continue
-        bridge = candidates[0]
-        if not prior.filed < bridge.filed < current.filed:
-            continue
-        first = date.fromisoformat(prior.end) + timedelta(days=1)
-        new_start = date.fromisoformat(bridge.end) + timedelta(days=1)
-        if not 0 < (new_start - first).days < 364:
-            continue
-        if (date.fromisoformat(current.end) - date.fromisoformat(bridge.end)).days not in allowed_lengths("FY"):
-            continue
-        # Both adjacent reports must supply the same monetary concept with the
-        # precise start date. A change in reported fiscal labels alone is insufficient.
-        for key in ("revenues_total", "contract_revenue", "net_sales", "operating_income", "net_income"):
-            short = select_value(bridge, key, first.isoformat())
-            full = select_value(current, key, new_start.isoformat())
-            if short["status"] == full["status"] == "observado":
-                break
+        if not candidates:
+            confirmed = comparative_boundary(groups, year, errors, prior, current, reports, taxonomy, anchors)
+        elif len(candidates) == 1 and candidates[0].form == "10-KT":
+            confirmed = transition_report(prior, candidates[0], current)
         else:
             continue
-        current.transition_end = bridge.end
-        evidence = (f"Cambio de ejercicio. 10-KT {bridge.accession} del {first} al {bridge.end}. "
-                    f"Inicio del ejercicio completo {new_start} verificado en {current.accession}.")
-        current.period_evidence = evidence
+        if not confirmed:
+            continue
+        current.transition_end, evidence = confirmed
+        boundary = date.fromisoformat(current.transition_end)
+        new_start = boundary + timedelta(days=1)
+        current.period_evidence = " ".join(filter(None, (current.period_evidence, evidence)))
         for quarter in QUARTERS[:3]:
             items = groups.get((year, quarter), [])
             window = {"Q1": "Q1", "Q2": "H1", "Q3": "9M"}[quarter]
             # A fiscal change can leave two 10-Qs carrying the same fiscal
             # label. A quarter of the old year cannot be a quarter of the new one.
             original_count = len(items)
+            original = items[0] if original_count == 1 else None
             items[:] = [r for r in items if possible_length(
-                window, (date.fromisoformat(r.end) - date.fromisoformat(bridge.end)).days)]
-            if len(items) == 1 and original_count > 1:
+                window, (date.fromisoformat(r.end) - boundary).days)]
+            if len(items) == 1 and (original_count > 1 or (not candidates and quarter == "Q1")):
                 if not any(select_value(items[0], k, new_start.isoformat())["status"] == "observado"
                            for k in CALENDAR_FACTS):
                     items.clear()
             if original_count and not items:
                 errors[year, quarter] = "fuera_ejercicio_transicion"
+                if original:
+                    original.period_evidence = evidence
+                    rejected[year, quarter] = original
             for item in items:
                 item.period_evidence = " ".join(filter(None, [item.period_evidence, evidence]))
 
 
-def fiscal_reports(facts, filings, as_of, statement_index=None):
+def fiscal_reports(facts, filings, as_of, statement_index=None, *, accepted_at=None):
     """Identify one filing per fiscal close, independently of the accounts requested."""
     reports = {a: Report(a, form, end, filed, defaultdict(list)) for a, form, end, filed in filings
                if form in FORMS and filed <= as_of and end <= filed}
@@ -380,6 +441,7 @@ def fiscal_reports(facts, filings, as_of, statement_index=None):
 
     by_period = defaultdict(list)
     disputed = defaultdict(list)
+    amendments = []
     errors = {}
     for (form, end), group in by_close.items():
         originals = [r for r in group if r.form == form]
@@ -410,26 +472,53 @@ def fiscal_reports(facts, filings, as_of, statement_index=None):
                     if key[1] != "FY":
                         errors[key] = "ejercicio_ambiguo"
             continue
+        if len(keys) > 1 and len(originals) == 1 and all(len(focus[r.accession]) == 1 for r in group):
+            amendments.append((group, keys, originals[0]))
+            continue
         if not originals or len(keys) != 1:
             for key in keys:
                 errors[key] = "ejercicio_ambiguo"
             continue
         key = next(iter(keys))
-        last = max(r.filed for r in group)
-        newest = [r for r in group if r.filed == last]
-        if len(newest) != 1 or len(originals) > 1:
+        selected, proof = latest_submission([(r.accession, r.form, r.filed) for r in group], accepted_at)
+        if not selected:
             errors[key] = "filing_ambiguo"
         else:
-            newest[0].reported_fy = key[0]
-            newest[0].original_filed = originals[0].filed
-            by_period[key].append(newest[0])
-    by_period = confirm_annual_sequence(by_period, errors,
-                                        {tag for k in CALENDAR_FACTS for tag in ACCOUNTS[k][2]}, transitions)
+            report = reports[selected]
+            report.reported_fy = key[0]
+            report.original_filed = originals[0].filed
+            if proof:
+                report.period_evidence = " ".join(filter(None, (report.period_evidence, proof)))
+            by_period[key].append(report)
+    anchors = {tag for k in CALENDAR_FACTS for tag in ACCOUNTS[k][2]}
+    # Evaluate every disputed amendment against the same undisputed
+    # calendar, independent of filing order or which page was loaded first.
+    resolved = []
+    for group, keys, original in amendments:
+        acc, timing = latest_submission([(r.accession, r.form, r.filed) for r in group], accepted_at)
+        key, proof = None, None
+        if acc:
+            selected = reports[acc]
+            selected.original_filed = original.filed
+            key, proof = amended_focus(group, focus, selected, by_period, errors, anchors, reports.values(), transitions)
+        resolved.append((key, keys, acc, proof, timing))
+    for key, keys, acc, proof, timing in resolved:
+        if not key:
+            for k in keys:
+                errors[k] = "ejercicio_ambiguo"
+            continue
+        selected = reports[acc]
+        selected.reported_fy, selected.reported_fp = next(iter(focus[acc]))
+        selected.period_evidence = " ".join(filter(None, (proof, timing)))
+        by_period[key].append(selected)
+    by_period = confirm_annual_sequence(by_period, errors, anchors, transitions)
+    by_period = reconcile_annual_labels(by_period, errors, anchors, reports.values(), transitions)
+    rejected = missing_annual_context(by_period, errors, anchors, reports.values(), transitions, focus)
     by_period = verify_fiscal_years(by_period, errors, reports.values())
-    if transitions:
-        transition_boundaries(by_period, transitions, errors)
+    by_period = confirm_quarter_sequence(by_period, errors, anchors, reports.values(), transitions)
+    transition_boundaries(by_period, transitions, errors, reports.values(), facts["facts"].get("us-gaap", {}),
+                          anchors, rejected)
     calendar = {}
-    rejected = {}
     for key, group in by_period.items():
         if len(group) == 1 and key not in errors:
             calendar[key] = group[0]
@@ -444,28 +533,41 @@ def fiscal_reports(facts, filings, as_of, statement_index=None):
         candidate = candidates[0]
         if confirm_first_quarter(calendar, year, candidate, reports.values()):
             calendar[key] = candidate
-    restore_quarter_closes(facts, reports, calendar, errors)
+    restore_quarter_closes(facts, reports, calendar, errors, focus, rejected)
     for key in conflicting_closes(calendar):
         errors[key] = "cronologia_incompatible"
         rejected[key] = calendar.pop(key)
     corroborate_periods(calendar, errors, facts, ACCOUNTS, CALENDAR_FACTS, QUARTERS, period_start)
+    # Earlier versions can veto a residual. They never supply a missing
+    # fact to the selected filing. Check every submission at this close.
+    for key, report in calendar.items():
+        if not report.form.endswith("/A"):
+            continue
+        family = [r for r in reports.values() if r.end == report.end and r.form[:4] == report.form[:4]]
+        last, _ = latest_submission([(r.accession, r.form, r.filed) for r in family], accepted_at)
+        if last == report.accession and all(focus[r.accession] == {key} and
+                                            r.reported_fp in (None, key[1]) for r in family):
+            report.earlier_versions = tuple(sorted((r for r in family if r is not report),
+                                                   key=lambda r: (r.filed, r.accession)))
     index_represented_periods(calendar, facts, CONCEPTS, period_start)
     if statement_index:
         for (year, fp), report in calendar.items():
             starts = {period: period_start(calendar, year, period, report.end)
                       for period, which in REPORT_PERIOD.items() if which == fp}
-            attach_headlines(report, starts, statement_index, facts["cik"], focus[report.accession],
-                             resolved=(year, fp))
+            for version in (report, *report.earlier_versions):
+                attach_headlines(version, starts, statement_index, facts["cik"], focus[version.accession],
+                                 resolved=(year, fp))
     return calendar, errors, rejected
 
 
-def restore_quarter_closes(facts, reports, calendar, errors):
+def restore_quarter_closes(facts, reports, calendar, errors, focus, rejected):
     """Recover an incorrect Submissions close only from corroborated, same-accession XBRL contexts."""
     pending = {r.accession: r for r in reports.values() if r.form == "10-Q" and not r.entries}
     if not pending:
         return
     concepts = facts["facts"].get("us-gaap", {})
     candidates = defaultdict(list)
+    unconfirmed = defaultdict(list)
     for item in concepts.get("Assets", {}).get("units", {}).get("USD", []):
         report = pending.get(item.get("accn"))
         end = item.get("end")
@@ -478,7 +580,12 @@ def restore_quarter_closes(facts, reports, calendar, errors):
         year = int(item["fy"])
         key = (year, period)
         prior = calendar.get((year - 1, "FY"))
-        if (key in errors or key in calendar or not prior or prior.form != "10-K"
+        # A cover-page DEI fact can reserve a fiscal key at the filing date.
+        # Only reconsider that same empty report at its own undisputed key.
+        if (key in errors or (key in calendar and calendar[key] is not report)
+                or (focus[report.accession] and focus[report.accession] != {key})
+                or any(r is report and k != key for k, r in calendar.items())
+                or not prior or prior.form != "10-K"
                 or not prior.end < end or not prior.filed < report.filed
                 or any(r is not report and r.end in (report.end, end) for r in reports.values())):
             continue
@@ -531,6 +638,7 @@ def restore_quarter_closes(facts, reports, calendar, errors):
         for account in CALENDAR_FACTS:
             inputs = [select_value(r, account, since) for r, since in parts]
             if (all(v["status"] == "observado" for v in inputs) and len({v["tag"] for v in inputs}) == 1
+                    and any(Decimal(v["value"]) for v in inputs)
                     and Decimal(inputs[0]["value"]) + Decimal(inputs[1]["value"]) == Decimal(inputs[2]["value"])):
                 proposed.period_evidence = (
                     f"Cierre de Submissions {report.end}. Cierre XBRL {end} verificado por balance, "
@@ -539,9 +647,24 @@ def restore_quarter_closes(facts, reports, calendar, errors):
                 )
                 candidates[key].append(proposed)
                 break
+        else:
+            unconfirmed[key].append((report, end))
     for key, group in candidates.items():
         if len(group) == 1 and sum(r.accession == group[0].accession for g in candidates.values() for r in g) == 1:
             calendar[key] = group[0]
+    for key, group in unconfirmed.items():
+        if len(group) != 1 or key in candidates:
+            continue
+        report, end = group[0]
+        if any(r.accession == report.accession for r in calendar.values() if r is not report):
+            continue
+        # Keep the filing discoverable, without using its disputed close
+        # as the next quarter's opening or interpreting 0 + 0 as proof.
+        calendar.pop(key, None)
+        report.period_evidence = (f"Cierre de Submissions {report.end}. El balance XBRL del {end} "
+                                  "no tiene una conciliación suficiente de los acumulados.")
+        errors[key] = "cierre_sin_confirmar"
+        rejected[key] = report
 
 
 def confirm_first_quarter(calendar, year, candidate, reports):
@@ -868,11 +991,48 @@ def preceding_amount(current, ytd):
     return ytd | {"value": updated[ytd["tag"]]}
 
 
+def unchanged_accumulations(row, current, previous, first, total, ytd):
+    """Require the same facts in every version before using an amended cumulative amount."""
+    if previous.filed >= (current.original_filed or current.filed):
+        return None
+    account = row["account"]
+
+    def parts(item):
+        values = json.loads(item["component_inputs"]) if item.get("component_inputs") else {item["tag"]: item["value"]}
+        return {k: Decimal(v) for k, v in values.items()}
+
+    evidence = []
+    for report, chosen in ((current, total), (previous, ytd)):
+        if report.original_end or (report.form.endswith("/A") and not report.earlier_versions):
+            return None
+        if report is current:
+            for version in (report, *report.earlier_versions):
+                for tag, number in parts(ytd).items():
+                    if tag in version.prior_amounts and version.prior_amounts[tag] != {number}:
+                        return None
+        for version in report.earlier_versions:
+            known = select_value(version, account, first)
+            if (known["status"] != chosen["status"] or known.get("quality_flag") or chosen.get("quality_flag")
+                    or parts(known) != parts(chosen)):
+                return None
+            if report is current and any(unit == "USD" and since == row["start"]
+                                         for _, unit, since, _ in version.entries.get(account, ())):
+                return None
+        if report.earlier_versions:
+            evidence.append(", ".join(f"{r.form} {r.accession} ({r.filed})"
+                                      for r in (*report.earlier_versions, report)))
+    return "Acumulados sin cambios entre original y enmienda. " + " · ".join(evidence) if evidence else None
+
+
 def derive_quarter(row, current, previous, first):
     """Residual only for additive monetary concepts with matching annual and YTD facts."""
     fourth = row["period"] == "Q4"
-    if not first or not previous or current.form != ("10-K" if fourth else "10-Q") or previous.form != "10-Q":
+    if (not first or not previous or current.form.removesuffix("/A") != ("10-K" if fourth else "10-Q")
+            or previous.form.removesuffix("/A") != "10-Q"):
         return
+    amended = current.form.endswith("/A") or previous.form.endswith("/A")
+    if amended:
+        row["status"] = "acumulado_enmendado_sin_confirmar"
     if (current.accession == previous.accession or not (first < previous.end <= previous.filed <= current.filed)
             or previous.end >= current.end):
         return
@@ -884,7 +1044,7 @@ def derive_quarter(row, current, previous, first):
         if fourth:
             row.update(total)
         return
-    if account == "revenue" and ytd["status"] == "observado" and total["tag"] != ytd["tag"]:
+    if not amended and account == "revenue" and ytd["status"] == "observado" and total["tag"] != ytd["tag"]:
         # A duplicate tag can bridge the two reports only when it represents
         # exactly the selected headline amount at BOTH dates.
         for key in ("revenues_total", "bank_total", "contract_revenue", "net_sales", "contract_revenue_incl_tax"):
@@ -898,6 +1058,14 @@ def derive_quarter(row, current, previous, first):
     if ytd["status"] != required or ytd["tag"] != total["tag"]:
         row["status"] = "sin_base_q4_compatible" if fourth else "sin_acumulados_compatibles"
         return
+    if amended:
+        proof = unchanged_accumulations(row, current, previous, first, total, ytd)
+        if not proof:
+            return
+        row["value_evidence"] = proof
+        if previous.form.endswith("/A") and previous.period_evidence:
+            row["period_evidence"] = " ".join(dict.fromkeys(filter(None, (
+                row.get("period_evidence"), previous.period_evidence))))
     row.update(annual_value=total["value"] if fourth else None,
                cumulative_value=total["value"], ytd_value=ytd["value"], ytd_start=first,
                ytd_end=previous.end, ytd_accession=previous.accession, ytd_filed=previous.filed,
@@ -955,12 +1123,13 @@ def check_repeated_annual(row, current, previous, first):
                value_evidence="El dato de T4 repite el importe anual. Se usó el anual menos nueve meses.")
 
 
-def extract_statements(cik, facts, filings, years, accounts, as_of, periods=PERIODS, *, statement_index=None):
+def extract_statements(cik, facts, filings, years, accounts, as_of, periods=PERIODS, *,
+                       statement_index=None, accepted_at=None):
     if not facts.get("cik"):
         return missing_rows(cik, years, accounts, as_of, "cik_no_verificable", periods)
     if int(facts["cik"]) != int(cik):
         return missing_rows(cik, years, accounts, as_of, "cik_incompatible", periods)
-    calendar, errors, rejected = fiscal_reports(facts, filings, as_of, statement_index)
+    calendar, errors, rejected = fiscal_reports(facts, filings, as_of, statement_index, accepted_at=accepted_at)
     rows = []
     for year in years:
         for period in periods:

@@ -1,6 +1,9 @@
 """Verify the SEC evidence lookup without contacting EDGAR."""
 import json
+from io import BytesIO
 import unittest
+import xml.etree.ElementTree as ET
+from zipfile import ZipFile
 
 from verify_sec_filings import annual_exhibit, verify_document
 from verify_snapshot_sample import inline_set, original_facts, primary_inputs
@@ -12,6 +15,7 @@ class FilingEvidenceTests(unittest.TestCase):
         path = "/Archives/edgar/data/123/000000012316000001"
         name = "example-20151231.xml"
         instance = b"""<xbrl xmlns="http://www.xbrl.org/2003/instance"
+                xmlns:iso4217="http://www.xbrl.org/2003/iso4217"
                 xmlns:gaap="http://fasb.org/us-gaap/2015-01-31">
                 <context id="c"><entity><identifier>0000000123</identifier></entity>
                 <period><instant>2015-12-31</instant></period></context>
@@ -25,6 +29,16 @@ class FilingEvidenceTests(unittest.TestCase):
             return original_facts(b"<html>Report&nbsp;</html>", fetch, "123", accession)
 
         self.assertEqual(verify_document(read(), [row])["verified"], 1)
+        early = instance.replace(b"fasb.org/us-gaap/2015-01-31", b"xbrl.us/us-gaap/2009-01-31")
+        self.assertEqual(verify_document(early, [row])["verified"], 1)
+        alias = early.replace(b"iso4217:", b"fx:").replace(b"xmlns:iso4217=", b"xmlns:fx=")
+        self.assertEqual(verify_document(alias, [row])["verified"], 1)
+        with self.assertRaises(AssertionError):
+            verify_document(alias.replace(b"/2003/iso4217", b"/2003/another-unit"), [row])
+        with self.assertRaises(AssertionError):
+            verify_document(alias.replace(b"fx:USD", b"fx:EUR"), [row])
+        with self.assertRaises(AssertionError):
+            verify_document(early.replace(b"2009-01-31", b"2015-01-31"), [row])
         indented = instance.replace(b"2015-12-31", b"\n  2015-12-31\n").replace(
             b"0000000123", b" 0000000123\t").replace(b"iso4217:USD", b"\niso4217:USD\n")
         self.assertEqual(verify_document(indented, [row])["verified"], 1)
@@ -38,6 +52,108 @@ class FilingEvidenceTests(unittest.TestCase):
             read(files=(name, "other-20151231.xml"))
         with self.assertRaises(ValueError):
             read(files=("../" + name,))
+
+    def test_invalid_inline_markup_uses_unedited_same_accession_archive_member_only(self):
+        accession = "0000000123-25-000001"
+        path = "/Archives/edgar/data/123/000000012325000001"
+        name = accession + "-xbrl.zip"
+        original = (b'<html><context id="one"><identifier>123</identifier><instant>2024-12-31</instant></context>'
+                    b'<unit id="u"><measure>iso4217:PHP</measure></unit>'
+                    b'<nonFraction name="ifrs-full:Assets" unitRef="u" contextRef="one">45</nonFraction></html>')
+        damaged = original.replace(b"<identifier>", b"<iden\ntifier>")
+
+        def read(member="main.htm", directory=path):
+            archive = BytesIO()
+            with ZipFile(archive, "w") as bundle:
+                bundle.writestr(member, original)
+            listing = {"directory": {"name": directory, "item": [{"name": "main.htm"}, {"name": name}]}}
+            files = {"index.json": json.dumps(listing), name: archive.getvalue()}
+            return original_facts(damaged, files.__getitem__, "123", accession, primary="main.htm")
+
+        self.assertEqual(read(), original)
+        with self.assertRaisesRegex(ValueError, "copia única"):
+            read(member="other.htm")
+        with self.assertRaisesRegex(ValueError, "Directorio SEC"):
+            read(directory=path + "0")
+        with self.assertRaises(ET.ParseError):
+            original_facts(damaged, {}.__getitem__, "123", accession)
+
+    def test_malformed_archived_html_requires_a_linked_sec_instance_of_same_cik_and_form(self):
+        accession = "0000000123-25-000001"
+        path = "/Archives/edgar/data/123/000000012325000001"
+        malformed = b"<html><b><span>Q3</b></span><nonFraction>52</nonFraction></html>"
+        instance = b"""<xbrl xmlns="http://www.xbrl.org/2003/instance"
+            xmlns:dei="http://xbrl.sec.gov/dei/2024" xmlns:gaap="https://fasb.org/us-gaap/2024"
+            xmlns:iso4217="http://www.xbrl.org/2003/iso4217">
+            <context id="x"><entity><identifier>123</identifier></entity>
+            <period><instant>2024-09-30</instant></period></context>
+            <unit id="d"><measure>iso4217:USD</measure></unit>
+            <dei:EntityCentralIndexKey contextRef="x">0000000123</dei:EntityCentralIndexKey>
+            <dei:DocumentType contextRef="x">10-Q/A</dei:DocumentType>
+            <gaap:Assets contextRef="x" unitRef="d">52</gaap:Assets></xbrl>"""
+        summary = b"""<FilingSummary><InputFiles>
+            <File original="main.htm" doctype="10-Q/A">main.htm</File></InputFiles>
+            <MyReports><Report instance="main.htm"/><Report><ReportType>Book</ReportType></Report>
+            </MyReports></FilingSummary>"""
+        archive = BytesIO()
+        with ZipFile(archive, "w") as bundle:
+            bundle.writestr("main.htm", malformed)
+
+        def read(xml=instance, index=summary, name="main_htm.xml"):
+            files = {accession + "-xbrl.zip": archive.getvalue(), "FilingSummary.xml": index,
+                     name: xml, "main.htm": malformed}
+            files["index.json"] = json.dumps({"directory": {"name": path, "item": [{"name": f} for f in files]}})
+            return original_facts(malformed, files.__getitem__, "123", accession, primary="main.htm")
+
+        row = dict(cik="123", tag="Assets", status="observado", start=None, end="2024-09-30", value="52")
+        self.assertEqual(verify_document(read(), [row])["verified"], 1)
+        for bad in (instance.replace(b"0000000123", b"0000000124"), instance.replace(b"10-Q/A", b"10-Q"),
+                    instance.replace(b"xbrl.org/2003/instance", b"issuer.example/document")):
+            with self.assertRaises(ValueError):
+                read(xml=bad)
+        with self.assertRaises(ValueError):
+            read(index=summary.replace(b"</MyReports>", b'<Report instance="another.htm"/></MyReports>'))
+        with self.assertRaises(ET.ParseError):
+            read(name="other_htm.xml")
+        with self.assertRaises(AssertionError):
+            verify_document(read(), [row | {"value": "52000"}])
+
+    def test_split_amendment_uses_only_a_unique_same_form_attachment_in_the_sec_index(self):
+        accession = "0000000123-25-000001"
+        directory = "/Archives/edgar/data/123/000000012325000001"
+        cover = b"""<html><nonNumeric name="dei:DocumentType">40-F/A</nonNumeric>
+                    <nonFraction name="dei:EntityPublicFloat">30</nonFraction></html>"""
+        report = b"""<html><context id="c"><entity><identifier>123</identifier></entity>
+                    <period><instant>2025-03-31</instant></period></context>
+                    <unit id="u"><measure>iso4217:CAD</measure></unit>
+                    <nonFraction name="ifrs-full:Assets" unitRef="u" contextRef="c" scale="3">16</nonFraction></html>"""
+        row = dict(cik="123", tag="Assets", taxonomy="ifrs-full", unit="CAD", status="observado_ifrs",
+                   start=None, end="2025-03-31", value="16000")
+
+        def read(extra=("fs.htm",), *, primary="cover.htm", form="40-F/A", path=directory, absent=False,
+                 marker="true"):
+            def item(name, kind):
+                flag = f' isDefinitelyFs="{marker}"' if marker else ""
+                return f'<File doctype="{kind}"{flag} original="{name}">{name}</File>'
+
+            inputs = item(primary, "40-F/A") + "".join(item(name, form) for name in extra)
+            files = ["FilingSummary.xml", "cover.htm"] + ([] if absent else list(extra))
+            sources = {"fs.htm": report,
+                       "FilingSummary.xml": f"<FilingSummary><InputFiles>{inputs}</InputFiles></FilingSummary>",
+                       "index.json": json.dumps({"directory": {"name": path, "item": [{"name": n} for n in files]}})}
+            return original_facts(cover, sources.__getitem__, "123", accession,
+                                  required={"ifrs-full:Assets"}, primary="cover.htm")
+
+        self.assertEqual(verify_document(read(), [row])["verified"], 1)
+        self.assertEqual(verify_document(read(marker=None), [row])["verified"], 1)
+        self.assertEqual(read(marker="false"), cover)
+        self.assertEqual(read(("fs.htm", "other.htm")), cover)
+        self.assertEqual(read(("../fs.htm",)), cover)
+        self.assertEqual(read(form="40-F"), cover)
+        self.assertEqual(read(primary="another.htm"), cover)
+        self.assertEqual(read(absent=True), cover)
+        with self.assertRaisesRegex(ValueError, "Directorio SEC"):
+            read(path=directory + "0")
 
     def test_contexts_and_amounts_in_different_documents_of_one_filing(self):
         doc = b"""<html><context id="c"><identifier>123</identifier><instant>2025-06-30</instant></context>

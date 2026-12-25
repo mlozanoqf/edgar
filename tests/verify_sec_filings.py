@@ -4,6 +4,7 @@ import re
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 from decimal import Decimal
+from io import BytesIO, StringIO
 
 import requests
 
@@ -51,7 +52,14 @@ def annual_exhibit(document):
 
 
 def statement_evidence(document, cik=None, currency="USD"):
-    root = ET.fromstring(document)
+    # The prefix of the unit QName is local to the filing. A namespace
+    # alias must map to ISO 4217 and must not be rebound to another URI.
+    stream = StringIO(document) if isinstance(document, str) else BytesIO(document)
+    reader = ET.iterparse(stream, events=("start-ns",))
+    namespaces = defaultdict(set)
+    for _, (prefix, uri) in reader:
+        namespaces[prefix].add(uri)
+    root = reader.root
     dates = {}
 
     def text(element, path):
@@ -79,8 +87,14 @@ def statement_evidence(document, cik=None, currency="USD"):
             stock_class = "ClassOfStock=" + label.removesuffix("Member") + ";"
         dates[ctx.get("id")] = (text(ctx, ".//{*}startDate"),
                                 text(ctx, ".//{*}endDate") or text(ctx, ".//{*}instant"), stock_class)
+    aliases = {p for p, uris in namespaces.items() if uris == {"http://www.xbrl.org/2003/iso4217"}}
+    if "iso4217" not in namespaces and root.tag != INSTANCE:
+        # Joining an inline cover and its exhibits can drop namespace
+        # declarations used only inside QName text.
+        aliases.add("iso4217")
+    measures = {prefix + ":" + currency for prefix in aliases}
     units = {u.get("id") for u in root.findall(".//{*}unit")
-             if len(u) == 1 and text(u, "{*}measure") == "iso4217:" + currency}
+             if len(u) == 1 and text(u, "{*}measure") in measures}
     if root.tag != INSTANCE:
         return dates, units, root.findall(".//{*}nonFraction")
     # Standalone XBRL is already in unscaled units. Accept only facts in
@@ -88,7 +102,8 @@ def statement_evidence(document, cik=None, currency="USD"):
     numbers = []
     for el in root:
         uri, _, local = el.tag.lstrip("{").partition("}")
-        if re.fullmatch(r"https?://fasb\.org/us-gaap/\d{4}(?:-\d\d-\d\d)?", uri):
+        if (uri == "http://xbrl.us/us-gaap/2009-01-31"
+                or re.fullmatch(r"https?://fasb\.org/us-gaap/\d{4}(?:-\d\d-\d\d)?", uri)):
             taxonomy = "us-gaap"
         elif re.fullmatch(r"https?://xbrl\.ifrs\.org/taxonomy/\d{4}-\d\d-\d\d/ifrs-full", uri):
             taxonomy = "ifrs-full"

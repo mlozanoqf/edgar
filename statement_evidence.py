@@ -218,14 +218,13 @@ def matches_focus(line, report, focus, resolved):
     if len(focus) != 1:
         return False
     year, fp = next(iter(focus))
-    if line.fp != fp:
-        return False
-    if line.fy == str(year):
+    if (line.fy, line.fp) == (str(year), fp):
         return True
     # Some SEC tables use the year confirmed by the sequence of 10-Ks
     # and 10-Qs while Company Facts still carries the original year.
-    return bool(resolved and resolved[1] == fp and line.fy == str(resolved[0])
-                and report.reported_fy == year and report.period_evidence)
+    return bool(resolved and (line.fy, line.fp) == (str(resolved[0]), resolved[1])
+                and report.reported_fy == year and (report.reported_fp or fp) == fp
+                and report.period_evidence)
 
 
 def corroborated(line, cik, report, focus, candidates, *, resolved=None):

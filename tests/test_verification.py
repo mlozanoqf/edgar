@@ -11,12 +11,13 @@ import pandas as pd
 import requests
 
 from annual_data import QUARTERS, PERIODS, extract_statements
-from annual_sources import add_issuer_history
+from annual_sources import add_issuer_history, history, live_rows
 from balance_evidence import layout, valid_layout
 from coverage_audit import audit_intervals
 from financial_query import (annotate, export_periods, reconciliations, csv_for, ifrs_export,
                              ifrs_table, quality_summary, table_for)
 from ifrs_data import extract_ifrs
+from snapshot_release import audit_statements
 from source_checks import DERIVED, DIRECT, verify_sources
 from statement_evidence import (INDEX_FILE, Line, archive_keys, prepare_index,
                                 quarter_id, read_index, rounded_end, statement_lines)
@@ -80,6 +81,441 @@ class Cases(unittest.TestCase):
 
     def verify(self, rows, index=None, day=CUTOFF):
         return verify_sources(1, rows, self.facts, self.reports, day, statement_index=index)
+
+    def test_cover_date_cannot_displace_a_corroborated_quarter(self):
+        acc, form, close, filed = self.reports[1]
+        self.reports[1] = acc, form, filed, filed
+        cover = self.one | dict(end=filed, val=998)
+        self.facts["facts"]["dei"] = {"EntityCommonStockSharesOutstanding": {"units": {"shares": [cover]}}}
+        total = self.add(self.one, TOTAL, 500)
+        first = self.add(self.one, "Revenues", 12, YEAR)
+        second = self.add(self.two, "Revenues", 16, "2024-04-01")
+        half = self.add(self.two, "Revenues", 28, YEAR)
+        rows = self.rows(["assets", "revenue"], ["Q1"])
+        self.assertEqual([r["value"] for r in rows], ["500", "12"])
+        for r in rows:
+            self.assertEqual((r["end"], r["submissions_end"], r["accession"]), (close, filed, acc))
+            self.assertIn(self.two["accn"], r["period_evidence"])
+        self.verify(rows)
+        for item in (total, first, second, half):
+            item["val"] += 1
+            self.assertIsNone(self.rows(["assets"], ["Q1"])[0]["value"])
+            item["val"] -= 1
+        cover["fp"] = "Q2"
+        self.assertIsNone(self.rows(["assets"], ["Q1"])[0]["value"])
+        cover["fp"] = "Q1"
+        self.add(self.one, "CashAndCashEquivalentsAtCarryingValue", 8, end=filed)
+        assets, cash = self.rows(["assets", "cash"], ["Q1"])
+        self.assertIsNone(assets["value"])
+        self.assertEqual((cash["value"], cash["end"]), ("8", filed))
+
+    def test_usd_subcent_is_flagged_without_changing_the_download(self):
+        item = self.add(self.one, "Revenues", "0.005", YEAR)
+        rows = self.rows(periods=["Q1"])
+        self.verify(rows)
+        self.verify(rows)
+        self.assertEqual(rows[0]["quality_flag"].count("fracciones de centavo"), 1)
+        data = annotate(pd.DataFrame(rows).assign(ticker="ABC", company="Issuer"))
+        self.assertEqual(data.at[0, "estado_dato"], "Revisar")
+        self.assertIn(",0.005,USD,", csv_for(data).decode("utf-8-sig"))
+        item["val"] = "0.0100"
+        rows = self.rows(periods=["Q1"])
+        self.verify(rows)
+        self.assertIsNone(rows[0]["quality_flag"])
+
+    def test_zero_sum_cannot_resolve_a_disputed_close_but_the_filing_remains_visible(self):
+        acc, form, close, filed = self.reports[1]
+        self.reports[1] = acc, form, filed, filed
+        self.add(self.one, TOTAL, 500)
+        for report, start in [(self.one, YEAR), (self.two, "2024-04-01"), (self.two, YEAR)]:
+            self.add(report, NET, 0, start)
+        row = self.rows(["assets"], ["Q1"])[0]
+        self.assertEqual((row["status"], row["value"], row["accession"]), ("cierre_sin_confirmar", None, acc))
+        self.assertIn(acc, row["filing_url"])
+        self.assertIn(close, row["period_evidence"])
+        self.assertIn(filed, row["period_evidence"])
+        # One shared concept is insufficient. Later standalone figures must
+        # not be lost when the next report independently establishes both intervals.
+        self.assertIsNone(self.rows(["revenue"], ["Q2"])[0]["value"])
+        self.add(self.two, "OperatingIncomeLoss", 33, "2024-04-01")
+        self.add(self.two, "OperatingIncomeLoss", 44, YEAR)
+        self.add(self.two, "NetIncomeLoss", 36, YEAR)
+        rows = self.rows(["operating_income", "net_income"], ["Q1", "Q2"])
+        first, missing, second, no_subtraction = rows
+        self.assertEqual(first["status"], "cierre_sin_confirmar")
+        self.assertIsNone(missing["value"])
+        self.assertEqual((second["status"], second["value"], second["start"], second["accession"]),
+                         ("observado", "33", "2024-04-01", self.two["accn"]))
+        self.assertIn("Trimestre desde 2024-04-01", second["period_evidence"])
+        self.assertIsNone(no_subtraction["value"])
+        self.verify(rows)
+
+    def test_submissions_times_resolve_same_day_strictly_and_preserve_amendment_scope(self):
+        revised = self.report(2024, "Q1", self.one["end"], self.one["filed"], "10-Q/A", assets=820)
+        self.add(self.one, "Revenues", 87, YEAR)
+        original, amendment = self.one["accn"], revised["accn"]
+        first, last = "2024-04-30T23:14:53.000Z", "2024-05-01T17:00:13.000Z"
+        fields = ("accessionNumber", "form", "reportDate", "filingDate")
+        recent = dict(zip(fields, zip(self.reports[-1])))
+        older = dict(zip(fields, zip(*self.reports[:-1])))
+        recent["acceptanceDateTime"] = [last]
+        older["acceptanceDateTime"] = [None, first, None, None, None]
+        page = "CIK0000000001-submissions-001.json"
+        source = {"cik": CIK, "filings": {"recent": recent, "files": [{"name": page}]}}
+
+        def fetch(url, contact):
+            return older if url.endswith(page) else self.facts if "companyfacts" in url else source
+
+        rows = live_rows(CIK, [2024], ["assets", "revenue"], CUTOFF, "", fetch, ["Q1"])
+        self.assertEqual([r["value"] for r in rows], ["820", None])
+        self.assertEqual(rows[0]["accession"], amendment)
+        for text in (original, amendment, first, last):
+            self.assertIn(text, rows[0]["period_evidence"])
+        accepted = {amendment: last, original: first}
+        with self.assertRaises(ValueError):
+            verify_sources(1, rows, self.facts, self.reports, CUTOFF, accepted_at=accepted | {original: last})
+        for invalid in (None, {}, {original: first}, {original: last, amendment: first},
+                        {original: last, amendment: last}, {original: "malformed", amendment: last},
+                        {original: first[:-1], amendment: last}, {original: first, amendment: "2024-06-05T10:00:00Z"}):
+            row, = extract_statements(1, self.facts, self.reports, [2024], ["assets"], CUTOFF, ["Q1"],
+                                      accepted_at=invalid)
+            self.assertEqual(row["status"], "filing_ambiguo")
+            self.assertIsNone(row["value"])
+        # An overlapping historical page with a contradictory time cannot break a tie.
+        stamps = {original: last}
+        history(source["filings"], 2024, lambda name: older, accepted_at=stamps)
+        self.assertIsNone(stamps[original])
+        duplicate = self.report(2024, "Q1", self.one["end"], self.one["filed"])
+        row, = extract_statements(1, self.facts, self.reports, [2024], ["assets"], CUTOFF, ["Q1"],
+                                  accepted_at=accepted | {duplicate["accn"]: "2024-05-01T13:33:05Z"})
+        self.assertEqual(row["status"], "filing_ambiguo")
+
+    def quarterly_proof(self, *, q2_year=2024, annual_year=2024):
+        """Deliberately reuse Q1 on the June 10-Q. All facts keep their actual intervals."""
+        self.two.update(fy=q2_year, fp="Q1")
+        self.year.update(fy=annual_year)
+        for item in self.raw["Assets"]["units"]["USD"]:
+            if item["accn"] == self.two["accn"]:
+                item.update(fy=q2_year, fp="Q1", val=760)
+            if item["accn"] == self.year["accn"]:
+                item.update(fy=annual_year)
+        for report, amount, start in ((self.one, 12, YEAR), (self.two, 28, YEAR), (self.two, 16, "2024-04-01"),
+                                      (self.three, 50, YEAR), (self.three, 22, "2024-07-01"), (self.year, 76, YEAR)):
+            self.add(report, NET, amount, start)
+        return self.raw[NET]["units"]["USD"]
+
+    def test_calendar_stress_test_uses_an_unchanged_answer_key_and_withholds_unproven_cases(self):
+        from tests.verify_calendar_recovery import exercise
+        self.quarterly_proof()
+        for concept in self.raw.values():
+            for fact in concept["units"]["USD"]:
+                if fact["accn"] == self.two["accn"]:
+                    fact["fp"] = "Q2"
+        baseline = json.dumps(self.facts)
+        reports = {a: (f, e, d) for a, f, e, d in self.reports}
+        result = exercise(CIK, self.facts, reports, CUTOFF)
+        self.assertEqual(result, {"ejercicios": 1, "trimestre_recuperado": 1, "sin_evidencia_retenido": 1})
+        self.assertEqual(baseline, json.dumps(self.facts))
+        reports["additional"] = ("10-Q/A", self.two["end"], "2024-08-12")
+        self.assertFalse(exercise(CIK, self.facts, reports, CUTOFF))
+
+    def test_calendar_stress_test_challenges_untagged_and_duplicate_annual_reports(self):
+        from tests.verify_calendar_recovery import exercise
+        self.raw.clear()
+        self.reports.clear()
+        self.report(2022, "FY", "2022-12-31", "2023-02-15")
+        for year in (2023, 2024, 2025):
+            for fp, end, filed, value in (("Q1", "03-31", "05-01", 10), ("Q2", "06-30", "08-01", 26),
+                                          ("Q3", "09-30", "11-01", 42), ("FY", "12-31", "02-15", 60)):
+                r = self.report(year, fp, f"{year}-{end}", f"{year + (fp == 'FY')}-{filed}")
+                self.add(r, NET, value, f"{year}-01-01")
+                if fp in ("Q2", "Q3"):
+                    self.add(r, NET, 16, f"{year}-04-01" if fp == "Q2" else f"{year}-07-01")
+        reports = {a: (f, e, d) for a, f, e, d in self.reports}
+        result = exercise(CIK, self.facts, reports, "2026-02-28")
+        self.assertEqual(result["ejercicios"], 3)
+        for key in ("salto", "duplicado"):
+            self.assertEqual(result[key + "_recuperado"], 1)
+            self.assertEqual(result[key + "_sin_evidencia_retenido"], 1)
+
+    def test_repeated_fiscal_labels_require_actual_dates_and_both_exact_reconciliations(self):
+        amounts = self.quarterly_proof()
+        self.assertIsNone(self.rows(periods=["Q1"], cutoff="2024-12-31")[0]["value"])
+        rows = self.rows(periods=(*QUARTERS, "H1", "9M", "FY"))
+        self.assertEqual([r["value"] for r in rows], ["12", "16", "22", "26", "28", "50", "76"])
+        self.assertEqual([r["reported_fp"] for r in rows[:3]], ["Q1", "Q1", "Q3"])
+        self.assertEqual(rows[1]["start"], "2024-04-01")
+        self.assertIn(self.year["accn"], rows[1]["period_evidence"])
+        self.assertIn(self.one["accn"], rows[4]["period_evidence"])
+        self.assertEqual(self.verify(rows)["corroborated_labels"], 2)
+        self.assertEqual(self.rows(["assets"], ["Q2"])[0]["value"], "760")
+        with self.assertRaises(ValueError):
+            self.verify([rows[1] | {"reported_fp": "Q2"}])
+        with self.assertRaises(ValueError):
+            self.verify([rows[1] | {"period": "Q3"}])
+        with tempfile.TemporaryDirectory() as path:
+            file = Path(path) / "annual.parquet"
+            pd.DataFrame(rows).to_parquet(file, index=False)
+            self.assertTrue(audit_statements(Path(path)))
+            pd.DataFrame([rows[4] | {"period_evidence": None}]).to_parquet(file, index=False)
+            with self.assertRaises(ValueError):
+                audit_statements(Path(path))
+        for position, key, wrong in ((0, "val", 13), (3, "val", 51), (4, "start", "2024-07-02"),
+                                     (5, "start", "2024-01-02"), (2, "segment", "Branch")):
+            original = amounts[position]
+            amounts[position] = original | {key: wrong}
+            self.assertTrue(all(r["value"] is None for r in self.rows(["assets"], ["Q1", "Q2"])))
+            amounts[position] = original
+        amounts.append(amounts[2] | {"val": 15})
+        self.assertIsNone(self.rows(periods=["Q1"])[0]["value"])
+        amounts.pop()
+        self.reports.append(("other", "10-Q", "2024-05-31", "2024-07-01"))
+        self.assertIsNone(self.rows(periods=["Q2"])[0]["value"])
+        self.reports[-1] = ("other", "10-KT", "2024-03-31", "2024-07-01")
+        self.assertIsNone(self.rows(periods=["Q2"])[0]["value"])
+
+    def test_reported_and_verified_focus_cannot_be_crossed_in_presentation(self):
+        self.quarterly_proof(q2_year=2023)
+        line = self.line(self.two, NET, 16, "1")
+        for year, fp, usable in (("2023", "Q1", True), ("2024", "Q2", True), ("2024", "Q1", False),
+                                 ("2023", "Q2", False), ("2023", "Q3", False)):
+            index = {line.accession: {"1": line._replace(fy=year, fp=fp)}}
+            found, = self.rows(periods=["Q2"], index=index)
+            self.assertEqual((found["reported_fy"], found["reported_fp"]), ("2023", "Q1"))
+            self.assertEqual(bool(found["statement_file"]), usable)
+            self.verify([found], index)
+
+    def test_cross_year_collision_keeps_only_the_truly_proven_period(self):
+        self.quarterly_proof()
+        self.report(2024, "Q1", "2025-06-30", "2025-08-05", assets=112)
+        # The late 10-Q is outside the proven year. It cannot be assigned a
+        # new label merely by eliminating the two successfully resolved ones.
+        rows = self.rows(["assets"], ["Q1", "Q2"], cutoff="2025-10-01", years=(2024, 2025))
+        self.assertEqual([r["value"] for r in rows], ["500", "760", None, None])
+        self.assertIn(self.reports[-1][0], rows[0]["period_evidence"])
+
+    def test_amendment_cannot_move_the_quarter_or_fill_its_own_missing_items(self):
+        amounts = self.quarterly_proof()
+        for fact in self.raw["Assets"]["units"]["USD"] + amounts:
+            if fact["accn"] == self.two["accn"]:
+                fact["fp"] = "Q2"
+        self.add(self.two | {"fp": "Q2"}, "Liabilities", 38)
+        amendment = self.report(2024, "Q1", self.two["end"], "2024-12-04", "10-Q/A", assets=792)
+        self.add(amendment, NET, 28, YEAR)
+        quarter = self.add(amendment, NET, 16, "2024-04-01")
+        self.reports.reverse()
+        rows = self.rows(["assets", "liabilities", "revenue"], ["Q2"])
+        self.assertEqual([r["value"] for r in rows], ["792", None, "16"])
+        for r in rows:
+            self.assertEqual((r["reported_fp"], r["accession"]), ("Q1", amendment["accn"]))
+            self.assertIn(self.two["accn"], r["period_evidence"])
+        self.verify(rows)
+        quarter["val"] = 17
+        self.assertIsNone(self.rows(["assets"], ["Q2"])[0]["value"])
+        quarter["val"] = 16
+        amounts[2]["val"] = 17
+        self.assertIsNone(self.rows(["assets"], ["Q2"])[0]["value"])
+
+    def test_verify_each_unchanged_amended_operand_and_keep_all_evidence(self):
+        original_nine = self.add(self.three, NET, 70, YEAR)
+        original_total = self.add(self.year, NET, 110, YEAR)
+        quarter = self.report(2024, "Q3", self.three["end"], "2024-12-03", "10-Q/A")
+        annual = self.report(2024, "FY", self.year["end"], "2025-03-02", "10-K/A")
+        self.add(quarter, NET, 70, YEAR)
+        self.add(annual, NET, 110, YEAR)
+        rows = self.rows()
+        checks = self.verify(rows)
+        self.assertEqual(checks["amended_residuals"], 1)
+        last = next(r for r in rows if r["period"] == "Q4")
+        self.assertEqual((last["status"], last["value"]), ("calculado_q4", "40"))
+        self.assertEqual((last["accession"], last["ytd_accession"]), (annual["accn"], quarter["accn"]))
+        frame = pd.DataFrame(rows).assign(ticker="Ejemplo")
+        exported = export_periods(frame, QUARTERS, reconciliations(frame))
+        self.assertEqual(exported.loc[exported.period.eq("Q4"), "ytd_form"].item(), "10-Q/A")
+        for report in (self.year, self.three, annual, quarter):
+            self.assertIn(report["accn"], last["value_evidence"])
+        for fact in (original_nine, original_total):
+            fact["val"] -= 1
+            with self.assertRaises(ValueError):
+                self.verify([last.copy()])
+            self.assertIsNone(self.rows(periods=["Q4"])[0]["value"])
+            fact["val"] += 1
+        earlier = self.report(2024, "FY", self.year["end"], "2025-02-28", "10-K/A")
+        other = self.add(earlier, NET, 109, YEAR)
+        self.assertIsNone(self.rows(periods=["Q4"])[0]["value"])
+        other["val"] = 110
+        restored = self.rows(periods=["Q4"])
+        self.verify(restored)
+        self.assertIn(earlier["accn"], restored[0]["value_evidence"])
+        self.add(earlier, NET, 71, YEAR, end=self.three["end"])
+        self.assertIsNone(self.rows(periods=["Q4"])[0]["value"])
+        with self.assertRaises(ValueError):
+            self.verify(restored)
+
+    def test_amended_total_must_not_hide_a_quarter_or_mix_a_later_amendment(self):
+        self.add(self.three, "NetIncomeLoss", 45, YEAR)
+        self.add(self.year, "NetIncomeLoss", 60, YEAR)
+        updated = self.report(2024, "FY", self.year["end"], "2025-03-18", "10-K/A")
+        self.add(updated, "NetIncomeLoss", 60, YEAR)
+        original_quarter = self.add(self.year, "NetIncomeLoss", 14, "2024-10-01")
+        query = lambda: self.rows(["net_income"], ["Q4"])[0]
+        self.assertIsNone(query()["value"])
+        original_quarter["val"] = None
+        self.assertEqual(query()["value"], "15")
+        revised = self.report(2024, "Q3", self.three["end"], "2025-03-02", "10-Q/A")
+        self.add(revised, "NetIncomeLoss", 45, YEAR)
+        self.assertIsNone(query()["value"])
+
+    def test_matching_amended_first_quarter_can_support_a_verified_second_quarter(self):
+        self.add(self.one, "Revenues", 25, YEAR)
+        changed = self.report(2024, "Q1", self.one["end"], self.one["filed"], "10-Q/A")
+        self.add(changed, "Revenues", 25, YEAR)
+        self.add(self.two, "Revenues", 57, YEAR)
+        times = {self.one["accn"]: "2024-05-01T12:03:00Z", changed["accn"]: "2024-05-01T12:04:00Z"}
+        rows = extract_statements(1, self.facts, self.reports, [2024], ["revenue"], CUTOFF,
+                                  ["Q2"], accepted_at=times)
+        self.assertEqual((rows[0]["value"], rows[0]["status"]), ("32", "calculado_acumulados"))
+        verify_sources(1, rows, self.facts, self.reports, CUTOFF, accepted_at=times)
+        with self.assertRaises(ValueError):
+            self.verify(rows)
+        self.assertIsNone(self.rows(periods=["Q2"])[0]["value"])
+
+    def test_annual_amendment_with_conflicting_year_requires_both_boundaries(self):
+        amounts = self.quarterly_proof()
+        for fact in self.raw["Assets"]["units"]["USD"] + amounts:
+            if fact["accn"] == self.two["accn"]:
+                fact["fp"] = "Q2"
+        amended = self.report(2025, "FY", self.year["end"], "2025-03-02", "10-K/A", assets=518)
+        self.add(amended, NET, 81, YEAR)
+        self.assertIsNone(self.rows(["assets"], ["FY"])[0]["value"])
+        self.report(2025, "FY", "2025-12-31", "2026-02-06")
+        rows = self.rows(["assets", "revenue"], ["FY"], cutoff="2026-02-07")
+        self.assertEqual([r["value"] for r in rows], ["518", "81"])
+        self.assertEqual(rows[1]["reported_fy"], "2025")
+        self.assertIn(self.year["accn"], rows[0]["period_evidence"])
+        self.verify(rows, day="2026-02-07")
+        amounts[5]["start"] = "2024-02-01"
+        self.assertIsNone(self.rows(["assets"], ["FY"], cutoff="2026-02-07")[0]["value"])
+
+    def test_misplaced_balance_is_not_exported_as_a_six_month_first_quarter(self):
+        self.reports.remove(self.reports[1])
+        self.raw["Assets"]["units"]["USD"][2]["fp"] = "Q1"
+        gap, = self.rows(["assets"], ["Q1"])
+        self.assertIsNone(gap["value"])
+        self.assertEqual(gap["status"], "cronologia_incompatible")
+        self.assertEqual(gap["accession"], self.two["accn"])
+
+    def test_colliding_annual_and_quarter_require_the_following_year_as_well(self):
+        self.quarterly_proof(annual_year=2023)
+        self.assertIsNone(self.rows(periods=["FY"])[0]["value"])
+        later = []
+        for fp, end, filed, value in (("Q1", "03-31", "2025-05-05", 18), ("Q2", "06-30", "2025-08-07", 34),
+                                      ("Q3", "09-30", "2025-11-04", 50), ("FY", "12-31", "2026-02-08", 72)):
+            item = self.report(2025, fp, f"2025-{end}", filed)
+            later.append(self.add(item, NET, value, "2025-01-01"))
+            if fp in ("Q2", "Q3"):
+                self.add(item, NET, 16, "2025-04-01" if fp == "Q2" else "2025-07-01")
+        cutoff = "2026-03-01"
+        rows = self.rows(periods=("FY", "Q1", "Q2", "Q3", "Q4"), cutoff=cutoff)
+        self.assertEqual([r["value"] for r in rows], ["76", "12", "16", "22", "26"])
+        self.assertEqual(rows[0]["reported_fy"], "2023")
+        self.assertIn(later[-1]["accn"], rows[0]["period_evidence"])
+        self.verify(rows, day=cutoff)
+        later[2]["val"] += 1
+        self.assertIsNone(self.rows(periods=["FY"], cutoff=cutoff)[0]["value"])
+
+    def test_untagged_year_is_not_filled_from_the_following_report(self):
+        amounts = self.quarterly_proof(annual_year=2023)
+        for concept in self.raw.values():
+            values = concept["units"]["USD"]
+            values[:] = [fact for fact in values if fact["accn"] != self.prior["accn"]]
+            for fact in values:
+                if fact["accn"] == self.two["accn"]:
+                    fact["fp"] = "Q2"
+        self.report(2022, "FY", "2022-12-31", "2023-02-15")
+        self.report(2025, "FY", "2025-12-31", "2026-02-15")
+        cutoff = "2026-03-01"
+        old, current = self.rows(["assets"], ["FY"], years=(2023, 2024), cutoff=cutoff)
+        self.assertIsNone(old["value"])
+        self.assertEqual((old["accession"], old["status"]), (self.prior["accn"], "sin_contexto_anual"))
+        self.assertEqual((current["accession"], current["reported_fy"]), (self.year["accn"], "2023"))
+        self.assertIn(self.prior["accn"], current["period_evidence"])
+        rows = self.rows(cutoff=cutoff)
+        self.assertEqual([r["value"] for r in rows], ["76", "12", "16", "22", "26", "28", "50"])
+        self.verify(rows, day=cutoff)
+        before = self.rows(["assets"], ["FY"], years=(2023, 2024))
+        self.assertTrue(all(r["value"] is None for r in before))
+        amounts[0]["val"] += 1
+        self.assertIsNone(self.rows(periods=["FY"], cutoff=cutoff)[0]["value"])
+        both = self.rows(["assets"], ["FY"], years=(2023, 2024), cutoff=cutoff)
+        self.assertTrue(all(r["value"] is None and r["status"] == "ejercicio_ambiguo" for r in both))
+        self.assertIn(self.prior["accn"], both[0]["period_evidence"])
+
+    def test_two_annual_reports_with_the_same_label_cannot_move_the_next_three_quarters(self):
+        amounts = self.quarterly_proof()
+        for concept in self.raw.values():
+            for fact in concept["units"]["USD"]:
+                if fact["form"] == "10-Q":
+                    fact["fy"] = 2025
+        self.report(2023, "FY", "2022-12-31", "2023-02-15")
+        self.report(2025, "FY", "2025-12-31", "2026-02-15")
+        early = self.report(2024, "Q3", "2023-09-30", "2023-11-03")
+        cutoff = "2026-03-01"
+        rows = self.rows(cutoff=cutoff)
+        self.assertEqual([r["value"] for r in rows], ["76", "12", "16", "22", "26", "28", "50"])
+        self.assertEqual(rows[3]["accession"], self.three["accn"])
+        self.assertIn(early["accn"], rows[3]["period_evidence"])
+        self.verify(rows, day=cutoff)
+        gap, = self.rows(["assets"], ["FY"], years=(2023,), cutoff=cutoff)
+        self.assertIsNone(gap["value"])
+        amounts[3]["val"] += 1
+        wrong, = self.rows(["assets"], ["Q3"], cutoff=cutoff)
+        self.assertEqual((wrong["value"], wrong["status"]), (None, "cronologia_incompatible"))
+
+    def test_half_year_cannot_reuse_the_opening_of_an_out_of_year_first_quarter(self):
+        self.raw.clear()
+        self.reports.clear()
+        self.report(2023, "FY", "2023-09-30", "2023-12-01")
+        old = self.report(2024, "Q1", "2023-12-31", "2024-02-15")
+        self.add(old, "NetIncomeLoss", 14, "2023-10-01")
+        half = self.report(2024, "Q2", "2024-03-31", "2024-05-15")
+        self.add(half, "NetIncomeLoss", 9, "2024-01-01")
+        self.add(half, "NetIncomeLoss", 23, "2023-10-01")
+        year = self.report(2024, "FY", "2024-12-31", "2025-02-15")
+        self.add(year, "NetIncomeLoss", 46, "2024-01-01")
+        rows = self.rows(["assets"], ["Q1", "Q2", "FY"])
+        self.assertEqual([r["value"] for r in rows], [None, None, "500"])
+        self.assertEqual(rows[1]["accession"], half["accn"])
+        self.assertEqual(rows[1]["status"], "cronologia_incompatible")
+
+    def test_new_opening_after_fiscal_change_requires_three_balances_and_reconciliation(self):
+        self.raw.clear()
+        self.reports.clear()
+        self.report(2023, "FY", "2023-10-31", "2024-01-15")
+        old = self.report(2024, "Q1", "2024-01-31", "2024-03-05")
+        self.add(old, "Revenues", 66, "2023-11-01")
+        second = self.report(2024, "Q2", "2024-06-30", "2024-08-05")
+        third = self.report(2024, "Q3", "2024-09-30", "2024-11-06")
+        annual = self.report(2024, "FY", "2024-12-31", "2025-02-15")
+        for item, amount in ((second, 170), (third, 254), (annual, 360)):
+            self.add(item, TOTAL, 500)
+            self.add(item, "Assets", 400, end="2023-12-31")
+            control = self.add(item, TOTAL, 400, end="2023-12-31")
+            for tag in ("Revenues", "NetIncomeLoss"):
+                self.add(item, tag, amount, YEAR)
+                if item is not annual:
+                    self.add(item, tag, 84, "2024-04-01" if item is second else "2024-07-01")
+        rows = self.rows()
+        self.assertEqual([r["value"] for r in rows], ["360", None, "84", "84", "106", "170", "254"])
+        self.assertEqual((rows[1]["status"], rows[1]["accession"]), ("fuera_ejercicio_transicion", old["accn"]))
+        self.assertIn(third["accn"], rows[0]["period_evidence"])
+        self.verify(rows)
+        control["val"] = 401
+        self.assertIsNone(self.rows(periods=["FY"])[0]["value"])
+        control["val"] = 400
+        for tag in ("Revenues", "NetIncomeLoss"):
+            self.raw[tag]["units"]["USD"][-2]["val"] = 83
+        self.assertIsNone(self.rows(periods=["FY"])[0]["value"])
 
     def test_face_line_overrides_notes_but_preserves_explicit_concepts(self):
         self.add(self.year, "Revenues", 11, YEAR)
@@ -365,6 +801,34 @@ class Cases(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "cálculos de Q4"):
                 audit_intervals(path.parent)
 
+    def test_equal_amounts_do_not_authorize_an_unrelated_report_in_a_residual(self):
+        for report, amount in ((self.one, 21), (self.two, 42), (self.three, 42), (self.year, 97)):
+            self.add(report, "Revenues", amount, YEAR)
+        frame = pd.DataFrame(self.rows()).assign(ticker="TEST")
+        checks = reconciliations(frame)
+        export_periods(frame, QUARTERS, checks)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "annual.parquet"
+            frame.to_parquet(path, index=False)
+            audit_intervals(path.parent)
+            for p, wrong in (("Q2", self.three), ("Q3", self.one), ("Q4", self.two)):
+                for field, other in (("ytd_accession", wrong["accn"]), ("ytd_filed", wrong["filed"])):
+                    altered = frame.copy()
+                    altered.loc[altered.period.eq(p), field] = other
+                    with self.subTest(period=p, field=field):
+                        for frequency in (QUARTERS, ("FY",)):
+                            with self.assertRaisesRegex(ValueError, "acumulados"):
+                                export_periods(altered, frequency, checks)
+                        altered.to_parquet(path, index=False)
+                        with self.assertRaisesRegex(ValueError, "cálculos"):
+                            audit_intervals(path.parent)
+        for field, wrong in (("value", "56"), ("cumulative_value", "98"), ("ytd_value", "43"),
+                             ("ytd_start", "2023-12-31"), ("ytd_end", "2024-06-30")):
+            altered = frame.copy()
+            altered.loc[altered.period.eq("Q4"), field] = wrong
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "acumulados"):
+                export_periods(altered, QUARTERS, checks)
+
     def test_do_not_move_a_new_nine_month_figure_into_fourth_quarter_income(self):
         self.add(self.three, "NetIncomeLoss", 127328000, YEAR)
         self.add(self.year, "NetIncomeLoss", 313747000, YEAR)
@@ -381,6 +845,12 @@ class Cases(unittest.TestCase):
         self.assertEqual(self.verify(rows)["revised_inputs"], 1)
         frame = pd.DataFrame(rows).assign(ticker="TEST")
         self.assertEqual(export_periods(frame, QUARTERS, reconciliations(frame)).iloc[3].estado_dato, "Revisar")
+        for field, bad in (("original_ytd_accession", self.two["accn"]), ("original_ytd_value", "1"),
+                           ("original_ytd_filed", self.year["filed"]), ("ytd_accession", self.three["accn"])):
+            altered = frame.copy()
+            altered.loc[altered.period.eq("Q4"), field] = bad
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "acumulados"):
+                export_periods(altered, QUARTERS, reconciliations(frame))
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "annual.parquet"
             frame.to_parquet(path, index=False)
@@ -508,6 +978,64 @@ class Cases(unittest.TestCase):
         self.assertEqual((asset.unit, asset.value, asset.comparative_value), ("EUR", "163", "171"))
         self.assertEqual(asset.estado_dato, "Revisar")
         self.assertEqual(ifrs_table(data)["Revisar"].tolist(), [asset.cuenta, ""])
+        self.assertEqual(ifrs_table(data)["Cierre"].tolist(), ["2024-12-31", "2025-12-31"])
+        self.assertEqual(asset.reported_fy, "2024")
+
+    def test_download_refuses_mixed_filings_and_closes_even_when_both_values_are_reported(self):
+        self.add(self.one, "Revenues", 70, YEAR)
+        rows = self.rows(["assets", "revenue"])
+        self.verify(rows)
+        frame = pd.DataFrame(rows).assign(company="Prueba", ticker="ABC")
+        checks = reconciliations(frame)
+        for column, changed in (("accession", self.two["accn"]), ("end", self.two["end"]), ("end", None),
+                                ("accession", ""), ("unit", "EUR")):
+            altered = frame.copy()
+            altered.loc[altered.account.eq("assets") & altered.period.eq("Q1"), column] = changed
+            with self.assertRaisesRegex(ValueError, "cierre"):
+                export_periods(altered, QUARTERS, checks)
+        with self.assertRaisesRegex(ValueError, "cierre"):
+            export_periods(frame.drop(columns="accession"), QUARTERS, checks)
+
+    def test_download_refuses_a_quarter_a_year_away_even_without_flows(self):
+        frame = pd.DataFrame(self.rows(["assets"])).assign(ticker="TEST")
+        checks = reconciliations(frame)
+        frame.loc[frame.period.eq("Q1"), "end"] = "2023-12-31"
+        with self.assertRaisesRegex(ValueError, "cierre"):
+            export_periods(frame, QUARTERS, checks)
+
+    def test_download_requires_same_report_for_quarter_and_cumulative(self):
+        for report, amount, start in ((self.one, 10, YEAR), (self.two, 15, "2024-04-01"),
+                                      (self.two, 25, YEAR)):
+            self.add(report, "Revenues", amount, start)
+        frame = pd.DataFrame(self.rows()).assign(ticker="TEST")
+        checks = reconciliations(frame)
+        export_periods(frame, QUARTERS, checks)
+        altered = frame.copy()
+        altered.loc[altered.period.eq("H1"), "accession"] = self.one["accn"]
+        with self.assertRaisesRegex(ValueError, "cierre"):
+            export_periods(altered, QUARTERS, checks)
+        with self.assertRaisesRegex(ValueError, "Moneda"):
+            export_periods(frame.assign(unit="EUR"), QUARTERS, checks)
+
+    def test_download_checks_flow_boundaries_before_using_cumulative_controls(self):
+        for report, amount, start in ((self.one, 10, YEAR), (self.two, 15, "2024-04-01"),
+                                      (self.two, 25, YEAR), (self.year, 46, YEAR)):
+            self.add(report, "Revenues", amount, start)
+        frame = pd.DataFrame(self.rows(["assets", "revenue"])).assign(ticker="TEST")
+        checks = reconciliations(frame)
+        export_periods(frame, QUARTERS, checks)
+        for account, period, changed in (("assets", "Q2", YEAR), ("revenue", "Q1", None),
+                                         ("revenue", "H1", "2024-01-02"), ("revenue", "Q2", "2024-03-31"),
+                                         ("revenue", "Q2", "2024-04-02"), ("revenue", "FY", "2024-02-30")):
+            altered = frame.copy()
+            altered.loc[altered.account.eq(account) & altered.period.eq(period), "start"] = changed
+            for selected in (QUARTERS, ("FY",)):
+                with self.assertRaisesRegex(ValueError, "inicio"):
+                    export_periods(altered, selected, checks)
+        altered = frame.copy()
+        altered.loc[altered.period.isin(["Q2", "H1"]), "accession"] = self.one["accn"]
+        with self.assertRaisesRegex(ValueError, "cierres"):
+            export_periods(altered, QUARTERS, checks)
 
     def test_half_year_difference_survives_a_matching_full_year_in_both_exports(self):
         for report, amount, start in ((self.one, 10, YEAR), (self.two, 15, "2024-04-01"),

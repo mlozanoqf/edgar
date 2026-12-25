@@ -86,11 +86,18 @@ def issuer_history(sub, as_of):
     return {"first_sec_filing": first, "foreign_forms": ", ".join(sorted(foreign)) or None}
 
 
-def history(filing_data, first_year, load_page, forms=FORMS, *, controls=None):
+def history(filing_data, first_year, load_page, forms=FORMS, *, controls=None, accepted_at=None):
     # Use the same historical window for a one-year panel and a full series.
     # An old 8-K control change or 10-K year label can still affect a later row.
     history_start = min(first_year, 2009) - 2
     def collect(block):
+        if accepted_at is not None and "acceptanceDateTime" in block:
+            for acc, form, stamp in zip(block["accessionNumber"], block["form"],
+                                        block["acceptanceDateTime"], strict=True):
+                if acc and form in forms:
+                    # Duplicated pages must agree before an acceptance time can break a tie.
+                    if accepted_at.setdefault(acc, stamp) != stamp:
+                        accepted_at[acc] = None
         if controls is not None and "items" in block:
             for acc, form, end, filed, items in zip(*(block[k] for k in
                     ("accessionNumber", "form", "reportDate", "filingDate", "items")), strict=True):
@@ -154,9 +161,9 @@ def live_rows(cik, years, accounts, as_of, contact, load=get_json, periods=("FY"
             raise ValueError("CIK inconsistente en Submissions")
         metadata = issuer_history(sub, as_of)
         metadata.update(sic=str(sub["sic"]) if sub.get("sic") else None, sicDescription=sub.get("sicDescription"))
-        controls = []
+        controls, accepted = [], {}
         filings = history(sub["filings"], min(years), lambda name: load(SUBMISSIONS + name, contact),
-                          FORMS | IFRS_FORMS if include_ifrs else FORMS, controls=controls)
+                          FORMS | IFRS_FORMS if include_ifrs else FORMS, controls=controls, accepted_at=accepted)
         if include_ifrs:
             metadata["foreign_forms"] = foreign_history(filings, as_of)
         try:
@@ -166,17 +173,17 @@ def live_rows(cik, years, accounts, as_of, contact, load=get_json, periods=("FY"
                 return [row | metadata for row in missing_rows(cik, years, accounts, as_of, "sin_companyfacts", periods)]
             raise
         rows = extract_statements(cik, facts, filings, years, accounts, as_of, periods,
-                                  statement_index=statement_index)
+                                  statement_index=statement_index, accepted_at=accepted)
         if include_ifrs and metadata["foreign_forms"]:
-            include_foreign_us_annual(cik, facts, filings, as_of, rows, statement_index)
-            rows.extend(extract_ifrs(cik, facts, filings, years, as_of))
+            include_foreign_us_annual(cik, facts, filings, as_of, rows, statement_index, accepted_at=accepted)
+            rows.extend(extract_ifrs(cik, facts, filings, years, as_of, accepted_at=accepted))
         add_issuer_history(rows, sub, controls, as_of)
-        verify_sources(cik, rows, facts, filings, as_of, statement_index=statement_index)
+        verify_sources(cik, rows, facts, filings, as_of, statement_index=statement_index, accepted_at=accepted)
         # The same Company Facts can lead to a different selection when a
         # primary statement is available. Include that evidence for this CIK.
         presentation = {a: statement_index[a] for a, _, _, day in filings
                         if statement_index and day <= as_of and a in statement_index}
-        evidence = [facts, sorted(filings), sorted(controls), sub.get("formerNames", []), presentation]
+        evidence = [facts, sorted(filings), sorted(controls), sub.get("formerNames", []), presentation, accepted]
         digest = hashlib.sha256(json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         for row in rows:
             row.update(metadata)

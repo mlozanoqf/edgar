@@ -29,6 +29,16 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def file_stamp(folder, info):
+    """Detect local changes during the remote refresh TTL, without rehashing on each click."""
+    names = list(FILES)
+    for key, name in (("presentation", INDEX_FILE), ("search_sha256", SEARCH_FILE), ("cofilers", JOINT_FILE)):
+        if info.get(key):
+            names.append(name)
+    stats = [(folder / name).stat() for name in names]
+    return info["version"], tuple((s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns) for s in stats)
+
+
 def validate(folder, info):
     accounts = ACCOUNTS if info.get("sector_policy") else ORIGINAL_ACCOUNTS
     expected = info["issuers"] * (info["last_year"] - info["first_year"] + 1) * len(PERIODS) * len(accounts)
@@ -82,7 +92,7 @@ def audit_verified(folder, info):
     """Release gate on serialized data. Counts include H1 and 9M and both taxonomies."""
     if not info.get("verification_policy"):
         return
-    actual = [0] * 9
+    actual = [0] * 10
     with duckdb.connect(config={"threads": 2, "memory_limit": "512MB"}) as db:
         for name in ("annual", "ifrs"):
             values = db.execute("""
@@ -94,11 +104,15 @@ def audit_verified(folder, info):
                        count(balance_layout) FILTER (WHERE value IS NOT NULL),
                        count(original_ytd_value) FILTER (WHERE value IS NOT NULL),
                        count(*) FILTER (WHERE value IS NOT NULL AND contains(balance_layout, '"stock_classes"')),
+                       count(*) FILTER (WHERE status IN ('calculado_q4','calculado_acumulados')
+                           AND value_evidence LIKE 'Acumulados sin cambios entre original y enmienda.%'),
                        count(*) FILTER (WHERE
                          (value IS NULL) <> (source_check IS NULL) OR
                          (value IS NOT NULL AND (
                            source_check IS DISTINCT FROM CASE WHEN status IN ('observado','observado_ifrs')
                                THEN ? ELSE ? END
+                           OR (form LIKE '%/A' AND status IN ('calculado_q4','calculado_acumulados')
+                               AND (value_evidence IS NULL OR NOT contains(value_evidence, accession)))
                            OR (comparative_value IS NOT NULL AND (comparative_filed IS NULL OR
                                comparative_filed <= filed OR comparative_filed > as_of OR comparative_url IS NULL
                                OR comparative_accession IS NULL OR comparative_accession=accession
@@ -120,7 +134,7 @@ def audit_verified(folder, info):
                 raise ValueError(f"Faltan controles de origen o de importes en {name}.")
             actual = [a+b for a, b in zip(actual, values)]
     keys = ("amounts", "direct", "calculated", "later_differences", "repeated_annual",
-            "presentation_inputs", "balance_presentations", "revised_inputs", "stock_class_controls")
+            "presentation_inputs", "balance_presentations", "revised_inputs", "stock_class_controls", "amended_residuals")
     if actual != [info["verified"].get(key, 0) for key in keys]:
         raise ValueError("El archivo no conserva todos los importes cotejados.")
 
@@ -138,6 +152,10 @@ def audit_statements(folder):
                     (unit IS DISTINCT FROM 'USD' OR (tag IS NULL AND status <> 'calculado_balance' AND account <> 'bank_income') OR accession IS NULL OR "end" IS NULL
                      OR filed IS NULL OR filed > as_of OR "end" > filed))
                 OR (form IN ('20-F','40-F','20-F/A','40-F/A') AND period <> 'FY')
+                OR (form LIKE '10-Q%' AND value IS NOT NULL AND
+                    (reported_fp IS NULL OR
+                        (reported_fp <> CASE period WHEN 'H1' THEN 'Q2' WHEN '9M' THEN 'Q3' ELSE period END
+                         AND period_evidence IS NULL)))
                 OR (form LIKE '10-Q%' AND reported_fp = 'FY' AND
                     (period_evidence IS NULL OR (form = '10-Q' AND period <> 'Q1')
                      OR period NOT IN ('Q1', 'Q2', 'Q3', 'H1', '9M')))
@@ -165,6 +183,7 @@ def audit_ifrs(folder):
                 SELECT cik, fiscal_year FROM international GROUP BY cik, fiscal_year
                 HAVING count(*) <> ? OR count(DISTINCT account) <> ?
                     OR count(DISTINCT unit) > 1 OR count(DISTINCT accession) > 1
+                    OR count(DISTINCT "end") > 1 OR count(DISTINCT "start") > 1
                     OR bool_or(period <> 'FY' OR taxonomy IS DISTINCT FROM 'ifrs-full'
                         OR (value IS NOT NULL) <> (status IN ('observado_ifrs','calculado_balance'))
                         OR (value IS NOT NULL AND (
