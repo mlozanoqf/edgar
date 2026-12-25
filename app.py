@@ -77,6 +77,17 @@ def toggle_catalog():
     st.session_state["whole_catalog"] = not st.session_state.get("whole_catalog", False)
 
 
+def issuer_label(row, requested, notes=None):
+    # The SEC groups several securities under a single CIK. Alphabetical
+    # ordering does not establish which security the user requested.
+    symbols = row.ticker.split(" / ")
+    primary = symbols[0] if len(symbols) == 1 else next((s for s in requested if s in symbols), "")
+    parts = [primary, row.company]
+    if notes is not None:
+        parts.extend((notes.get(row.cik), " / ".join(s for s in symbols if s != primary)))
+    return " · ".join(x for x in parts if x)
+
+
 def pick_issuers(issuers, mode, default_sample, notes, eligible=None):
     industry = mode == "Industria SIC"
     if industry:
@@ -111,10 +122,8 @@ def pick_issuers(issuers, mode, default_sample, notes, eligible=None):
                 st.markdown(f"**{ok.sum():,} con datos**", width="content")
                 st.button("Solo con datos" if whole else "Ver todas", type="tertiary", on_click=toggle_catalog)
         choices = choices.sort_values("cik", key=lambda s: ~s.isin(eligible), kind="stable")
-    names = {}
-    for row in choices.itertuples():
-        primary, _, aliases = row.ticker.partition(" / ")
-        names[row.cik] = " · ".join(x for x in (primary, row.company, notes.get(row.cik), aliases) if x)
+    requested = () if industry else (ticker,)
+    names = {row.cik: issuer_label(row, requested, notes) for row in choices.itertuples()}
     ciks = st.multiselect("Limitar a empresas" if industry else "Empresas", list(names),
                           format_func=names.get, default=[c for c in defaults if c in names], key=key,
                           label_visibility="collapsed" if eligible is not None and not industry else "visible",
@@ -122,7 +131,7 @@ def pick_issuers(issuers, mode, default_sample, notes, eligible=None):
     if industry:
         return issuers[issuers.cik.isin(ciks)] if ciks else issuers
     with st.expander("Pegar una lista de tickers"):
-        raw = st.text_area("Separados por espacios, comas o líneas", placeholder="NVDA, JPM, WMT")
+        raw = st.text_area("Separados por espacios, comas o líneas", placeholder="NVDA, JPM, WMT", key="pasted_tickers")
         ticker_map = {t: r.cik for r in issuers.itertuples() for t in r.ticker.split(" / ")}
         symbols = set(re.findall(r"[^,;\s]+", raw.upper()))
         unknown = sorted(symbols - ticker_map.keys())
@@ -530,8 +539,13 @@ def render_explorer():
     ciks = tuple(selected.cik)
     total = len(years) * len(periods) * len(ciks)
     span = str(years[0]) if len(years) == 1 else f"{years[0]}–{years[-1]}"
-    issuers_caption = (f"{selected.ticker.iloc[0].split(' / ')[0]} · {selected.company.iloc[0]}"
-                       if len(ciks) == 1 else f"{len(ciks):,} empresas")
+    issuers_caption = f"{len(ciks):,} empresas"
+    if len(ciks) == 1:
+        requested = ()
+        if mode == "Empresa":
+            requested = re.findall(r"[^,;\s]+", st.session_state.get("pasted_tickers", "").upper())
+            requested = requested or (st.query_params.get("ticker", "").upper(),)
+        issuers_caption = issuer_label(selected.iloc[0], requested)
     source = "API de la SEC" if use_live else "Carga mensual SEC"
     basis = "Anual" if periods == ("FY",) else "Trimestres individuales"
     if use_live:

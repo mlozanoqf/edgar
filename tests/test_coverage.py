@@ -32,6 +32,22 @@ def query(symbol):
 
 
 class CoverageTests(unittest.TestCase):
+    def test_multiple_symbols_share_one_issuer_but_keep_the_requested_label(self):
+        with installed() as (folder, _):
+            issuers = pd.read_parquet(folder / "issuers.parquet")
+            issuers.loc[issuers.ticker.eq("AAPL"), "ticker"] = "AAA / AAPL / AAPL-P"
+            issuers.to_parquet(folder / "issuers.parquet", index=False)
+            with patch.object(financial_query, "csv_for", wraps=financial_query.csv_for) as download:
+                app = query("AAPL")
+                self.assertFalse(app.exception)
+                self.assertTrue(any(c.value.startswith("AAPL · ") for c in app.caption))
+                self.assertTrue(app.multiselect[0].options[0].startswith("AAPL · "))
+                app.text_area[0].input("AAPL-P, AAPL").run()
+                self.assertTrue(any(c.value.startswith("AAPL-P · ") for c in app.caption))
+                data = download.call_args.args[0]
+                self.assertEqual(data.ticker.unique().tolist(), ["AAA / AAPL / AAPL-P"])
+                self.assertFalse(data.duplicated(["cik", "account", "fiscal_year", "period"]).any())
+
     def test_tags_depend_on_fiscal_interval_and_do_not_drop_empty_issuers(self):
         with installed() as (folder, info):
             index = coverage_index(folder)
