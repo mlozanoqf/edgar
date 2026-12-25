@@ -102,7 +102,7 @@ def audit_verified(folder, info):
     """Release gate on serialized data. Counts include H1 and 9M and both taxonomies."""
     if not info.get("verification_policy"):
         return
-    actual = [0] * 10
+    actual = [0] * 11
     with duckdb.connect(config={"threads": 2, "memory_limit": "512MB"}) as db:
         if info["verification_policy"] >= 2:
             proof = db.execute("""
@@ -125,7 +125,12 @@ def audit_verified(folder, info):
                        count(*) FILTER (WHERE value IS NOT NULL AND contains(balance_layout, '"stock_classes"')),
                        count(*) FILTER (WHERE status IN ('calculado_q4','calculado_acumulados')
                            AND value_evidence LIKE 'Acumulados sin cambios entre original y enmienda.%'),
+                       count(*) FILTER (WHERE status='escala_acumulados_incompatible'),
                        count(*) FILTER (WHERE
+                         (status='escala_acumulados_incompatible' AND (
+                           value IS NOT NULL OR period NOT IN ('Q2','Q3','Q4') OR
+                           cumulative_value IS NULL OR ytd_value IS NULL OR ytd_accession IS NULL OR
+                           value_evidence IS NULL OR NOT starts_with(value_evidence, 'Cálculo descartado.'))) OR
                          (value IS NULL) <> (source_check IS NULL) OR
                          (value IS NOT NULL AND (
                            source_check IS DISTINCT FROM CASE WHEN status IN ('observado','observado_ifrs')
@@ -153,7 +158,8 @@ def audit_verified(folder, info):
                 raise ValueError(f"Faltan controles de origen o de importes en {name}.")
             actual = [a+b for a, b in zip(actual, values)]
     keys = ("amounts", "direct", "calculated", "later_differences", "repeated_annual",
-            "presentation_inputs", "balance_presentations", "revised_inputs", "stock_class_controls", "amended_residuals")
+            "presentation_inputs", "balance_presentations", "revised_inputs", "stock_class_controls", "amended_residuals",
+            "withheld_scale")
     if actual != [info["verified"].get(key, 0) for key in keys]:
         raise ValueError("El archivo no conserva todos los importes cotejados.")
 

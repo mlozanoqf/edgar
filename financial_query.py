@@ -45,6 +45,7 @@ REASONS = {
     "ingreso_t4_no_verificado": "El acumulado de nueve meses supera los ingresos anuales. T4 sin verificar",
     "sin_base_q4_compatible": "Falta un acumulado compatible de nueve meses",
     "acumulado_previo_ambiguo": "El informe presenta un acumulado anterior incompatible o ambiguo",
+    "escala_acumulados_incompatible": "Escala dudosa en un acumulado. Trimestre sin calcular",
     "acumulado_enmendado_sin_confirmar": "No se confirmó el mismo acumulado en el original y sus enmiendas",
     "sin_formulario_compatible": "El índice de la SEC no contiene un 10-K, 10-Q, 20-F o 40-F compatible al corte",
     "sin_importes_verificados": "Hay informes en la SEC, pero no se verificaron importes para las cuentas y periodos cubiertos",
@@ -178,12 +179,20 @@ def display_value(value, scale):
     return text.rstrip("0").rstrip(".") if "." in text else text
 
 
+def scale_warnings(frame):
+    if "revision" not in frame:
+        return pd.Series(False, index=frame.index)
+    return frame.value.notna() & frame.revision.astype("string").str.contains(
+        "diferencia de escala", regex=False, na=False)
+
+
 def table_for(frame, accounts, scale):
     display = frame[["ticker", "account"]].copy()
     display["Periodo"] = period_label(frame)
     display["Importe"] = frame.value.map(lambda v: display_value(v, scale))
     calculated = frame.status.isin(CALCULATED)
     display.loc[calculated, "Importe"] += " *"
+    display.loc[scale_warnings(frame), "Importe"] += " ⚠"
     wide = display.pivot(index=["ticker", "Periodo"], columns="account", values="Importe")
     wide = wide.reindex(columns=accounts).rename(columns={a: ACCOUNTS[a][0] for a in accounts})
     result = wide.reset_index().rename(columns={"ticker": "Empresa"})
@@ -429,7 +438,8 @@ def export_periods(frame, periods, checks):
             ("reported_value", "El dato de T4 repite el importe anual."),
         ):
             if field in data:
-                discarded = data.value.isna() & data[field].notna()
+                discarded = (data.value.isna() & data[field].notna()
+                             & data.status.ne("escala_acumulados_incompatible"))
                 data.loc[discarded, "value_evidence"] = note + " Cálculo descartado."
     if "ytd_accession" in data and "form" in frame:
         # Resolve the actual form of the prior amount, including amendments
@@ -639,6 +649,7 @@ def ifrs_table(data):
         raise ValueError("No se pueden combinar monedas de un mismo ejercicio.")
     display = data.assign(importe=data.value.map(lambda v: display_value(v, "Millones")))
     display.loc[display.status.isin(CALCULATED), "importe"] += " *"
+    display.loc[scale_warnings(data), "importe"] += " ⚠"
     wide = display.pivot(index=index, columns="account", values="importe")
     wide = wide.reindex(columns=IFRS_ACCOUNTS)
     wide.insert(0, "Moneda", groups.unit.first().fillna("—"))

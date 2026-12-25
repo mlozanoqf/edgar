@@ -17,7 +17,7 @@ from coverage_audit import audit_intervals
 from financial_query import (annotate, export_periods, reconciliations, csv_for, ifrs_export,
                              ifrs_table, quality_summary, table_for)
 from ifrs_data import extract_ifrs
-from snapshot_release import audit_statements
+from snapshot_release import audit_statements, audit_verified
 from source_checks import DERIVED, DIRECT, verify_sources
 from statement_evidence import (INDEX_FILE, Line, archive_keys, prepare_index,
                                 quarter_id, read_index, rounded_end, statement_lines)
@@ -845,6 +845,112 @@ class Cases(unittest.TestCase):
         self.assertIn("acumulado usado", export.at["Q4", "revision"])
         self.assertIn("Cambio de etiqueta", export.at["Q1", "revision"])
         self.assertEqual(export.at["Q3", "estado_dato"], "Faltante")
+
+    def test_only_the_verified_scale_can_supply_a_residual_with_competing_revenue_tags(self):
+        self.add(self.three, "Revenues", 73, YEAR)
+        self.add(self.three, NET, 73, YEAR)
+        self.add(self.year, "Revenues", 103, YEAR)
+        self.add(self.year, NET, 103000, YEAR)
+        line = self.line(self.year, "Revenues", 103)
+        index = {line.accession: {"4": line}}
+        accounts = ["revenue", "contract_revenue", "revenues_total"]
+        rows = self.rows(accounts, PERIODS, index)
+        counts = self.verify(rows, index)
+        self.assertEqual(counts["withheld_scale"], 1)
+        frame = pd.DataFrame(rows).assign(ticker="TEST")
+        q = export_periods(frame, QUARTERS, reconciliations(frame))
+        q4 = q[q.period == "Q4"].set_index("account")
+        self.assertEqual(q4.at["revenue", "value"], "30")
+        self.assertEqual(q4.at["revenues_total", "value"], "30")
+        bad = q4.loc["contract_revenue"]
+        self.assertTrue(pd.isna(bad.value))
+        self.assertEqual(bad.estado_dato, "Faltante")
+        self.assertEqual(bad.status, "escala_acumulados_incompatible")
+        self.assertEqual((bad.cumulative_value, bad.ytd_value), ("103000", "73"))
+        self.assertIn(self.year["accn"], bad.value_evidence)
+        single, = self.rows(["contract_revenue"], ["Q4"], index)
+        self.assertEqual(single["status"], bad.status)
+        self.assertEqual(self.verify([single], index)["withheld_scale"], 1)
+        original, = self.rows(["contract_revenue"], ["FY"], index)
+        self.verify([original], index)
+        self.assertIn("escala", original["quality_flag"])
+        self.assertEqual(original["value"], "103000")
+        # Even correct arithmetic must be rejected if the original inputs have incompatible scales.
+        single.update(status="calculado_q4", value="102927", tag=NET, unit="USD", value_evidence=None)
+        with self.assertRaisesRegex(ValueError, "respaldo"):
+            self.verify([single], index)
+
+    def test_no_scale_inference_from_magnitude_or_from_another_currency_or_segment(self):
+        self.add(self.three, "Revenues", 100, YEAR)
+        self.add(self.year, "Revenues", 100000, YEAR)
+        self.add(self.year, NET, 100, YEAR, unit="EUR")
+        self.add(self.year, NET, 100, YEAR, segment="subset")
+        self.add(self.year, NET, 100, "2024-04-01")
+        alternate = self.add(self.year, NET, 101, YEAR)
+        q4, = self.rows(periods=["Q4"])
+        self.assertEqual(q4["value"], "99900")
+        self.verify([q4])
+        alternate["val"] = 100
+        q4, = self.rows(periods=["Q4"])
+        self.assertIsNone(q4["value"])
+        self.assertEqual(q4["status"], "escala_acumulados_incompatible")
+
+    def test_scale_alert_is_visible_without_changing_the_raw_amount_or_the_empty_quarter(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        from build_annual_snapshot import SCHEMA
+
+        self.add(self.three, NET, 8304000, YEAR)
+        self.add(self.three, "Revenues", 8304, YEAR)
+        self.add(self.year, "Revenues", 8316000, YEAR)
+        self.add(self.year, NET, 8316000000, YEAR)
+        rows = self.rows(["revenues_total"])
+        counts = self.verify(rows)
+        self.assertEqual(counts["withheld_scale"], 1)
+        frame = pd.DataFrame(rows).assign(ticker="TEST", company="Example")
+        checks = reconciliations(frame)
+        annual = export_periods(frame, ["FY"], checks)
+        selected = export_periods(frame, QUARTERS, checks)
+        self.assertEqual(table_for(annual, ["revenues_total"], "Millones de USD").iloc[0, -1], "8.316 ⚠")
+        self.assertEqual(table_for(selected, ["revenues_total"], "Millones de USD").iloc[-1, -1], "—")
+        self.assertIn(",8316000,USD,", csv_for(annual).decode("utf-8-sig"))
+        payload = csv_for(selected).decode("utf-8-sig")
+        self.assertNotIn("⚠", payload)
+        self.assertNotIn("8307696", payload)
+        self.assertIn("Escala dudosa", payload)
+        with tempfile.TemporaryDirectory() as path:
+            folder = Path(path)
+            meta = {"verification_policy": 2, "verified": dict(counts)}
+            pq.write_table(pa.Table.from_pylist([], schema=SCHEMA), folder / "ifrs.parquet")
+            pq.write_table(pa.Table.from_pylist(rows, schema=SCHEMA), folder / "annual.parquet")
+            audit_verified(folder, meta)
+            gap = next(r for r in rows if r["period"] == "Q4")
+            gap["value"] = "8307696"
+            pq.write_table(pa.Table.from_pylist(rows, schema=SCHEMA), folder / "annual.parquet")
+            with self.assertRaisesRegex(ValueError, "controles"):
+                audit_verified(folder, meta)
+
+    def test_later_exact_scale_conflict_stops_only_derivation_after_its_filing_date(self):
+        self.add(self.three, "OperatingIncomeLoss", -21, YEAR)
+        self.add(self.year, "OperatingIncomeLoss", -60670, YEAR)
+        later = self.report(2025, "Q3", "2025-09-30", "2025-11-03")
+        later_value = self.add(later, "OperatingIncomeLoss", -21000, YEAR, end=self.three["end"])
+        before, = self.rows(["operating_income"], ["Q4"], cutoff="2025-11-02")
+        self.assertEqual(before["value"], "-60649")
+        self.verify([before], day="2025-11-02")
+        original, after = self.rows(["operating_income"], ["9M", "Q4"], cutoff=later["filed"])
+        self.assertEqual(original["value"], "-21")
+        self.assertIsNone(after["value"])
+        self.assertIn(later["accn"], after["value_evidence"])
+        self.assertEqual(self.verify([original, after], day=later["filed"])["withheld_scale"], 1)
+        self.assertIn("escala", original["quality_flag"])
+        before["as_of"] = later["filed"]
+        with self.assertRaisesRegex(ValueError, "respaldo"):
+            self.verify([before], day=later["filed"])
+        later_value["val"] = -22
+        allowed, = self.rows(["operating_income"], ["Q4"], cutoff=later["filed"])
+        self.assertEqual(allowed["value"], "-60649")
+        self.verify([allowed], day=later["filed"])
 
     def test_scale_warnings_follow_only_the_actual_inputs_to_a_calculated_quarter(self):
         self.add(self.three, "Revenues", 30, YEAR)

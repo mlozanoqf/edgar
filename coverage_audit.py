@@ -796,18 +796,29 @@ def audit_suggestions(folder, first, last):
     return tuple(totals)
 
 
+def export_sample(active, month):
+    """Retain the extremes in each SIC and rotate all active US issuers over twelve months."""
+    if not 1 <= month <= 12:
+        raise ValueError("Mes de publicación inválido.")
+    # The slot depends only on CIK. Listing changes and reordering do not move
+    # another issuer to a later month or lock the sample to the same companies.
+    eligible = active.us_years.gt(0) | active.us_quarters.gt(0)
+    selected = set(active.loc[eligible & (active.cik.astype("int64") % 12 == month - 1), "cik"])
+    # Include both annual and quarterly filers even when they are different
+    # companies. Exercise partial series alongside fully populated ones.
+    for kind in ("us_years", "us_quarters"):
+        candidates = active.loc[active[kind].gt(0)].sort_values([kind, "cik"])
+        for keep in ("first", "last"):
+            selected.update(candidates.drop_duplicates("sic", keep=keep).cik)
+    return selected
+
+
 def audit_exports(folder, info, index, issuers):
     """Run actual CSV preparation for every represented SIC and all annual IFRS filers."""
     year = max(info["first_year"], min(info["last_year"], int(info["as_of"][:4]) - 1))
     firms = issuers.drop(columns="coverage_gap", errors="ignore")
     active = index.loc[index.fiscal_year.eq(year)].merge(firms[["cik", "sic"]], on="cik", validate="one_to_one")
-    # Include both annual and quarterly filers even when they are different
-    # companies. Exercise partial series alongside fully populated ones.
-    selected = set()
-    for kind in ("us_years", "us_quarters"):
-        candidates = active.loc[active[kind].gt(0)].sort_values([kind, "cik"])
-        for keep in ("first", "last"):
-            selected.update(candidates.drop_duplicates("sic", keep=keep).cik)
+    selected = export_sample(active, int(info["as_of"][5:7]))
 
     def prepare(page):
         data = page.merge(firms, on="cik", validate="many_to_one")
@@ -905,6 +916,7 @@ def summary(folder, info, previous=None):
                       f"Trimestres verificados con acumulados sin cambios en enmiendas · {checks.get('amended_residuals', 0):,}",
                       f"Ingresos de T4 confirmados con dos comparativos posteriores · {checks.get('confirmed_revenue_quarters', 0):,}",
                       f"Posibles diferencias de escala entre conceptos de ingresos · {checks.get('scale_alerts', 0):,}",
+                      f"Trimestres sin calcular por conflicto de escala · {checks.get('withheld_scale', 0):,}",
                       f"Comparativos posteriores distintos · {checks.get('later_differences', 0):,} de {checks.get('later_checks', 0):,}"])
         lines.extend(["", "### Resultados US GAAP con todos los periodos y sin cambio de control",
                       "| Acumulado | Comparaciones | Con trimestres por resta | Diferencias conservadas |",

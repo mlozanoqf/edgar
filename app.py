@@ -24,7 +24,7 @@ from source_checks import VERIFICATION_POLICY
 from statement_evidence import INDEX_FILE, INDEX_POLICY, read_index
 from financial_query import (
     KEYS, suggested_accounts, account_coverage, apply_policy, csv_for, ifrs_export, ifrs_table, live_coverage, period_label, reconciliations,
-    export_periods, quality_summary, status_label, table_for, validate_grid, zipped_csv,
+    export_periods, quality_summary, scale_warnings, status_label, table_for, validate_grid, zipped_csv,
 )
 
 cached_json = st.cache_data(ttl=3600, max_entries=20, show_spinner=False)(get_json)
@@ -342,7 +342,9 @@ def show_results(frame, accounts, periods, years, full_export=None):
         changes_by_cik = dates.groupby("cik").size().gt(1)
         if changes_by_cik.any() or annual.control.eq("Cambio de control").any():
             st.warning("Hay cambios de control en este historial. Revisa el nombre al cierre de cada periodo.")
-    if data.revision.notna().any():
+    if scale_warnings(data).any():
+        st.caption("⚠ Posible diferencia de escala. Revisa los importes señalados en Fuentes o en «revision» del CSV.")
+    elif data.revision.notna().any():
         st.caption("Consulta el motivo de cada alerta en Fuentes o en la columna «revision» del CSV.")
     mode = st.segmented_control("Revisar", ["Tabla", "Faltantes", "Conciliación", "Fuentes"], default="Tabla",
                                 label_visibility="collapsed", key="review")
@@ -470,7 +472,9 @@ def show_ifrs(data, years):
     st.markdown("**Balance y resultados anuales · IFRS**")
     st.caption(f"{quality_summary(export)} · Millones en pantalla, unidades en el CSV" +
                (r" · \* Importe calculado" if calculated.any() else ""))
-    if export.revision.notna().any():
+    if scale_warnings(export).any():
+        st.caption("⚠ Posible diferencia de escala. Revisa los importes señalados en «revision» del CSV.")
+    elif export.revision.notna().any():
         st.caption("Consulta el motivo de cada alerta en Fuentes y faltantes IFRS o en la columna «revision» del CSV.")
     st.download_button(f"Descargar CSV anual IFRS · {label}", export.to_csv(index=False).encode("utf-8-sig"),
                        f"edgar_ifrs_anual_{years[0]}_{years[-1]}.csv", mime="text/csv",

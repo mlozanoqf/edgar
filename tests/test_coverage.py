@@ -13,7 +13,7 @@ import financial_query
 from annual_sources import current_snapshot
 from build_annual_snapshot import coverage_gap
 from coverage_audit import (audit_exports, audit_suggestions, audit_unchanged_issuers, availability_notes,
-                            by_issuer, coverage_index, live_index, other_periods, summary)
+                            by_issuer, coverage_index, export_sample, live_index, other_periods, summary)
 from tests.test_ifrs import CIK, make_snapshot
 from snapshot_release import digest
 
@@ -92,6 +92,25 @@ class CoverageTests(unittest.TestCase):
                 app.run()
                 self.assertFalse(app.exception)
                 self.assertTrue(app.get("download_button"))
+
+    def test_monthly_download_sample_reaches_every_active_cik_without_losing_industry_extremes(self):
+        firms = pd.DataFrame([
+            (f"{i:010}", "6021" if i <= 24 else "3674", i % 2, i % 4 + 1)
+            for i in range(1, 49)
+        ] + [("0000000049", "3674", 1, 0), ("0000000050", "3674", 0, 0)],
+            columns=["cik", "sic", "us_years", "us_quarters"])
+        covered = set()
+        for month in range(1, 13):
+            selected = export_sample(firms, month)
+            self.assertEqual(selected, export_sample(firms.iloc[::-1], month))
+            self.assertLess(len(selected), len(firms) // 2)
+            for _, group in firms.groupby("sic"):
+                for kind in ("us_years", "us_quarters"):
+                    available = group[group[kind].gt(0)][kind]
+                    actual = group[group.cik.isin(selected) & group[kind].gt(0)][kind]
+                    self.assertEqual((actual.min(), actual.max()), (available.min(), available.max()))
+            covered.update(selected)
+        self.assertEqual(covered, set(firms.cik.iloc[:-1]))
 
     def test_release_round_trips_both_downloads_and_rejects_silent_csv_changes(self):
         with installed() as (folder, info):

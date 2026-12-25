@@ -1201,6 +1201,76 @@ def check_repeated_annual(row, current, previous, first):
                value_evidence="El dato de T4 repite el importe anual. Se usó el anual menos nueve meses.")
 
 
+def check_quarter_scales(rows, facts, filings, calendar, as_of):
+    """Don't subtract cumulative amounts across a documented scale conflict.
+
+    Inspect the inputs even for a standalone quarter request. A matching
+    statement identifies the scale of the headline, not the scale of any
+    other revenue concept. A later comparative is a veto only, never a
+    replacement for the filed amount.
+    """
+    targets = defaultdict(list)
+    reports = {r.accession: r for r in calendar.values()}
+    for row in rows:
+        if row["status"] not in ("calculado_q4", "calculado_acumulados"):
+            continue
+        for prefix, field in (("", "cumulative_value"), ("ytd_", "ytd_value")):
+            acc, end = row[prefix + "accession"], row[prefix + "end"]
+            report = reports[acc]
+            start = row["ytd_start"]
+            if row["account"] == "bank_income":
+                inputs = json.loads(row[prefix + "component_inputs"])
+            else:
+                inputs = {row[prefix + "tag"] or row["tag"]: row[field]}
+            for tag, amount in inputs.items():
+                key = (tag, start, end)
+                targets[key].append((row, report, Decimal(amount)))
+    if not targets:
+        return
+
+    eligible = {(a, f, day): end for a, f, end, day in filings
+                if f in ("10-K", "10-Q") and end <= day <= as_of}
+    later = defaultdict(lambda: defaultdict(set))
+    concepts = facts["facts"].get("us-gaap", {})
+    for tag in {key[0] for key in targets}:
+        for item in concepts.get(tag, {}).get("units", {}).get("USD", ()):
+            start, end = item.get("start"), item.get("end")
+            if (tag, start, end) not in targets:
+                continue
+            acc, form, day = item.get("accn"), item.get("form"), item.get("filed")
+            if (end < eligible.get((acc, form, day), "") and item.get("val") is not None
+                    and not item.get("segment") and not item.get("scenario")):
+                later[tag, start, end, form][day, acc].add(Decimal(str(item["val"])))
+
+    def discard(row, detail):
+        row.update(dict.fromkeys(CONFIRMATION_FIELDS))
+        row.update(status="escala_acumulados_incompatible", value=None, tag=None, unit=None,
+                   quality_flag=None, value_evidence=f"Cálculo descartado. {detail}")
+
+    for (tag, start, end), uses in targets.items():
+        for row, report, amount in uses:
+            if row["value"] is None:
+                continue
+            candidates = later.get((tag, start, end, report.form.split("/")[0]))
+            if candidates:
+                day, acc = max(candidates)
+                amounts = candidates[day, acc]
+                if (day > report.filed and len(amounts) == 1 and sum(d == day for d, _ in candidates) == 1
+                        and different_scale(amount, next(iter(amounts)))):
+                    discard(row, f"Escala de {tag} al {end} distinta en {report.accession} y {acc}.")
+                    continue
+            if tag not in REVENUE_BASES or report.end != end:
+                continue
+            line = report.headlines.get(start)
+            if line and Decimal(line.amount) == amount:
+                continue
+            for other, unit, since, value in report.entries.get("revenue", ()):
+                if (other != tag and unit == "USD" and since == start
+                        and different_scale(amount, Decimal(str(value)))):
+                    discard(row, f"Escalas de {tag} y {other} incompatibles en {report.accession}.")
+                    break
+
+
 def extract_statements(cik, facts, filings, years, accounts, as_of, periods=PERIODS, *,
                        statement_index=None, accepted_at=None):
     if not facts.get("cik"):
@@ -1267,6 +1337,7 @@ def extract_statements(cik, facts, filings, years, accounts, as_of, periods=PERI
                                 derive_quarter(row, report, previous, first, calendar=calendar, facts=facts,
                                                filings=filings)
                 rows.append(row)
+    check_quarter_scales(rows, facts, filings, calendar, as_of)
     return rows
 
 

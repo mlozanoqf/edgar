@@ -179,6 +179,29 @@ def verify_sources(cik, rows, facts, filings, as_of, *, statement_index=None, ac
                 warn(row, "Posible diferencia de escala en el comparativo posterior")
             counts["later_differences"] += 1
 
+    def verify_scale(concept, value, context, window):
+        """Recheck a subtraction against raw facts without the extractor's calendar."""
+        acc, form, filed, start, end = context
+        amount = Decimal(value)
+        later = inputs(concept)[1].get((form.split("/")[0], start, end))
+        if later:
+            day, other_acc = max(later)
+            amounts = later[day, other_acc]
+            if day > filed and len(amounts) == 1 and sum(d == day for d, _ in later) == 1:
+                require(not different_scale(amount, next(iter(amounts))))
+        if concept not in REVENUE_BASES or context[:3] not in reports or reports[context[:3]] != end:
+            return
+        for other in REVENUE_BASES:
+            if other == concept:
+                continue
+            candidates = inputs(other)[0].get(context, ())
+            if any(different_scale(amount, v) for v in candidates) and declared_focus[tax, unit, other, context]:
+                line = (statement_index or {}).get(acc, {}).get(INTERVALS[window])
+                require(line and line.cik == code and line.accession == acc and line.form == form
+                        and line.filed == filed and line.period == rounded_end(end)
+                        and line.quarters == INTERVALS[window] and line.archive == quarter_id(filed)
+                        and Decimal(line.amount) == amount and amount in inputs(line.tag)[0].get(context, ()))
+
     def verify_amendment(acc, form, filed, close):
         candidates = same_day[form[:-2], close, filed]
         originals = {other for other in candidates if (other, form[:-2], filed) in reports}
@@ -269,6 +292,10 @@ def verify_sources(cik, rows, facts, filings, as_of, *, statement_index=None, ac
         status, account = row["status"], row["account"]
         if row["value"] is None:
             require(status not in DIRECT_STATUSES and status not in CALCULATED and not row.get("confirmation_tag"))
+            if status == "escala_acumulados_incompatible":
+                require(row["value_evidence"] and row["cumulative_value"] is not None
+                        and row["ytd_value"] is not None and row["ytd_accession"])
+                counts["withheld_scale"] += 1
             continue
         confirmation = any(row.get(k) is not None for k in CONFIRMATION_FIELDS)
         if confirmation:
@@ -391,6 +418,13 @@ def verify_sources(cik, rows, facts, filings, as_of, *, statement_index=None, ac
             current_window, previous_window = windows[period]
             statement("", cumulative, current_window, total)
             statement("prior_", previous, previous_window, original)
+            upper = json.loads(row["component_inputs"]) if account == "bank_income" else {tag: total}
+            lower = (json.loads(row["ytd_component_inputs"]) if account == "bank_income"
+                     else {row.get("ytd_tag") or tag: ytd})
+            for concept, value in upper.items():
+                verify_scale(concept, value, cumulative, current_window)
+            for concept, value in lower.items():
+                verify_scale(concept, value, restated_context if recast else previous, previous_window)
 
         if tag:
             comparative(tag)
