@@ -11,7 +11,7 @@ import duckdb
 import pyarrow.parquet as pq
 import requests
 
-from annual_data import ACCOUNTS, BALANCE_FIELDS, BALANCE_FIELDS_V1, BASE_FIELDS, CATALOG_VERSION, FIELDS, PERIODS
+from annual_data import ORIGINAL_ACCOUNTS, PRE_SECTOR_FIELDS, ACCOUNTS, BALANCE_FIELDS, BALANCE_FIELDS_V1, BASE_FIELDS, CATALOG_VERSION, FIELDS, PERIODS
 from annual_sources import current_snapshot
 from ifrs_data import IFRS_ACCOUNTS
 
@@ -26,7 +26,8 @@ def digest(path):
 
 
 def validate(folder, info):
-    expected = info["issuers"] * (info["last_year"] - info["first_year"] + 1) * len(PERIODS) * len(ACCOUNTS)
+    accounts = ACCOUNTS if info.get("sector_policy") else ORIGINAL_ACCOUNTS
+    expected = info["issuers"] * (info["last_year"] - info["first_year"] + 1) * len(PERIODS) * len(accounts)
     if (not info["observed"] or expected != info["expected"] or
             sum(info["statuses"].values()) != expected or tuple(info["periods"]) != PERIODS):
         raise ValueError("El manifiesto no corresponde a la cobertura del catálogo.")
@@ -34,7 +35,7 @@ def validate(folder, info):
     if not columns_needed:
         raise ValueError("Versión de controles de balance desconocida.")
     if info.get("history_policy"):
-        columns_needed = FIELDS
+        columns_needed = FIELDS if info.get("sector_policy") else PRE_SECTOR_FIELDS
     for file, rows, columns in [
         ("issuers.parquet", info["issuers"], ("cik", "company", "ticker", "sic", "sicDescription",
                                              "first_sec_filing", "foreign_forms")),
@@ -52,9 +53,9 @@ def audit_statements(folder):
         db.read_parquet(str(folder / "annual.parquet")).create_view("statements")
         errors = db.execute("""
             SELECT count(*) FROM statements WHERE
-                (value IS NOT NULL) <> (status IN ('observado', 'calculado_q4', 'calculado_balance'))
+                (value IS NOT NULL) <> (status IN ('observado', 'calculado_q4', 'calculado_balance', 'calculado_componentes', 'calculado_acumulados'))
                 OR (value IS NOT NULL AND
-                    (unit IS DISTINCT FROM 'USD' OR (tag IS NULL AND status <> 'calculado_balance') OR accession IS NULL OR "end" IS NULL
+                    (unit IS DISTINCT FROM 'USD' OR (tag IS NULL AND status <> 'calculado_balance' AND account <> 'bank_income') OR accession IS NULL OR "end" IS NULL
                      OR filed IS NULL OR filed > as_of OR "end" > filed))
                 OR (form IN ('20-F','40-F','20-F/A','40-F/A') AND period <> 'FY')
                 OR (form LIKE '10-Q%' AND reported_fp = 'FY' AND

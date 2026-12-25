@@ -15,6 +15,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import requests
 
+from sector_data import SECTOR_ACCOUNTS
 from ifrs_data import IFRS_FORMS, extract_ifrs, include_foreign_us_annual
 from annual_data import ACCOUNTS, BASIC, FORMS, CATALOG_VERSION, FIELDS, PERIODS, extract_statements, missing_rows
 from annual_sources import add_issuer_history, DEFAULT_ROOT, TICKERS, foreign_history, get_json, history, issuer_catalog, issuer_history, valid_contact
@@ -56,12 +57,13 @@ def coverage_gap(rows, extra, filings, as_of):
     return "sin_importes_verificados"
 
 
-def check_direct_gaps(rows, facts):
+def check_direct_gaps(rows, facts, counts=None):
     """Look up basic gaps in unprocessed Company Facts, independent of the tag index."""
     from decimal import Decimal
 
     direct = {k: ACCOUNTS[k][2][0] for k in BASIC}
     direct["revenue"] = "Revenues"
+    direct.update({k: tags[0] for k, (_, _, tags) in SECTOR_ACCOUNTS.items() if len(tags) == 1})
     checks = {}
     for row in rows:
         if (row["account"] not in direct or row["value"] is not None or not row["accession"]
@@ -83,6 +85,8 @@ def check_direct_gaps(rows, facts):
         for key, values in expected.items():
             if len(values) == 1:
                 raise ValueError(f"Falta un dato básico disponible en Company Facts · {tag}, informe {key[0]}, cierre {key[-1]}.")
+    if counts is not None:
+        counts["additional"] += sum(len(checks.get(direct[k], ())) for k in SECTOR_ACCOUNTS if k in direct)
     return sum(map(len, checks.values()))
 
 
@@ -100,6 +104,7 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of):
         metadata, batch, international = [], [], []
         ifrs_count = 0
         gaps_checked = 0
+        gap_counts = Counter()
         statuses = Counter()
         with (zipfile.ZipFile(facts_path) as facts_zip, zipfile.ZipFile(subs_path) as subs_zip,
               pq.ParquetWriter(stage / "ifrs.parquet", SCHEMA, compression="zstd") as foreign_writer,
@@ -137,7 +142,7 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of):
                             international.clear()
                     add_issuer_history(rows, sub, controls, as_of)
                     if facts.get("cik") and int(facts["cik"]) == cik:
-                        gaps_checked += check_direct_gaps(rows, facts)
+                        gaps_checked += check_direct_gaps(rows, facts, gap_counts)
                 metadata[-1]["coverage_gap"] = coverage_gap(rows, extra, filings, as_of)
                 statuses.update(row["status"] for row in rows)
                 if i % 1000 == 0:
@@ -155,8 +160,9 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of):
         issuer_catalog(tickers, pd.DataFrame(metadata)).to_parquet(stage / "issuers.parquet", index=False)
         manifest = {
             "version": version, "catalog_version": CATALOG_VERSION, "as_of": as_of,
-            "fiscal_policy": 4, "balance_policy": 2, "history_policy": 1,
-            "checked_basic_gaps": gaps_checked, "built_at": datetime.now(timezone.utc).isoformat(), "first_year": first, "last_year": last,
+            "sector_policy": 1, "fiscal_policy": 4, "balance_policy": 2, "history_policy": 1,
+            "checked_basic_gaps": gaps_checked - gap_counts["additional"],
+            "checked_sector_gaps": gap_counts["additional"], "built_at": datetime.now(timezone.utc).isoformat(), "first_year": first, "last_year": last,
             "periods": PERIODS, "issuers": len(ciks), "observed": statuses["observado"], "statuses": dict(statuses),
             "ifrs_rows": ifrs_count, "expected": len(ciks) * len(years) * len(ACCOUNTS) * len(PERIODS),
             "sources_sha256": {k: content_hash(p) for k, p in

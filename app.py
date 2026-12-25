@@ -11,6 +11,7 @@ import streamlit as st
 from streamlit.errors import StreamlitSecretNotFoundError
 
 from annual_data import ACCOUNTS, BALANCE_FIELDS, BASIC, CALCULATED, CATALOG_VERSION, FIELDS, PERIODS, QUARTERS, REVENUE_BASES
+from sector_data import COMPONENT_FIELDS
 from annual_sources import (
     DEFAULT_ROOT, current_snapshot, get_json, live_catalog, live_rows,
     snapshot_coverage, snapshot_ifrs, snapshot_pages, snapshot_rows, valid_contact,
@@ -18,7 +19,7 @@ from annual_sources import (
 from coverage_audit import availability_notes, by_issuer, coverage_index, has_coverage, live_index, other_periods
 from snapshot_release import refresh
 from financial_query import (
-    KEYS, account_coverage, apply_policy, csv_for, ifrs_export, ifrs_table, live_coverage, period_label, reconciliations,
+    KEYS, suggested_accounts, account_coverage, apply_policy, csv_for, ifrs_export, ifrs_table, live_coverage, period_label, reconciliations,
     export_periods, status_label, table_for, zipped_csv,
 )
 
@@ -170,6 +171,10 @@ def read_live(selected, years, contact, cutoff):
     return result[1] if result and result[0] == signature else None
 
 
+def restore_selection():
+    st.session_state["manual_accounts"] = False
+
+
 def select_accounts(accounts):
     st.session_state["manual_accounts"] = True
     st.session_state["selected_accounts"] = list(accounts)
@@ -190,7 +195,8 @@ def change_account(key):
 def account_pickers(coverage, total):
     counts, alias = account_coverage(coverage, total)
     manual = st.session_state.get("manual_accounts", False)
-    chosen = st.session_state["selected_accounts"] if manual else list(BASIC)
+    defaults = suggested_accounts(counts)
+    chosen = st.session_state["selected_accounts"] if manual else defaults
     available = [a for a in ACCOUNTS if counts.at[a, "available"]]
     if available and not set(chosen).intersection(available):
         if manual:
@@ -206,8 +212,8 @@ def account_pickers(coverage, total):
     head, action = st.columns([2, 1], vertical_alignment="center")
     head.caption(f"{total:,} observaciones por cuenta · {len(complete)} cuentas completas")
     with action.container(horizontal=True, horizontal_alignment="right"):
-        if chosen and chosen == complete:
-            st.button("Volver a las básicas", on_click=select_accounts, args=(BASIC,))
+        if manual and (not complete or chosen == complete):
+            st.button("Volver a las sugeridas", on_click=restore_selection)
         elif complete:
             st.button("Elegir las completas", on_click=select_accounts,
                       args=(complete,), help="Selecciona todas las cuentas con datos en cada empresa y periodo.")
@@ -225,7 +231,7 @@ def account_pickers(coverage, total):
 
     for col, kind, title in zip(st.columns(2), ("instant", "duration"), ("Balance general", "Estado de resultados")):
         options = [a for a in visible if ACCOUNTS[a][1] == kind]
-        primary = [a for a in options if a in BASIC or a == "income_tax" or (not manual and a in chosen)
+        primary = [a for a in options if a in defaults or a == "income_tax" or a in chosen
                    or (a == alias and duplicate == "revenue")]
         extra = sorted((a for a in options if a not in primary), key=lambda a: -counts.at[a, "available"])
         with col.container(border=True, gap="xsmall"):
@@ -332,18 +338,21 @@ def show_results(frame, accounts, periods, years, full_export=None):
     elif mode == "Fuentes":
         st.caption("Valores en USD. Company Facts agrupa conceptos estándar a nivel del emisor y omite el identificador XML del contexto.")
         detail = show_evidence(data)
-        basis = [k for k in ("name_at_close", "control_report_date", "control_filing_url", "cash_check_tag", "cash_check_value", "asset_check_tag", "asset_check_value", "balance_check_assets_tag", *BALANCE_FIELDS) if k in detail and detail[k].notna().any()]
+        basis = [k for k in (*COMPONENT_FIELDS, "cumulative_value", "ytd_value", "name_at_close", "control_report_date", "control_filing_url", "cash_check_tag", "cash_check_value", "asset_check_tag", "asset_check_value", "balance_check_assets_tag", *BALANCE_FIELDS) if k in detail and detail[k].notna().any()]
         st.dataframe(detail[["ticker", "periodo", "cuenta", "value", "motivo", "definicion_ingresos", "start", "end",
                              "filed", "tag", *basis, "reported_fp", "period_evidence",
                              "filing_url", "ytd_filing_url"]], hide_index=True,
-                     column_config={"name_at_close": "Nombre al cierre", "control_report_date": "Fecha informe de control",
+                     column_config={"component_formula": "Fórmula", "component_inputs": "Cifras y controles",
+                                    "ytd_component_inputs": "Componentes del acumulado anterior",
+                                    "cumulative_value": "Acumulado", "ytd_value": "Acumulado anterior",
+                                    "name_at_close": "Nombre al cierre", "control_report_date": "Fecha informe de control",
                                     "control_filing_url": st.column_config.LinkColumn("Cambio de control", display_text="8-K"),
                                     "definicion_ingresos": "Definición de ingresos", "reported_fp": "Periodo declarado",
                                     "balance_formula": "Suma", "balance_inputs": "Componentes",
                                     "balance_control": "Control de pasivos", "current_value": "Pasivo corriente",
                                     "noncurrent_value": "Pasivo no corriente", "period_evidence": "Verificación del periodo",
                                     "filing_url": st.column_config.LinkColumn("Informe", display_text="Ver"),
-                                    "ytd_filing_url": st.column_config.LinkColumn("9 meses", display_text="Ver")})
+                                    "ytd_filing_url": st.column_config.LinkColumn("Acumulado anterior", display_text="Ver")})
     else:
         note = "Millones de USD en pantalla · CSV en USD sin escalar"
         if derived.any():

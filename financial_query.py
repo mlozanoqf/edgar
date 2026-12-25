@@ -5,8 +5,9 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import pandas as pd
 
-from annual_data import ACCOUNTS, BALANCE_FIELDS, CALCULATED, HISTORY_FIELDS, REVENUE_BASES
+from annual_data import ACCOUNTS, BASIC, BALANCE_FIELDS, CALCULATED, HISTORY_FIELDS, REVENUE_BASES
 from ifrs_data import IFRS_ACCOUNTS
+from sector_data import COMPONENT_FIELDS
 
 SCALES = {"Millones": 1_000_000, "USD": 1, "Miles de USD": 1_000, "Millones de USD": 1_000_000}
 KEYS = ["cik", "fiscal_year", "period", "account"]
@@ -17,6 +18,13 @@ REASONS = {
     "sin_concepto_ifrs": "Sin importe IFRS de esta cuenta para las fechas del informe",
     "moneda_ifrs_incompatible": "Sin moneda común inequívoca para esta cifra y los totales del informe",
     "calculado_balance": "Pasivo corriente y no corriente, verificado contra el balance",
+    "calculado_acumulados": "Trimestre calculado por diferencia de acumulados fiscales",
+    "cambio_control_trimestre": "Cambio de control entre los dos informes. Trimestre sin calcular",
+    "ingreso_trimestral_no_verificado": "La diferencia de ingresos acumulados es negativa y no se pudo verificar",
+    "sin_acumulados_compatibles": "Los dos acumulados no tienen el mismo concepto.",
+    "calculado_componentes": "Margen de intereses más ingresos distintos de intereses, conciliado antes de impuestos",
+    "solo_componente_bancario": "El importe de contratos o ventas es parcial. Consulta el desglose bancario",
+    "desglose_no_conciliado": "El desglose bancario no concilia con el resultado antes de impuestos",
     "calculado_q4": "T4 calculado · año menos nueve meses",
     "solo_reportados": "Solo disponible por cálculo",
     "antes_del_historial_sec": "Año anterior a la primera presentación de este CIK en EDGAR",
@@ -57,7 +65,7 @@ def apply_policy(frame, allow_calculated=True):
         mask = frame.status.isin(CALCULATED)
         values = ["value", "unit", "tag", "taxonomy", "annual_value", "ytd_value",
                   "ytd_start", "ytd_end", "ytd_accession", "ytd_filed", "ytd_filing_url"]
-        frame.loc[mask, values + [c for c in BALANCE_FIELDS if c in frame]] = None
+        frame.loc[mask, values + [c for c in (*BALANCE_FIELDS, *COMPONENT_FIELDS, "cumulative_value") if c in frame]] = None
         frame.loc[mask, "status"] = "solo_reportados"
     if "first_sec_filing" in frame:
         first = pd.to_numeric(frame.first_sec_filing.astype("string").str[:4], errors="coerce")
@@ -89,13 +97,43 @@ def account_coverage(coverage, total):
     tag = counts.at["revenue", "single_tag"]
     alias = None
     if total and pd.notna(tag) and counts.at["revenue", "available"] == total:
-        for key in ("contract_revenue", "revenues_total", "net_sales", "contract_revenue_incl_tax"):
+        for key in ("contract_revenue", "revenues_total", "net_sales", "contract_revenue_incl_tax", "bank_total"):
             if (ACCOUNTS[key][2] == (tag,) and counts.at[key, "available"] == total
                     and pd.notna(counts.at[key, "single_tag"]) and counts.at[key, "single_tag"] == tag
                     and counts.at[key, "calculated"] == counts.at["revenue", "calculated"]):
                 alias = key
                 break
     return counts, alias
+
+
+# Suggestions only. Each alternative retains its own financial definition and CSV key.
+RELATED = {
+    "cash": ("bank_cash", "cash_only", "cash_with_restrictions"),
+    "equity": ("total_equity", "partners_capital", "members_equity"),
+    "revenue": ("bank_income", "net_interest", "premiums", "lease_income", "investment_income"),
+    "operating_income": ("pretax",),
+    "net_income": ("profit_loss", "income_common"),
+}
+
+
+def suggested_accounts(counts):
+    """Keep partially available originals. Never splice alternatives into the same series."""
+    selected = set(BASIC)
+    n = counts.available.to_dict()
+    for main, choices in RELATED.items():
+        if main == "revenue" and not n["noninterest_income"]:
+            choices = tuple(k for k in choices if k != "net_interest")
+        best = max(choices, key=lambda key: n[key])
+        if n[best] <= n[main]:
+            continue
+        if not n[main]:
+            selected.discard(main)
+        selected.add(best)
+        if best == "net_interest" and n["noninterest_income"]:
+            selected.add("noninterest_income")
+        if best == "net_interest" and n["bank_income"]:
+            selected.add("bank_income")
+    return [key for key in ACCOUNTS if key in selected]
 
 
 def period_label(frame):
@@ -194,6 +232,8 @@ def reconciliations(frame):
             if ready and not split:
                 difference = str(sum(Decimal(x) for x in items) - Decimal(annual))
                 changed = len({tags.at[key, p] for p in (*parts, total)}) > 1
+            residual = not stock and any(labels.at[key, p] == "calculado_acumulados"
+                                         for p in parts if p in by_period)
             if split:
                 status = "Cambio de control"
             elif not ready:
@@ -202,6 +242,8 @@ def reconciliations(frame):
                 status = "Diferencia"
             elif stock:
                 status = "Mismo saldo de cierre"
+            elif residual:
+                status = "Coincide con trimestres calculados"
             elif derived:
                 status = "Coincide con T4 calculado"
             else:

@@ -1,6 +1,8 @@
 """Index availability for all issuers and check monthly coverage by filing family."""
 from pathlib import Path
 import os
+import json
+from decimal import Decimal
 import tempfile
 import zipfile
 
@@ -10,6 +12,7 @@ import pandas as pd
 from annual_data import ACCOUNTS, BASIC, PERIODS
 from annual_sources import current_snapshot
 from financial_query import status_label
+from sector_data import BANK_SUM, SECTOR_ACCOUNTS, verified_bank_sum
 
 SERIES = {
     "us_years": "US GAAP · anual",
@@ -28,7 +31,7 @@ def coverage_index(folder):
                 SELECT cik, fiscal_year, period,
                        bool_or(account = 'revenue') AS has_revenue
                 FROM domestic
-                WHERE status IN ('observado', 'calculado_q4', 'calculado_balance') AND period IN ('FY','Q1','Q2','Q3','Q4')
+                WHERE status IN ('observado', 'calculado_q4', 'calculado_balance', 'calculado_componentes', 'calculado_acumulados') AND period IN ('FY','Q1','Q2','Q3','Q4')
                 GROUP BY cik, fiscal_year, period
             ), us AS (
                 SELECT cik, fiscal_year, count(*) FILTER (period = 'FY') AS us_years,
@@ -365,8 +368,8 @@ def audit_headlines(folder):
             raise ValueError(f"Hay {mismatched} ingresos totales reportados que faltan o difieren en la cuenta básica.")
         errors, withheld, cash, controls, transitions = db.execute("""
             SELECT count(*) FILTER (WHERE
-                (status='calculado_q4' AND (control_report_date > ytd_end OR
-                    (account IN ('revenue','net_sales','contract_revenue','contract_revenue_incl_tax','revenues_total')
+                (status IN ('calculado_q4','calculado_acumulados') AND (control_report_date > ytd_end OR
+                    (account IN ('revenue','net_sales','contract_revenue','contract_revenue_incl_tax','revenues_total','bank_total','bank_income')
                      AND value::DECIMAL(38,8)<0)))
                 OR (control_report_date IS NOT NULL AND
                     (control_report_date>"end" OR control_accession IS NULL OR control_filing_url IS NULL))
@@ -388,6 +391,50 @@ def audit_headlines(folder):
         if errors:
             raise ValueError(f"Hay {errors} observaciones sin verificar en efectivo, control o T4.")
         return total, withheld, cash, controls, transitions
+
+
+def audit_sectors(folder):
+    """Validate each computed bank subtotal and each additional standalone quarter."""
+    with duckdb.connect(config={"threads": 2, "memory_limit": "768MB"}) as db:
+        db.read_parquet(str(folder / "annual.parquet")).create_view("us")
+        bad, quarters = db.execute("""
+            SELECT count(*) FILTER (WHERE period NOT IN ('Q2','Q3') OR form IS DISTINCT FROM '10-Q'
+                   OR ytd_accession IS NULL OR ytd_accession=accession OR ytd_start IS NULL
+                   OR ytd_end IS NULL OR ytd_start >= ytd_end OR ytd_filed IS NULL
+                   OR ytd_filed NOT BETWEEN ytd_end AND filed OR ytd_filing_url IS NULL
+                   OR ytd_end::DATE + 1 IS DISTINCT FROM "start"::DATE OR annual_value IS NOT NULL
+                   OR cumulative_value IS NULL OR ytd_value IS NULL
+                   OR cumulative_value::DECIMAL(38,8) - ytd_value::DECIMAL(38,8)
+                        IS DISTINCT FROM value::DECIMAL(38,8)), count(*)
+            FROM us WHERE status = 'calculado_acumulados'
+        """).fetchone()
+        if bad:
+            raise ValueError(f"Hay {bad} trimestres con acumulados incompatibles.")
+        bank = db.execute("""
+            SELECT account, status, value, tag, component_formula, component_inputs, ytd_component_inputs,
+                   cumulative_value, ytd_value
+            FROM us WHERE value IS NOT NULL AND (account='bank_income' OR status='calculado_componentes')
+        """).fetchall()
+        for key, status, amount, tag, formula, inputs, prior, cumulative, earlier in bank:
+            if (key != "bank_income" or formula != BANK_SUM or tag or not inputs
+                    or status not in ("calculado_componentes", "calculado_q4", "calculado_acumulados")):
+                raise ValueError("Faltan fuentes del desglose bancario.")
+            current = verified_bank_sum(json.loads(inputs))
+            if status == "calculado_componentes":
+                if prior or current != Decimal(amount):
+                    raise ValueError("El subtotal bancario no coincide con sus componentes.")
+            elif (not prior or not cumulative or not earlier or current != Decimal(cumulative)
+                    or verified_bank_sum(json.loads(prior)) != Decimal(earlier)
+                    or current - Decimal(earlier) != Decimal(amount)):
+                raise ValueError("Los acumulados bancarios no coinciden con sus componentes.")
+        db.read_parquet(str(folder / "issuers.parquet")).create_view("catalog")
+        companies, industries, direct = db.execute("""
+            SELECT count(DISTINCT cik), count(DISTINCT sic), count(*) FILTER (WHERE status='observado')
+            FROM us JOIN catalog USING(cik)
+            WHERE account IN (SELECT unnest(?)) AND value IS NOT NULL
+              AND period IN ('Q1','Q2','Q3','Q4','FY')
+        """, [list(SECTOR_ACCOUNTS)]).fetchone()
+        return companies, industries, direct, len(bank), quarters
 
 
 def basic_coverage(folder):
@@ -449,6 +496,14 @@ def summary(folder, info, previous=None):
                       f"Saldos de efectivo corroborados · {cash:,}",
                       f"Emisores con avisos de control · {controls:,}",
                       f"Emisores con cambio de cierre verificado por 10-KT · {transitions:,}"])
+    if info.get("sector_policy"):
+        companies, industries, direct, bank, quarters = audit_sectors(folder)
+        lines.extend(["", "### Cuentas adicionales",
+                      f"Emisores con datos · {companies:,} en {industries:,} códigos SIC identificados",
+                      f"Faltantes adicionales contrastados con Company Facts · {info.get('checked_sector_gaps', 0):,}",
+                      f"Importes adicionales directos en ejercicios y trimestres · {direct:,}",
+                      f"Subtotales bancarios verificados, incluidos acumulados · {bank:,}",
+                      f"Trimestres T2 y T3 verificados por diferencia de acumulados · {quarters:,}"])
     if "coverage_gap" in issuers:
         reasons = issuers.set_index("cik").coverage_gap
         if not reasons.notna().eq(missing).all():
@@ -486,6 +541,7 @@ def summary(folder, info, previous=None):
                 lines.append(f"| {standard} | {account} | {n:,} | {cells:,} |")
             if (info.get("sources_sha256") and info["sources_sha256"] == old_info.get("sources_sha256")
                     and info.get("fiscal_policy") == old_info.get("fiscal_policy")
+                    and info.get("sector_policy") == old_info.get("sector_policy")
                     and info["as_of"] == old_info["as_of"] and info["first_year"] == old_info["first_year"]):
                 raise ValueError("Desaparecieron importes con las mismas fuentes SEC y fecha de corte.")
             print(f"::warning::Hay pérdidas de cobertura en {len(lost)} cuentas. Consultar el resumen.")

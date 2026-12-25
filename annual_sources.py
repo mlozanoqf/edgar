@@ -130,9 +130,9 @@ def add_issuer_history(rows, sub, controls, as_of):
             at_close[end] = dict(name_at_close=name, control_report_date=date, control_accession=acc,
                                  control_filing_url=filing_url(row["cik"], acc) if acc else None)
         row.update(at_close[end])
-        if (row["status"] == "calculado_q4" and row["control_report_date"]
+        if (row["status"] in ("calculado_q4", "calculado_acumulados") and row["control_report_date"]
                 and row["ytd_end"] < row["control_report_date"] <= end):
-            row.update(status="cambio_control_t4", value=None, tag=None, unit=None)
+            row.update(status="cambio_control_t4" if row["period"] == "Q4" else "cambio_control_trimestre", value=None, tag=None, unit=None)
 
 
 def live_rows(cik, years, accounts, as_of, contact, load=get_json, periods=("FY",), *, include_ifrs=False):
@@ -267,11 +267,11 @@ def snapshot_coverage(folder, ciks, years, periods, allow_calculated=True):
     with duckdb.connect(config={"threads": 2, "memory_limit": "192MB"}) as db:
         return db.execute("""
             SELECT account, count(*) AS available, count(DISTINCT cik) AS issuers,
-                   count(*) FILTER (WHERE status IN ('calculado_q4', 'calculado_balance')) AS calculated,
+                   count(*) FILTER (WHERE status IN ('calculado_q4', 'calculado_balance', 'calculado_componentes', 'calculado_acumulados')) AS calculated,
                    CASE WHEN count(tag) = count(*) AND min(tag) = max(tag) THEN min(tag) END AS single_tag
             FROM read_parquet(?)
             WHERE cik IN (SELECT unnest(?)) AND fiscal_year IN (SELECT unnest(?))
               AND period IN (SELECT unnest(?))
-              AND (status = 'observado' OR (? AND status IN ('calculado_q4', 'calculado_balance')))
+              AND (status = 'observado' OR (? AND status IN ('calculado_q4', 'calculado_balance', 'calculado_componentes', 'calculado_acumulados')))
             GROUP BY account
         """, [str(folder / "annual.parquet"), list(ciks), list(years), list(periods), allow_calculated]).df()

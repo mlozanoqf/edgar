@@ -161,3 +161,99 @@ class ContinuityTests(unittest.TestCase):
         earlier = self.read()
         add_issuer_history(earlier, sub, controls, "2024-12-02")
         self.assertEqual(earlier[4]["value"], "15")
+
+    def bank(self, report, n, start="2024-01-01"):
+        from sector_data import PRETAX
+        for tag, amount in (("InterestIncomeExpenseNet", 7), ("NoninterestIncome", 3),
+                            ("NoninterestExpense", 4), ("ProvisionForLoanLeaseAndOtherLosses", 1),
+                            (PRETAX, 5)):
+            self.add(report, tag, amount * n, start)
+
+    def test_bank_subtotal_reconciles_and_preserves_each_report(self):
+        from coverage_audit import audit_sectors
+        self.bank(self.annual, 4)
+        self.bank(self.third, 3)
+        rows = self.read(["bank_income"])
+        self.assertEqual((rows[0]["value"], rows[0]["status"]), ("40", "calculado_componentes"))
+        fourth = rows[4]
+        self.assertEqual((fourth["value"], fourth["tag"], fourth["ytd_accession"]), ("10", None, "b"))
+        self.assertIn("NoninterestIncome", fourth["component_inputs"])
+        self.assertIn("InterestIncomeExpenseNet", fourth["ytd_component_inputs"])
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            pd.DataFrame([dict(cik=rows[0]["cik"], sic="6021")]).to_parquet(folder / "issuers.parquet")
+            pd.DataFrame(rows).to_parquet(folder / "annual.parquet")
+            self.assertEqual(audit_sectors(folder)[3], 3)
+            fourth["value"] = "11"
+            pd.DataFrame(rows).to_parquet(folder / "annual.parquet")
+            with self.assertRaisesRegex(ValueError, "bancarios"):
+                audit_sectors(folder)
+
+    def test_bank_fees_are_not_total_and_verified_subtotal_is_not_the_reported_total(self):
+        self.bank(self.annual, 4)
+        self.add(self.annual, "RevenueFromContractWithCustomerExcludingAssessedTax", 9, "2024-01-01")
+        self.assertEqual(self.read()[0]["status"], "solo_componente_bancario")
+        self.assertEqual(self.read(["contract_revenue"])[0]["value"], "9")
+        self.add(self.annual, "RevenuesNetOfInterestExpense", 41, "2024-01-01")
+        self.assertEqual(self.read()[0]["value"], "41")
+        self.add(self.annual, "Revenues", 43, "2024-01-01")
+        self.assertEqual(self.read()[0]["value"], "43")
+        self.assertEqual(self.read(["bank_income"])[0]["value"], "40")
+        self.assertEqual(self.read(["bank_total"])[0]["value"], "41")
+        self.assertIsNone(self.read(["operating_income"])[0]["value"])
+
+    def test_bank_mismatched_provision_and_units_do_not_yield_a_subtotal(self):
+        self.bank(self.annual, 1)
+        self.add(self.annual, "InterestIncomeExpenseAfterProvisionForLoanLoss", 5, "2024-01-01")
+        self.assertEqual(self.read(["bank_income"])[0]["status"], "desglose_no_conciliado")
+        values = self.tags["NoninterestIncome"]["units"]
+        values["EUR"] = values.pop("USD")
+        self.assertEqual(self.read(["bank_income"])[0]["status"], "unidad_incompatible")
+
+    def test_net_bank_revenues_with_an_exact_annual_bridge(self):
+        self.add(self.annual, "Revenues", 65, "2024-01-01")
+        self.add(self.annual, "RevenuesNetOfInterestExpense", 65, "2024-01-01")
+        self.add(self.third, "RevenuesNetOfInterestExpense", 60, "2024-01-01")
+        self.assertEqual(self.read()[4]["value"], "5")
+        self.tags["Revenues"]["units"]["USD"][0]["val"] = 66
+        self.assertIsNone(self.read()[4]["value"])
+        self.assertEqual(self.read(["bank_total"])[4]["value"], "5")
+
+    def test_cumulative_quarters_require_same_basis_and_respect_control_breaks(self):
+        first = self.report("d", "10-Q", "2024-03-31", "2024-04-24", 2024, "Q1")
+        half = self.report("e", "10-Q", "2024-06-30", "2024-07-21", 2024, "Q2")
+        for report, amount in ((first, 12), (half, 15), (self.third, 11)):
+            self.add(report, "ProfitLoss", amount, "2024-01-01")
+        rows = self.read(["profit_loss"])
+        self.assertEqual((rows[2]["value"], rows[3]["value"]), ("3", "-4"))
+        self.assertEqual(rows[2]["status"], "calculado_acumulados")
+        self.assertEqual(rows[3]["ytd_accession"], "e")
+        self.assertEqual(rows[3]["cumulative_value"], "11")
+        self.assertIsNone(rows[3]["annual_value"])
+        add_issuer_history(rows, {}, [("2024-07-05", "2024-07-08", "f")], "2025-05-01")
+        self.assertIsNone(rows[3]["value"])
+        self.assertEqual(rows[2]["value"], "3")
+        self.add(self.third, "ProfitLoss", 0, "2024-07-01")
+        self.assertEqual(self.read(["profit_loss"])[3]["value"], "0")
+        self.assertIsNone(self.read(["net_income"])[2]["value"])
+        self.add(half, "NetIncomeLoss", 15, "2024-01-01")
+        self.assertIsNone(self.read(["net_income"])[2]["value"])
+
+    def test_profit_only_amendment_cannot_displace_the_financial_statements(self):
+        self.revenues()
+        self.reports.append(("extra", "10-K/A", "2024-12-31", "2025-03-15"))
+        self.add(self.annual | dict(accn="extra", form="10-K/A", filed="2025-03-15"),
+                 "ProfitLoss", 8, "2024-01-01")
+        self.assertEqual(self.read()[0]["accession"], "c")
+
+    def test_suggestions_keep_accounts_independent_and_partial_values(self):
+        from annual_data import ACCOUNTS
+        from financial_query import suggested_accounts
+        counts = pd.DataFrame(0, index=ACCOUNTS.keys(), columns=["available"])
+        counts.loc[["pretax", "total_equity", "bank_cash", "profit_loss", "net_interest", "noninterest_income"], "available"] = 24
+        counts.at["net_income", "available"] = 3
+        selected = suggested_accounts(counts)
+        self.assertTrue({"net_income", "profit_loss", "pretax", "total_equity", "bank_cash", "net_interest", "noninterest_income"} <= set(selected))
+        self.assertFalse({"revenue", "operating_income", "cash", "equity"} & set(selected))
+        counts.at["noninterest_income", "available"] = 0
+        self.assertNotIn("net_interest", suggested_accounts(counts))

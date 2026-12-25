@@ -19,6 +19,33 @@ LABELS = {
 }
 
 
+def sector_report(db, years):
+    """Measure all SIC codes, including industries with no eligible reports."""
+    groups = db.execute("""
+        WITH counts AS (
+            SELECT coalesce(c.sic, 'Sin SIC') AS sic, c.sicDescription AS industria,
+                   account, period='FY' AS annual, count(DISTINCT u.cik) AS emisores,
+                   count(DISTINCT u.cik) FILTER (u.value IS NOT NULL) AS con_datos,
+                   count(*) FILTER (u.accession IS NOT NULL) AS periodos_con_informe,
+                   count(u.value) AS disponibles, count(*) FILTER (u.status='observado') AS reportados
+            FROM after_full u JOIN cat c USING(cik)
+            WHERE fiscal_year BETWEEN ? AND ? AND period IN ('FY','Q1','Q2','Q3','Q4')
+              AND account IN (SELECT unnest(?))
+            GROUP BY ALL
+        )
+        SELECT sic, industria, IF(annual,'Anual','Trimestral') AS frecuencia, account AS cuenta,
+               emisores, con_datos, periodos_con_informe, disponibles, reportados,
+               disponibles-reportados AS calculados, periodos_con_informe-disponibles AS sin_dato_en_informe
+        FROM counts ORDER BY sic, frecuencia, cuenta
+    """, [*years, list(ACCOUNTS)]).df()
+    groups.cuenta = groups.cuenta.map(lambda k: ACCOUNTS[k][0])
+    if (groups.sin_dato_en_informe < 0).any() or (groups.calculados < 0).any():
+        raise ValueError("Cobertura sectorial inconsistente.")
+    for field in ("sic", "industria"):
+        groups[field] = groups[field].astype("string").str.replace(r"^(?=\s*[=+@-])", "'", regex=True)
+    return groups
+
+
 def reports(previous, current, destination):
     old, prior = previous
     folder, info = current
@@ -70,6 +97,8 @@ def reports(previous, current, destination):
             ORDER BY ticker
         """, cuts).df()
         db.read_parquet(str(folder / "annual.parquet")).create_view("after_full")
+        if info.get("sector_policy"):
+            sectors = sector_report(db, (first, last))
         changes = db.execute("""
             SELECT ticker, d.cik, d.fiscal_year AS ejercicio, d.period AS trimestre,
                    d.account AS cuenta, change AS cambio, ? AS corte_anterior, ? AS corte_actual,
@@ -97,6 +126,8 @@ def reports(previous, current, destination):
     for column in ("estado_previo", "estado_actual"):
         changes[column] = changes[column].map(status_label)
     destination.mkdir(exist_ok=True, parents=True)
+    if info.get("sector_policy"):
+        sectors.to_csv(destination / f"sectores-US-GAAP-{first}-{last}.csv", index=False, encoding="utf-8-sig")
     for name, table in (("cobertura-trimestral", coverage), ("cambios-trimestrales", changes)):
         # Tickers come from the public SEC directory and may be opened in spreadsheets.
         table["ticker"] = table.ticker.str.replace(r"^(?=\s*[=+@-])", "'", regex=True)
