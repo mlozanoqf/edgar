@@ -9,7 +9,8 @@ from decimal import Decimal
 import json
 import re
 
-from annual_data import ACCOUNTS, CALCULATED, REPORT_PERIOD, REVENUE_BASES, filing_url
+from annual_data import (ACCOUNTS, CALCULATED, CONFIRMATION_FIELDS, FORMS, REPORT_PERIOD,
+                         REVENUE_BASES, REVENUE_COMPARISONS, filing_url)
 from ifrs_data import IFRS_ACCOUNTS
 from sector_data import (PRETAX, PRETAX_BEFORE_INVESTMENTS, PROVISION, LOAN_PROVISION,
                          AFTER_PROVISION, BANK_SUM)
@@ -17,7 +18,7 @@ from statement_evidence import attribution, quarter_id, rounded_end, INTERVALS
 from balance_evidence import CAPITALIZATION, REDEEMABLE, valid_layout
 from period_evidence import different_scale
 
-VERIFICATION_POLICY = 1
+VERIFICATION_POLICY = 2
 DIRECT = "Importe cotejado con SEC"
 DERIVED = "Insumos cotejados con SEC"
 DIRECT_STATUSES = ("observado", "observado_ifrs")
@@ -223,11 +224,55 @@ def verify_sources(cik, rows, facts, filings, as_of, *, statement_index=None, ac
                     require(not any(inputs(t)[0].get((x, f, d, row["start"], close)) for t in allowed))
         return dates[0]
 
+    def verify_revenue_confirmation(annual, prior, total, earlier):
+        """Rebuild both subsequent comparative contexts from Submissions and unfiltered facts."""
+        original = {tag, row["ytd_tag"]}
+        common = row["confirmation_tag"]
+        year = int(row["fiscal_year"])
+        require(account == "revenue" and period == "Q4" and annual[1] == "10-K" and prior[1] == "10-Q"
+                and len(original) == 2 and original <= REVENUE_COMPARISONS and common in original
+                and Decimal(total) > Decimal(earlier) > 0 and not row.get("reported_value")
+                and not row.get("original_ytd_value") and row.get("quality_flag") and row.get("value_evidence")
+                and common in row["value_evidence"] and prior[2] < annual[4])
+        day = annual[2]
+        shared = set(original)
+        for prefix, source, number, fp, label in (
+                ("confirmation_ytd_", prior, earlier, "Q3", row["ytd_tag"]),
+                ("confirmation_", annual, total, "FY", tag)):
+            other, filed = row[prefix+"accession"], row[prefix+"filed"]
+            end = reports.get((other, source[1], filed))
+            require(end and other in row["value_evidence"] and day < end <= filed <= as_of
+                    and (date.fromisoformat(end) - date.fromisoformat(source[4])).days in (364, 365, 366, 371))
+            for close in (source[4], end):
+                require(sum(d == close and form.startswith(source[1])
+                            for (_, form, _), d in reports.items()) == 1)
+            day = filed
+            context = other, source[1], filed, source[3], source[4]
+            check(common, number, context)
+            require(declared_focus[tax, unit, common, context] == {(str(year+1), fp)}
+                    and declared_focus[tax, unit, label, source] == {(str(year), fp)})
+            for concept in REVENUE_BASES:
+                raw = inputs(concept)[0]
+                if context not in raw:
+                    shared.discard(concept)
+                for key, values in raw.items():
+                    if key[1] not in FORMS:
+                        continue
+                    require(key[3:] != (row["start"], annual[4]))
+                    if key[3:] == source[3:]:
+                        require(values == {Decimal(number)})
+        require(shared == {common} and not any(form.startswith("10-KT") and annual[3] <= d <= end
+                                               for (_, form, _), d in reports.items()))
+        counts["confirmed_revenue_quarters"] += 1
+
     for row in rows:
         status, account = row["status"], row["account"]
         if row["value"] is None:
-            require(status not in DIRECT_STATUSES and status not in CALCULATED)
+            require(status not in DIRECT_STATUSES and status not in CALCULATED and not row.get("confirmation_tag"))
             continue
+        confirmation = any(row.get(k) is not None for k in CONFIRMATION_FIELDS)
+        if confirmation:
+            require(status == "calculado_q4" and all(row.get(k) for k in CONFIRMATION_FIELDS))
         tax, unit, tag = row["taxonomy"], row["unit"], row["tag"]
         amount = Decimal(row["value"])
         period = row["period"]
@@ -317,7 +362,9 @@ def verify_sources(cik, rows, facts, filings, as_of, *, statement_index=None, ac
             else:
                 require(tag in allowed)
                 check(tag, total, cumulative)
-                check(tag, original, previous)
+                check(row["ytd_tag"] if confirmation else tag, original, previous)
+                if confirmation:
+                    verify_revenue_confirmation(cumulative, previous, total, original)
                 if recast:
                     require(not different_scale(Decimal(original), Decimal(ytd)))
                     check(tag, ytd, restated_context)

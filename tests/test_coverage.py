@@ -12,8 +12,8 @@ from streamlit.testing.v1 import AppTest
 import financial_query
 from annual_sources import current_snapshot
 from build_annual_snapshot import coverage_gap
-from coverage_audit import (audit_exports, audit_suggestions, availability_notes, by_issuer, coverage_index,
-                            live_index, other_periods, summary)
+from coverage_audit import (audit_exports, audit_suggestions, audit_unchanged_issuers, availability_notes,
+                            by_issuer, coverage_index, live_index, other_periods, summary)
 from tests.test_ifrs import CIK, make_snapshot
 from snapshot_release import digest
 
@@ -318,9 +318,41 @@ class CoverageTests(unittest.TestCase):
             frame.to_parquet(path, index=False)
             with self.assertRaisesRegex(ValueError, "mismas fuentes"):
                 summary(other, info, (folder, info))
+            # A later date and a different global ZIP do not explain a
+            # disappearance when the issuer's own evidence is unchanged.
+            later = info | {"as_of": "2026-02-02", "sources_sha256": {"companyfacts": "other"}}
+            with patch("builtins.print"), self.assertRaisesRegex(ValueError, "0000320193"):
+                summary(other, later, (folder, info))
+            path = other / "issuers.parquet"
+            catalog = pd.read_parquet(path)
+            catalog.loc[catalog.cik.eq("0000320193"), "source_sha256"] = "a" * 64
+            catalog.to_parquet(path, index=False)
             with patch("builtins.print"):
-                report = summary(other, info | {"as_of": "2026-02-02"}, (folder, info))
+                report = summary(other, later, (folder, info))
                 self.assertIn("| US GAAP | contract_revenue | 1 | 1 |", report)
+                self.assertIn("idénticas fuentes y reglas · 1", report)
+
+    def test_unchanged_issuer_checks_additions_replacements_and_provenance_for_both_standards(self):
+        with installed() as (folder, info), tempfile.TemporaryDirectory() as tmp:
+            other = Path(tmp)
+            for path in folder.glob("*.parquet"):
+                (other / path.name).write_bytes(path.read_bytes())
+            later = info | {"as_of": "2026-02-02"}
+            self.assertEqual(audit_unchanged_issuers(other, later, folder, info), 2)
+            for name in ("annual.parquet", "ifrs.parquet"):
+                file = other / name
+                data = pd.read_parquet(folder / name)
+                valid = data.index[data.value.notna()][0]
+                for key, wrong in (("value", "123456789.01"), ("unit", "JPY"), ("tag", "Other"),
+                                   ("accession", "other"), ("value", None)):
+                    changed = data.copy()
+                    changed.loc[valid, key] = wrong
+                    changed.to_parquet(file, index=False)
+                    with self.subTest(file=name, key=key), self.assertRaisesRegex(ValueError, "mismas fuentes"):
+                        audit_unchanged_issuers(other, later, folder, info)
+                    with self.assertRaisesRegex(ValueError, "mismas fuentes"):
+                        audit_unchanged_issuers(folder, info, other, later)
+                data.to_parquet(file, index=False)
 
     def test_foreign_quarterly_query_and_switch_to_annual(self):
         with installed():

@@ -51,15 +51,27 @@ def annual_exhibit(document):
     return next(iter(candidates)) if len(candidates) == 1 else None
 
 
-def statement_evidence(document, cik=None, currency="USD"):
-    # The prefix of the unit QName is local to the filing. A namespace
-    # alias must map to ISO 4217 and must not be rebound to another URI.
+def parsed_xml(document):
+    """Retain namespace bindings used only in QName text or attributes."""
     stream = StringIO(document) if isinstance(document, str) else BytesIO(document)
     reader = ET.iterparse(stream, events=("start-ns",))
     namespaces = defaultdict(set)
     for _, (prefix, uri) in reader:
         namespaces[prefix].add(uri)
-    root = reader.root
+    return reader.root, namespaces
+
+
+def taxonomy_name(uri):
+    if (uri == "http://xbrl.us/us-gaap/2009-01-31"
+            or re.fullmatch(r"https?://fasb\.org/us-gaap/\d{4}(?:-\d\d-\d\d)?", uri)):
+        return "us-gaap"
+    if re.fullmatch(r"https?://xbrl\.ifrs\.org/taxonomy/\d{4}-\d\d-\d\d/ifrs-full", uri):
+        return "ifrs-full"
+    return None
+
+
+def statement_evidence(document, cik=None, currency="USD"):
+    root, namespaces = parsed_xml(document)
     dates = {}
 
     def text(element, path):
@@ -88,26 +100,31 @@ def statement_evidence(document, cik=None, currency="USD"):
         dates[ctx.get("id")] = (text(ctx, ".//{*}startDate"),
                                 text(ctx, ".//{*}endDate") or text(ctx, ".//{*}instant"), stock_class)
     aliases = {p for p, uris in namespaces.items() if uris == {"http://www.xbrl.org/2003/iso4217"}}
-    if "iso4217" not in namespaces and root.tag != INSTANCE:
-        # Joining an inline cover and its exhibits can drop namespace
-        # declarations used only inside QName text.
+    if "iso4217" not in namespaces and root.tag != INSTANCE and root.find(".//unit/measure") is not None:
+        # Only a namespace-free fragment can use the literal unit prefix.
         aliases.add("iso4217")
     measures = {prefix + ":" + currency for prefix in aliases}
     units = {u.get("id") for u in root.findall(".//{*}unit")
              if len(u) == 1 and text(u, "{*}measure") in measures}
+    numbers = []
     if root.tag != INSTANCE:
-        return dates, units, root.findall(".//{*}nonFraction")
+        # A prefix in an inline name is arbitrary. Resolve it to a single
+        # official taxonomy, never an extension with the same local name.
+        for el in root.findall(".//{*}nonFraction"):
+            prefix, _, local = el.get("name", "").partition(":")
+            bindings = namespaces.get(prefix, set())
+            if not bindings and el.tag == "nonFraction":
+                numbers.append(el)
+            elif len(bindings) == 1 and (taxonomy := taxonomy_name(next(iter(bindings)))):
+                el.set("name", f"{taxonomy}:{local}")
+                numbers.append(el)
+        return dates, units, numbers
     # Standalone XBRL is already in unscaled units. Accept only facts in
     # the official namespaces, never a similarly named issuer extension.
-    numbers = []
     for el in root:
         uri, _, local = el.tag.lstrip("{").partition("}")
-        if (uri == "http://xbrl.us/us-gaap/2009-01-31"
-                or re.fullmatch(r"https?://fasb\.org/us-gaap/\d{4}(?:-\d\d-\d\d)?", uri)):
-            taxonomy = "us-gaap"
-        elif re.fullmatch(r"https?://xbrl\.ifrs\.org/taxonomy/\d{4}-\d\d-\d\d/ifrs-full", uri):
-            taxonomy = "ifrs-full"
-        else:
+        taxonomy = taxonomy_name(uri)
+        if not taxonomy:
             continue
         if any(k in el.attrib for k in ("scale", "sign", "format")):
             continue

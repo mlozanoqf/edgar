@@ -131,17 +131,17 @@ class FilingEvidenceTests(unittest.TestCase):
                    start=None, end="2025-03-31", value="16000")
 
         def read(extra=("fs.htm",), *, primary="cover.htm", form="40-F/A", path=directory, absent=False,
-                 marker="true"):
+                 marker="true", body=cover, attachment=report):
             def item(name, kind):
                 flag = f' isDefinitelyFs="{marker}"' if marker else ""
                 return f'<File doctype="{kind}"{flag} original="{name}">{name}</File>'
 
             inputs = item(primary, "40-F/A") + "".join(item(name, form) for name in extra)
             files = ["FilingSummary.xml", "cover.htm"] + ([] if absent else list(extra))
-            sources = {"fs.htm": report,
+            sources = {"fs.htm": attachment,
                        "FilingSummary.xml": f"<FilingSummary><InputFiles>{inputs}</InputFiles></FilingSummary>",
                        "index.json": json.dumps({"directory": {"name": path, "item": [{"name": n} for n in files]}})}
-            return original_facts(cover, sources.__getitem__, "123", accession,
+            return original_facts(body, sources.__getitem__, "123", accession,
                                   required={"ifrs-full:Assets"}, primary="cover.htm")
 
         self.assertEqual(verify_document(read(), [row])["verified"], 1)
@@ -152,6 +152,18 @@ class FilingEvidenceTests(unittest.TestCase):
         self.assertEqual(read(form="40-F"), cover)
         self.assertEqual(read(primary="another.htm"), cover)
         self.assertEqual(read(absent=True), cover)
+        shares = cover.replace(b"dei:EntityPublicFloat", b"ifrs-full:NumberOfSharesIssued")
+        self.assertEqual(verify_document(read(body=shares), [row])["verified"], 1)
+        self.assertEqual(read(("fs.htm", "other.htm"), body=shares), shares)
+        self.assertEqual(read(form="40-F", body=shares), shares)
+        # Even the requested tag can be in one member and its dates and
+        # units in the companion. Check the numeric fact in its own context.
+        split = cover.replace(b'<nonFraction name="dei:EntityPublicFloat">30',
+                              b'<nonFraction name="ifrs-full:Assets" unitRef="u" contextRef="c" scale="3">16')
+        context = report.replace(b"ifrs-full:Assets", b"ifrs-full:OtherAssets")
+        self.assertEqual(verify_document(read(body=split, attachment=context), [row])["verified"], 1)
+        with self.assertRaises(AssertionError):
+            verify_document(read(body=split, attachment=context.replace(b">123<", b">456<")), [row])
         with self.assertRaisesRegex(ValueError, "Directorio SEC"):
             read(path=directory + "0")
 
@@ -191,6 +203,31 @@ class FilingEvidenceTests(unittest.TestCase):
                     b'<unit id="u"><measure>iso4217:EUR</measure></unit>'):
             with self.assertRaisesRegex(ValueError, "incompatible"):
                 inline_set(cover, lambda _: extra.replace(b"<html>", b"<html>" + bad), required=target)
+
+    def test_split_inline_verification_requires_the_same_taxonomy_and_currency_bindings(self):
+        cover = b"""<html xmlns:fx="http://www.xbrl.org/2003/iso4217">
+                    <context id="c"><identifier>123</identifier><instant>2025-06-30</instant></context>
+                    <unit id="u"><measure>fx:USD</measure></unit>
+                    <tr><td><a href="accounts.htm">Consolidated financial statements</a></td></tr></html>"""
+        facts = b"""<html xmlns:ix="http://www.xbrl.org/2013/inlineXBRL"
+                    xmlns:gaap="http://fasb.org/us-gaap/2025">
+                    <ix:nonFraction name="gaap:Assets" contextRef="c" unitRef="u">81</ix:nonFraction></html>"""
+        row = dict(cik="123", tag="Assets", status="observado", start=None, end="2025-06-30", value="81")
+
+        def verify(page, attachment):
+            doc = inline_set(page, {"accounts.htm": attachment}.__getitem__, required={"us-gaap:Assets"})
+            return verify_document(doc, [row])
+
+        self.assertEqual(verify(cover, facts)["verified"], 1)
+        with self.assertRaises(AssertionError):
+            verify(cover, facts.replace(b"gaap:", b"us-gaap:").replace(b"xmlns:gaap=", b"xmlns:us-gaap=")
+                   .replace(b"fasb.org", b"issuer.example"))
+        with self.assertRaises(AssertionError):
+            verify(cover.replace(b"www.xbrl.org", b"issuer.example"), facts)
+        with self.assertRaisesRegex(ValueError, "incompatible"):
+            verify(cover, facts.replace(b"<html ", b'<html xmlns:fx="https://issuer.example/" '))
+        with self.assertRaisesRegex(ValueError, "incompatible"):
+            verify(cover.replace(b"<html ", b'<html xmlns:gaap="http://fasb.org/us-gaap/2024" '), facts)
 
     def test_word_zero_and_issuer_are_explicit_in_the_context(self):
         xml = """<html><context id="c"><entity><identifier>0000000123</identifier></entity>

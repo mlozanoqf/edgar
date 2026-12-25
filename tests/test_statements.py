@@ -174,6 +174,26 @@ class StatementTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             zipped_csv(parts[:-1], "panel.csv", len(data))
 
+    def test_download_checks_each_requested_cell_and_column_across_issuer_pages(self):
+        accounts = ["assets", "liabilities", "revenue"]
+        raw = pd.concat([sample(t, accounts) for t in ("JPM", "WMT")])
+        data = select_periods(apply_policy(raw, False), QUARTERS).assign(company="Test")
+        first, last = [page for _, page in data.groupby("cik", sort=False)]
+        selection = (data.cik.unique(), [2025], QUARTERS, accounts)
+
+        def bundle(page):
+            return zipped_csv([first, page], "panel.csv", len(data), selection=selection)
+
+        with zipfile.ZipFile(io.BytesIO(bundle(last[last.columns[::-1]]))) as archive:
+            self.assertEqual(archive.read("panel.csv"), csv_for(data))
+        # The total row count still matches in each of these invalid panels.
+        duplicate = pd.concat([last.iloc[1:], last.iloc[1:2]])
+        for bad in (first, duplicate, last.assign(cik="0000000001"), last.assign(fiscal_year=2024),
+                    last.assign(period="FY"), last.assign(account="cash"), last.drop(columns="unit"),
+                    pd.concat([last, last[["value"]]], axis=1)):
+            with self.assertRaises(ValueError):
+                bundle(bad)
+
     def test_coverage_tracks_each_issuer_period_and_calculation_policy(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

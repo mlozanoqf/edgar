@@ -1,5 +1,6 @@
 """Offline end-to-end checks with reduced SEC filings, including Amazon's Q4."""
 from contextlib import contextmanager
+from datetime import date
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ from unittest.mock import patch
 
 import pandas as pd
 import requests
+from streamlit import cache_data
 from streamlit.testing.v1 import AppTest
 
 import annual_sources
@@ -22,6 +24,9 @@ SAMPLES = json.loads(Path(__file__).with_name("fixtures").joinpath("statement_pe
 
 @contextmanager
 def direct_app(ticker, year="2025", *, unavailable=False):
+    # AppTest sessions share Streamlit's data cache. A previous successful
+    # response must never mask a network failure in an independent fixture.
+    cache_data.clear()
     samples = {str(s["companyfacts"]["cik"]).zfill(10): s for s in SAMPLES.values()}
     issuers = pd.DataFrame([dict(cik=str(s["companyfacts"]["cik"]).zfill(10),
                                  ticker=t, company=t, sic=None) for t, s in SAMPLES.items()])
@@ -59,6 +64,25 @@ def direct_app(ticker, year="2025", *, unavailable=False):
 
 
 class AppTests(unittest.TestCase):
+    def test_cutoff_changes_only_the_available_filings_never_the_requested_panel(self):
+        with direct_app("TOL", "2021") as app:
+            today = app.date_input[0].value
+            app.selectbox(key="last_fy").set_value(2025).run()
+            app.sidebar.radio[1].set_value("Trimestral").run()
+            self.assertEqual(len(app.dataframe[0].value), 20)
+            for day in (date(2022, 3, 18), today):
+                app.date_input[0].set_value(day).run()
+                self.assertFalse(app.get("download_button"))
+                self.assertEqual(app.selectbox(key="first_fy").value, 2021)
+                self.assertEqual(app.selectbox(key="last_fy").value, 2025)
+                next(b for b in app.button if b.label == "Consultar la SEC").click().run()
+                self.assertFalse(app.exception)
+                data = app.dataframe[0].value
+                self.assertEqual(len(data), 20)
+                self.assertEqual(data["Ingresos"].iloc[0], "1,563.376")
+                if day.year == 2022:
+                    self.assertEqual(data["Ingresos"].iloc[-1], "—")
+
     def test_live_results_expire_when_fiscal_rules_change(self):
         with direct_app("WMT") as app:
             self.assertTrue(app.get("download_button"))

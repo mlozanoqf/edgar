@@ -295,6 +295,55 @@ def lost_observations(folder, old_folder):
             """, [standard, *db.execute("SELECT min(fiscal_year), max(fiscal_year) FROM new_annual").fetchone()]).fetchall()
 
 
+def audit_unchanged_issuers(folder, info, old_folder, old_info):
+    """A new filing for another CIK must not mask a value or provenance change."""
+    if not old_info.get("issuer_hash_policy"):
+        return 0
+    if not info.get("issuer_hash_policy"):
+        raise ValueError("Se perdieron las huellas de los datos por emisor.")
+    policies = ("issuer_hash_policy", "catalog_version", "fiscal_policy", "verification_policy",
+                "balance_policy", "sector_policy", "history_policy")
+    if any(info.get(key) != old_info.get(key) for key in policies):
+        return 0
+    first = max(info["first_year"], old_info["first_year"])
+    last = min(info["last_year"], old_info["last_year"])
+    fields = ("value", "unit", "form", "filed", "accession", "tag", "start", "end", "status",
+              "cumulative_value", "ytd_value", "ytd_accession", "ytd_tag", "original_ytd_accession",
+              "confirmation_accession", "confirmation_ytd_accession", "confirmation_tag", "quality_flag")
+    mismatch = " OR ".join(f'a."{k}" IS DISTINCT FROM b."{k}"' for k in fields)
+    with duckdb.connect(config={"threads": 1, "memory_limit": "768MB"}) as db:
+        db.read_parquet(str(old_folder / "issuers.parquet")).create_view("before_catalog")
+        db.read_parquet(str(folder / "issuers.parquet")).create_view("after_catalog")
+        db.execute("""
+            CREATE TEMP TABLE stable AS
+            SELECT cik FROM before_catalog JOIN after_catalog USING (cik, source_sha256)
+            WHERE source_sha256 IS NOT NULL
+        """)
+        codes = [r[0] for r in db.execute("SELECT cik FROM stable ORDER BY cik").fetchall()]
+        if not codes:
+            return 0
+        for file in ("annual.parquet", "ifrs.parquet"):
+            # Bound the join by complete issuer groups, even on low-memory runners.
+            step = 192 if file == "annual.parquet" else len(codes)
+            for i in range(0, len(codes), step):
+                batch = codes[i:i + step]
+                limits = [batch[0], batch[-1], first, last]
+                query = """
+                    SELECT * FROM read_parquet(?) SEMI JOIN stable USING (cik)
+                    WHERE value IS NOT NULL AND cik BETWEEN ? AND ? AND fiscal_year BETWEEN ? AND ?
+                """
+                changed = db.execute(f"""
+                    SELECT cik, fiscal_year, period, account FROM ({query}) a
+                    FULL JOIN ({query}) b USING (cik, fiscal_year, period, account)
+                    WHERE {mismatch} LIMIT 1
+                """, [str(old_folder / file), *limits, str(folder / file), *limits]).fetchone()
+                if changed:
+                    code, year, period, account = changed
+                    raise ValueError(f"Cambió un importe o su respaldo con las mismas fuentes del emisor. "
+                                     f"CIK {code}, {year} {period}, {account}.")
+    return len(codes)
+
+
 def audit_liabilities(folder):
     """Verify calculated balances and measure the rule against directly filed totals."""
     from decimal import Decimal
@@ -690,6 +739,8 @@ def check_csv(source, payload):
     """Read as text so zero, currency, precision and leading CIK zeros survive the check."""
     fields = KEYS + ["ticker", "company", "value", "unit", "status", "taxonomy", "tag", "start",
                      "end", "form", "filed", "accession", "filing_url", "source_check", "source_version"]
+    if "source_sha256" in source:
+        fields.append("source_sha256")
     decoded = pd.read_csv(BytesIO(payload), encoding="utf-8-sig", dtype="string", keep_default_na=False,
                           usecols=fields + ["estado_dato", "revision"])
     if len(source) != len(decoded) or decoded.duplicated(KEYS).any():
@@ -792,6 +843,10 @@ def summary(folder, info, previous=None):
     actual, supplementary = verify_downloads(folder, current, ciks, years)
     tested = verify_search(current, actual, ciks, years)
     missing = totals[list(SERIES)].sum(axis=1).eq(0)
+    if info.get("issuer_hash_policy"):
+        certified = issuers.set_index("cik").source_sha256.notna()
+        if (certified.sum() != info["issuer_hash_count"] or not certified.loc[~missing].all()):
+            raise ValueError("Falta la huella de las fuentes SEC de un emisor con cifras.")
     lines = [f"### Cobertura de {len(ciks):,} emisores · {years[0]}–{years[-1]}",
              f"Combinaciones de emisor, intervalo y frecuencia verificadas · {tested:,}",
              f"Periodos anuales o trimestrales con cifras solo en otras cuentas US GAAP · {supplementary:,}",
@@ -848,6 +903,7 @@ def summary(folder, info, previous=None):
                       f"Importes anuales repetidos en T4 y recalculados · {checks.get('repeated_annual', 0):,}",
                       f"Trimestres con un acumulado actualizado en el propio informe · {checks.get('revised_inputs', 0):,}",
                       f"Trimestres verificados con acumulados sin cambios en enmiendas · {checks.get('amended_residuals', 0):,}",
+                      f"Ingresos de T4 confirmados con dos comparativos posteriores · {checks.get('confirmed_revenue_quarters', 0):,}",
                       f"Posibles diferencias de escala entre conceptos de ingresos · {checks.get('scale_alerts', 0):,}",
                       f"Comparativos posteriores distintos · {checks.get('later_differences', 0):,} de {checks.get('later_checks', 0):,}"])
         lines.extend(["", "### Resultados US GAAP con todos los periodos y sin cambio de control",
@@ -896,6 +952,10 @@ def summary(folder, info, previous=None):
                     and info["as_of"] == old_info["as_of"] and info["first_year"] == old_info["first_year"]):
                 raise ValueError("Desaparecieron importes con las mismas fuentes SEC y fecha de corte.")
             print(f"::warning::Hay pérdidas de cobertura en {len(lost)} cuentas. Consultar el resumen.")
+        stable = audit_unchanged_issuers(folder, info, old_folder, old_info)
+        if stable:
+            lines.extend(["", f"Emisores con idénticas fuentes y reglas · {stable:,}. "
+                          "Se verificaron los importes y sus referencias en ambos sentidos."])
     return "\n".join(lines) + "\n"
 
 

@@ -1,11 +1,13 @@
 """Query and display rules shared by companies, SIC industries and CSV exports."""
 from decimal import Decimal
 from io import BytesIO
+import re
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import pandas as pd
 
-from annual_data import ACCOUNTS, BASIC, BALANCE_FIELDS, CALCULATED, CHECK_FIELDS, HISTORY_FIELDS, REPORT_PERIOD, REVENUE_BASES
+from annual_data import (ACCOUNTS, BASIC, BALANCE_FIELDS, CALCULATED, CHECK_FIELDS, CONFIRMATION_FIELDS,
+                         HISTORY_FIELDS, REPORT_PERIOD, REVENUE_BASES, REVENUE_COMPARISONS, filing_url)
 from ifrs_data import IFRS_ACCOUNTS
 from sector_data import BANK_DIFFERENCE, COMPONENT_FIELDS
 
@@ -39,6 +41,7 @@ REASONS = {
     "inicio_anual_no_verificado": "No se pudo verificar el inicio del ejercicio",
     "inicio_trimestral_no_verificado": "No se pudo verificar el inicio del trimestre",
     "cambio_control_t4": "Cambio de control entre los dos informes. T4 sin calcular",
+    "cambio_control_confirmacion": "Cambio de control durante el intervalo de confirmación. T4 sin calcular",
     "ingreso_t4_no_verificado": "El acumulado de nueve meses supera los ingresos anuales. T4 sin verificar",
     "sin_base_q4_compatible": "Falta un acumulado compatible de nueve meses",
     "acumulado_previo_ambiguo": "El informe presenta un acumulado anterior incompatible o ambiguo",
@@ -214,16 +217,44 @@ def csv_for(frame, header=True):
     return ordered.to_csv(index=False, header=header).encode("utf-8-sig" if header else "utf-8")
 
 
-def zipped_csv(batches, name, expected):
-    """Write one header and the complete grid, holding only compressed bytes between batches."""
+def validate_grid(rows, ciks, years, periods, accounts):
+    """Every requested cell must occur once, including those with no reported value."""
+    axes = dict(cik=ciks, fiscal_year=years, period=periods, account=accounts)
+    if (not set(axes).issubset(rows)
+            or len(rows) != len(ciks) * len(years) * len(periods) * len(accounts)
+            or rows.duplicated(KEYS).any()
+            or any(set(rows[key].unique()) != set(values) for key, values in axes.items())):
+        raise ValueError("El panel no contiene exactamente las empresas, periodos y cuentas solicitados.")
+
+
+def zipped_csv(batches, name, expected, *, selection=None):
+    """Write one schema, verifying whole issuer pages in bounded memory."""
     output = BytesIO()
     count = 0
+    columns = None
+    if selection is not None:
+        ciks, years, periods, accounts = selection
+        remaining = set(ciks)
     with ZipFile(output, "w", compression=ZIP_DEFLATED, compresslevel=2) as archive:
         with archive.open(name, "w", force_zip64=True) as stream:
             for batch in batches:
+                if not batch.columns.is_unique:
+                    raise ValueError("La descarga contiene columnas repetidas.")
+                if columns is None:
+                    columns = batch.columns
+                elif not batch.columns.equals(columns):
+                    if set(batch.columns) != set(columns):
+                        raise ValueError("Las columnas de la descarga cambian entre páginas.")
+                    batch = batch.loc[:, columns]
+                if selection is not None:
+                    codes = set(batch.cik.unique()) if "cik" in batch else set()
+                    if not codes or not codes <= remaining:
+                        raise ValueError("La descarga repite o sustituye una empresa entre páginas.")
+                    validate_grid(batch, codes, years, periods, accounts)
+                    remaining.difference_update(codes)
                 stream.write(csv_for(batch, header=count == 0))
                 count += len(batch)
-    if count != expected:
+    if count != expected or (selection is not None and remaining):
         raise ValueError("La descarga no contiene todos los periodos y cuentas solicitados.")
     return output.getvalue()
 
@@ -306,8 +337,43 @@ def reconciliations(frame):
 RESIDUAL_SOURCES = {"Q2": ("H1", "Q1"), "Q3": ("9M", "H1"), "Q4": ("FY", "9M")}
 
 
+def validate_revenue_confirmations(data):
+    """Check the serialized evidence, including both independent post-year-end reports."""
+    if data.empty:
+        return
+    required = [*CONFIRMATION_FIELDS, "cik", "account", "period", "status", "value", "tag", "form",
+                "accession", "ytd_accession", "filed", "ytd_filed", "as_of", "quality_flag", "value_evidence",
+                "unit", "annual_value", "ytd_value", "cumulative_value"]
+    message = "Falta la confirmación de ingresos con dos informes posteriores."
+    if not set(required).issubset(data) or data[required].isna().any().any():
+        raise ValueError(message)
+    for r in data.itertuples(index=False):
+        tags = {r.tag, r.ytd_tag}
+        reports = {r.accession, r.ytd_accession, r.confirmation_accession, r.confirmation_ytd_accession}
+        if (r.account != "revenue" or r.period != "Q4" or r.form != "10-K" or r.status != "calculado_q4"
+                or len(tags) != 2 or not tags <= REVENUE_COMPARISONS or r.confirmation_tag not in tags
+                or not r.quality_flag.strip() or r.unit != "USD"
+                or not Decimal(r.annual_value) == Decimal(r.cumulative_value) > Decimal(r.ytd_value) > 0
+                or Decimal(r.value) != Decimal(r.annual_value) - Decimal(r.ytd_value)
+                or not r.ytd_filed < r.filed < r.confirmation_ytd_filed < r.confirmation_filed <= r.as_of
+                or len(reports) != 4 or not all(re.fullmatch(r"\d{10}-\d{2}-\d{6}", acc) for acc in reports)
+                or not all(s in r.value_evidence for s in (
+                    r.confirmation_tag, r.confirmation_accession, r.confirmation_ytd_accession))):
+            raise ValueError(message)
+
+
 def validate_residuals(frame):
     """Link both operands to their actual rows, even when two filings have equal amounts."""
+    evidence = [field for field in CONFIRMATION_FIELDS if field in frame]
+    if evidence:
+        confirmed = frame.loc[frame[evidence].notna().any(axis=1)]
+        if not confirmed.empty:
+            validate_revenue_confirmations(confirmed)
+            tags = frame.loc[frame.account.eq("revenue") & frame.tag.notna()].set_index(KEYS).tag.to_dict()
+            for r in confirmed.itertuples(index=False):
+                if (tags.get((r.cik, r.fiscal_year, "FY", "revenue")) != r.tag
+                        or tags.get((r.cik, r.fiscal_year, "9M", "revenue")) != r.ytd_tag):
+                    raise ValueError("Las etiquetas originales de los ingresos no coinciden con los acumulados.")
     derived = frame.status.isin(["calculado_q4", "calculado_acumulados"]) & frame.value.notna()
     if not derived.any():
         return
@@ -373,6 +439,16 @@ def export_periods(frame, periods, checks):
                           on=["cik", "ytd_accession"], how="left", validate="many_to_one")
         if (data.value.notna() & data.ytd_accession.notna() & data.ytd_form.isna()).any():
             raise ValueError("El acumulado no tiene un formulario en la consulta.")
+    if "confirmation_tag" in data:
+        # Keep the same columns in every page of a multi-company ZIP.
+        for prefix in ("confirmation_", "confirmation_ytd_"):
+            key = prefix + "accession"
+            data[prefix+"url"] = pd.Series(pd.NA, index=data.index, dtype="string")
+            mask = data[key].notna()
+            if mask.any():
+                data.loc[mask, prefix+"url"] = [filing_url(cik, acc) for cik, acc in
+                                                data.loc[mask, ["cik", key]].itertuples(index=False, name=None)]
+        data["ytd_tag"] = data.ytd_tag.fillna(data.tag.where(data.ytd_accession.notna() & data.value.notna()))
     for reference, label in (("H1", "semestre"), ("9M", "nueve_meses")):
         controls = ["control", "diferencia_usd", "cambio_etiqueta"]
         if reference == "9M":

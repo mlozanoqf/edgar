@@ -11,13 +11,15 @@ import duckdb
 import pyarrow.parquet as pq
 import requests
 
-from annual_data import ORIGINAL_ACCOUNTS, PRE_SECTOR_FIELDS, PRE_CHECK_FIELDS, ACCOUNTS, BALANCE_FIELDS, BALANCE_FIELDS_V1, BASE_FIELDS, CATALOG_VERSION, FIELDS, PERIODS, filing_url
+from annual_data import (ORIGINAL_ACCOUNTS, PRE_SECTOR_FIELDS, PRE_CHECK_FIELDS, ACCOUNTS, BALANCE_FIELDS,
+                         BALANCE_FIELDS_V1, BASE_FIELDS, CATALOG_VERSION, FIELDS, FIELDS_V1, PERIODS, filing_url)
 from annual_sources import current_snapshot
 from ifrs_data import IFRS_ACCOUNTS
 from statement_evidence import INDEX_FILE, INDEX_POLICY, SCHEMA
 from source_checks import DERIVED, DIRECT, VERIFICATION_POLICY
 from joint_history import JOINT_FILE
 from coverage_audit import SEARCH_FILE, coverage_index
+from financial_query import validate_revenue_confirmations
 
 BASE = "https://github.com/mlozanoqf/edgar/releases"
 FILES = ("issuers.parquet", "annual.parquet", "ifrs.parquet", "manifest.json")
@@ -51,7 +53,7 @@ def validate(folder, info):
     if info.get("history_policy"):
         columns_needed = PRE_CHECK_FIELDS if info.get("sector_policy") else PRE_SECTOR_FIELDS
     if info.get("verification_policy"):
-        if info["verification_policy"] != VERIFICATION_POLICY:
+        if info["verification_policy"] not in (1, VERIFICATION_POLICY):
             raise ValueError("La versión no tiene controles contables compatibles.")
         if not info.get("file_hashes"):
             raise ValueError("Faltan las huellas de los archivos verificados.")
@@ -59,7 +61,7 @@ def validate(folder, info):
         if (verified["amounts"] != verified["direct"] + verified.get("calculated", 0)
                 or verified["inputs"] < verified["amounts"] or verified["direct"] < info["observed"]):
             raise ValueError("El conteo de importes cotejados con SEC está incompleto.")
-        columns_needed = FIELDS
+        columns_needed = FIELDS_V1 if info["verification_policy"] == 1 else FIELDS
     if info.get("presentation"):
         evidence = info["presentation"]
         with pq.ParquetFile(folder / INDEX_FILE) as parquet:
@@ -73,7 +75,7 @@ def validate(folder, info):
         with pq.ParquetFile(folder / JOINT_FILE) as parquet:
             if (digest(folder / JOINT_FILE) != other["sha256"]
                     or parquet.metadata.num_rows != expected // info["issuers"] * other["issuers"]
-                    or set(FIELDS) - set(parquet.schema.names)):
+                    or set(columns_needed) - set(parquet.schema.names)):
                 raise ValueError("El historial separado de declarantes está incompleto.")
     for file, rows, columns in [
         ("issuers.parquet", info["issuers"], ("cik", "company", "ticker", "sic", "sicDescription",
@@ -86,6 +88,14 @@ def validate(folder, info):
                 raise ValueError(f"Versión incompleta en {file}.")
         if info.get("file_hashes") and digest(folder / file) != info["file_hashes"][file]:
             raise ValueError(f"Cambió el contenido verificado de {file}.")
+    if info.get("issuer_hash_policy"):
+        catalog = folder / "issuers.parquet"
+        if info["issuer_hash_policy"] != 1 or "source_sha256" not in pq.read_schema(catalog).names:
+            raise ValueError("Faltan huellas compatibles de las fuentes por emisor.")
+        hashes = pq.read_table(catalog, columns=["source_sha256"])["source_sha256"].drop_null().to_pylist()
+        if len(hashes) != info.get("issuer_hash_count") or any(
+                not isinstance(h, str) or not re.fullmatch("[a-f0-9]{64}", h) for h in hashes):
+            raise ValueError("Las huellas de las fuentes por emisor están incompletas.")
 
 
 def audit_verified(folder, info):
@@ -94,6 +104,15 @@ def audit_verified(folder, info):
         return
     actual = [0] * 10
     with duckdb.connect(config={"threads": 2, "memory_limit": "512MB"}) as db:
+        if info["verification_policy"] >= 2:
+            proof = db.execute("""
+                SELECT * FROM read_parquet(?)
+                WHERE coalesce(confirmation_tag, ytd_tag, confirmation_accession, confirmation_filed,
+                               confirmation_ytd_accession, confirmation_ytd_filed) IS NOT NULL
+            """, [str(folder / "annual.parquet")]).df()
+            validate_revenue_confirmations(proof)
+            if len(proof) != info["verified"].get("confirmed_revenue_quarters", 0):
+                raise ValueError("El número de confirmaciones de ingresos no coincide con la verificación.")
         for name in ("annual", "ifrs"):
             values = db.execute("""
                 SELECT count(value), count(*) FILTER (WHERE source_check=?),

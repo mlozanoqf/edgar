@@ -21,7 +21,8 @@ from sector_data import SECTOR_ACCOUNTS
 from ifrs_data import IFRS_FORMS, extract_ifrs, include_foreign_us_annual
 from annual_data import ACCOUNTS, BASIC, FORMS, CATALOG_VERSION, FIELDS, PERIODS, extract_statements, missing_rows
 from annual_sources import (add_issuer_history, current_snapshot, DEFAULT_ROOT, TICKERS, foreign_history,
-                            get_json, history, issuer_catalog, issuer_history, valid_contact, wait_for_sec)
+                            get_json, history, issuer_catalog, issuer_history, issuer_source_hash, valid_contact,
+                            wait_for_sec)
 from source_checks import VERIFICATION_POLICY, verify_sources
 from period_evidence import FISCAL_POLICY
 from statement_evidence import INDEX_FILE, INDEX_POLICY, prepare_index, read_index
@@ -156,6 +157,7 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of, *,
         ciks = sorted({int(item["cik_str"]) for item in tickers.values()})
         years = range(first, last + 1)
         metadata = []
+        issuer_hashes = {}
         ifrs_count = 0
         gaps_checked = 0
         gap_counts = Counter()
@@ -185,6 +187,8 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of, *,
                     controls, accepted = [], {}
                     filings = history(sub["filings"], first, lambda page: json.loads(subs_zip.read(page)),
                                       FORMS | IFRS_FORMS, controls=controls, accepted_at=accepted)
+                    issuer_hashes[f"{cik:010}"] = issuer_source_hash(
+                        facts, filings, controls, sub, statement_index, accepted, as_of)
                     metadata[-1]["foreign_forms"] = foreign_history(filings, as_of)
                     rows = extract_statements(cik, facts, filings, years, ACCOUNTS, as_of,
                                               statement_index=statement_index, accepted_at=accepted)
@@ -214,11 +218,14 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of, *,
                     cofilers["sha256"] = content_hash(stage / JOINT_FILE)
         if not statuses["observado"]:
             raise ValueError("Carga sin valores observados. Se conserva la versión anterior.")
-        issuer_catalog(tickers, pd.DataFrame(metadata)).to_parquet(stage / "issuers.parquet", index=False)
+        catalog = issuer_catalog(tickers, pd.DataFrame(metadata))
+        catalog["source_sha256"] = catalog.cik.map(issuer_hashes)
+        catalog.to_parquet(stage / "issuers.parquet", index=False)
         manifest = {
             "version": version, "catalog_version": CATALOG_VERSION, "as_of": as_of,
             "sector_policy": 1, "fiscal_policy": FISCAL_POLICY, "balance_policy": 2, "history_policy": 1,
             "verification_policy": VERIFICATION_POLICY, "verified": dict(verified), "presentation": presentation,
+            "issuer_hash_policy": 1, "issuer_hash_count": len(issuer_hashes),
             "cofilers": cofilers,
             "file_hashes": {name: content_hash(stage / name) for name in
                             ("annual.parquet", "ifrs.parquet", "issuers.parquet")},

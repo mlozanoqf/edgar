@@ -82,6 +82,103 @@ class Cases(unittest.TestCase):
     def verify(self, rows, index=None, day=CUTOFF):
         return verify_sources(1, rows, self.facts, self.reports, day, statement_index=index)
 
+    def revenue_change(self, annual_tag=NET, earlier="Revenues", common="Revenues"):
+        self.add(self.year, annual_tag, 100, YEAR)
+        self.add(self.three, earlier, 73, YEAR)
+        quarter = self.report(2025, "Q3", "2025-09-30", "2025-11-01")
+        annual = self.report(2025, "FY", "2025-12-31", "2026-02-15")
+        prev = self.add(quarter, common, 73, YEAR, end=self.three["end"])
+        whole = self.add(annual, common, 100, YEAR, end=self.year["end"])
+        return prev, whole
+
+    def test_identical_revenue_comparatives_authorize_only_the_original_difference(self):
+        prior, total = self.revenue_change()
+        day = total["filed"]
+        for cutoff in (CUTOFF, prior["filed"], "2026-02-14"):
+            self.assertIsNone(self.rows(cutoff=cutoff)[4]["value"])
+        rows = self.rows(cutoff=day)
+        q4 = rows[4]
+        self.assertEqual((q4["status"], q4["value"], q4["tag"], q4["ytd_tag"]),
+                         ("calculado_q4", "27", NET, "Revenues"))
+        self.assertEqual((q4["accession"], q4["ytd_accession"]), (self.year["accn"], self.three["accn"]))
+        self.assertEqual((q4["confirmation_tag"], q4["confirmation_accession"], q4["confirmation_ytd_accession"]),
+                         ("Revenues", total["accn"], prior["accn"]))
+        self.assertEqual(self.verify(rows, day=day)["confirmed_revenue_quarters"], 1)
+        frame = pd.DataFrame(rows).assign(ticker="EX", company="Example")
+        result = export_periods(frame, QUARTERS, reconciliations(frame))
+        last = result.loc[result.period.eq("Q4")].iloc[0]
+        self.assertEqual((last.value, last.estado_dato), ("27", "Revisar"))
+        self.assertIn(total["accn"], last.confirmation_url)
+        self.assertIn(prior["accn"], last.confirmation_ytd_url)
+        self.assertIn(prior["accn"], csv_for(result).decode())
+        for field, wrong in (("confirmation_tag", NET), ("confirmation_ytd_accession", self.three["accn"]),
+                             ("confirmation_filed", "2026-02-16"), ("ytd_tag", NET)):
+            bad = [r.copy() for r in rows]
+            bad[4][field] = wrong
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.verify(bad, day=day)
+            changed = frame.copy()
+            changed.loc[4, field] = wrong
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                export_periods(changed, QUARTERS, reconciliations(changed))
+        for field, wrong in (("annual_value", "101"), ("quality_flag", " "), ("unit", "EUR"),
+                             ("confirmation_accession", ""), ("value", None)):
+            changed = frame.copy()
+            changed.loc[4, field] = wrong
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                export_periods(changed, QUARTERS, reconciliations(changed))
+        for changed in (frame.drop(columns=["confirmation_tag", "ytd_tag"]),
+                        frame.assign(tag=frame.tag.mask(frame.period.eq("9M"), pd.NA))):
+            with self.assertRaises(ValueError):
+                export_periods(changed, QUARTERS, reconciliations(changed))
+        prior["val"] = 72
+        self.assertIsNone(self.rows(cutoff=day)[4]["value"])
+        with self.assertRaises(ValueError):
+            self.verify(rows, day=day)
+
+    def test_annual_and_nine_month_confirmations_need_exact_original_periods_and_currency(self):
+        # A request for Q4 alone must load both original tags even when
+        # both comparative disclosures use the annual tag.
+        _, total = self.revenue_change(common=NET)
+        day = total["filed"]
+        quarter = self.rows(periods=("Q4",), cutoff=day)
+        self.assertEqual(quarter[0]["value"], "27")
+        self.assertEqual(self.verify(quarter, day=day)["confirmed_revenue_quarters"], 1)
+        for change in ({"start": "2024-01-02"}, {"end": "2024-09-29"}, {"fp": "Q2"}, {"fy": 2024},
+                       {"segment": "Other"}, {"scenario": "Plan"}, {"form": "8-K"}, {"val": 73000}):
+            self.setUp()
+            prior, total = self.revenue_change(annual_tag="Revenues", earlier=NET)
+            self.assertEqual(self.rows(cutoff=total["filed"])[4]["value"], "27")
+            prior.update(change)
+            with self.subTest(change=change):
+                self.assertIsNone(self.rows(cutoff=total["filed"])[4]["value"])
+        self.setUp()
+        prior, total = self.revenue_change()
+        self.raw["Revenues"]["units"]["USD"].remove(prior)
+        self.raw["Revenues"]["units"]["EUR"] = [prior]
+        self.assertIsNone(self.rows(cutoff=total["filed"])[4]["value"])
+
+    def test_revenue_confirmation_rejects_changes_in_basis_control_and_original_filings(self):
+        for tag in ("RevenueFromContractWithCustomerIncludingAssessedTax", "RevenuesNetOfInterestExpense"):
+            self.setUp()
+            _, total = self.revenue_change(annual_tag=tag)
+            self.assertIsNone(self.rows(cutoff=total["filed"])[4]["value"])
+        self.setUp()
+        prior, total = self.revenue_change()
+        day = total["filed"]
+        rows = self.rows(cutoff=day)
+        add_issuer_history(rows, {"name": "New"}, [("2025-11-02", "2025-11-04", "x")], day)
+        self.assertEqual(rows[4]["status"], "cambio_control_confirmacion")
+        self.assertIsNone(rows[4]["value"])
+        self.assertIsNone(rows[4]["confirmation_tag"])
+        self.verify(rows, day=day)
+        self.report(2025, "Q3", "2025-09-30", "2025-11-15", "10-Q/A")
+        self.assertIsNone(self.rows(cutoff=day)[4]["value"])
+        self.setUp()
+        prior, total = self.revenue_change()
+        self.add(total, NET, 101, YEAR)
+        self.assertIsNone(self.rows(cutoff=day)[4]["value"])
+
     def test_cover_date_cannot_displace_a_corroborated_quarter(self):
         acc, form, close, filed = self.reports[1]
         self.reports[1] = acc, form, filed, filed

@@ -11,7 +11,7 @@ import pandas as pd
 import requests
 
 from ifrs_data import IFRS_FORMS, extract_ifrs, include_foreign_us_annual
-from annual_data import CATALOG_VERSION, FORMS, extract_statements, missing_rows, statement_filings, filing_url
+from annual_data import CATALOG_VERSION, CONFIRMATION_FIELDS, FORMS, extract_statements, missing_rows, statement_filings, filing_url
 from source_checks import verify_sources
 from sector_data import BANK_DIFFERENCE
 
@@ -143,9 +143,31 @@ def add_issuer_history(rows, sub, controls, as_of):
             at_close[end] = dict(name_at_close=name, control_report_date=date, control_accession=acc,
                                  control_filing_url=filing_url(row["cik"], acc) if acc else None)
         row.update(at_close[end])
+        if row.get("confirmation_tag") and any(row["ytd_start"] <= event <= row["confirmation_filed"]
+                                               for event, _ in events):
+            row.update(dict.fromkeys(CONFIRMATION_FIELDS))
+            row.update(status="cambio_control_confirmacion", value=None, tag=None, unit=None,
+                       value_evidence=None, quality_flag=None)
+            continue
         if (row["status"] in ("calculado_q4", "calculado_acumulados") and row["control_report_date"]
                 and row["ytd_end"] < row["control_report_date"] <= end):
             row.update(status="cambio_control_t4" if row["period"] == "Q4" else "cambio_control_trimestre", value=None, tag=None, unit=None)
+
+
+def issuer_source_hash(facts, filings, controls, sub, statement_index, accepted, as_of):
+    """Same inputs for the SEC API and monthly files, independent of other issuers.
+
+    Company Facts identifies the source response. The effective filing list,
+    acceptance times, control notices and presentation evidence additionally
+    identify the subset of reports available on the requested date.
+    """
+    eligible = sorted(r for r in filings if r[2] <= r[3] <= as_of)
+    accessions = {r[0] for r in eligible}
+    presentation = {a: statement_index[a] for a in accessions if statement_index and a in statement_index}
+    times = {a: accepted[a] for a in accessions if a in accepted}
+    events = sorted(r for r in controls if r[1] <= as_of)
+    evidence = [facts, eligible, events, sub.get("name"), sub.get("formerNames", []), presentation, times]
+    return hashlib.sha256(json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def live_rows(cik, years, accounts, as_of, contact, load=get_json, periods=("FY",), *,
@@ -179,12 +201,7 @@ def live_rows(cik, years, accounts, as_of, contact, load=get_json, periods=("FY"
             rows.extend(extract_ifrs(cik, facts, filings, years, as_of, accepted_at=accepted))
         add_issuer_history(rows, sub, controls, as_of)
         verify_sources(cik, rows, facts, filings, as_of, statement_index=statement_index, accepted_at=accepted)
-        # The same Company Facts can lead to a different selection when a
-        # primary statement is available. Include that evidence for this CIK.
-        presentation = {a: statement_index[a] for a, _, _, day in filings
-                        if statement_index and day <= as_of and a in statement_index}
-        evidence = [facts, sorted(filings), sorted(controls), sub.get("formerNames", []), presentation, accepted]
-        digest = hashlib.sha256(json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        digest = issuer_source_hash(facts, filings, controls, sub, statement_index, accepted, as_of)
         for row in rows:
             row.update(metadata)
             row["source_sha256"] = digest

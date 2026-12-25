@@ -4,10 +4,11 @@ import tempfile
 import unittest
 import zipfile
 
+import pandas as pd
 import requests
 
 from annual_data import ACCOUNTS, annual_filings, extract_annual
-from annual_sources import current_snapshot, live_rows, snapshot_rows
+from annual_sources import current_snapshot, issuer_source_hash, live_rows, snapshot_rows
 from build_annual_snapshot import build
 
 
@@ -153,7 +154,10 @@ class AnnualTests(unittest.TestCase):
             info = build(root, facts, subs, tickers, 2024, 2025, self.cutoff)
             folder, _ = current_snapshot(root)
             stored = snapshot_rows(folder, ["0000320193"], [2025], ["revenue"])
-            self.assertEqual(len(live[0].pop("source_sha256")), 64)
+            source = live[0].pop("source_sha256")
+            self.assertEqual(len(source), 64)
+            self.assertEqual(pd.read_parquet(folder / "issuers.parquet").source_sha256.tolist(), [source])
+            self.assertEqual(info["issuer_hash_count"], 1)
             self.assertEqual(live[0].pop("first_sec_filing"), "2023-11-03")
             self.assertIsNone(live[0].pop("foreign_forms"))
             self.assertEqual(live[0].pop("sic"), "3571")
@@ -165,3 +169,18 @@ class AnnualTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build(root, facts, subs, tickers, 2024, 2025, self.cutoff)
             self.assertEqual(current_snapshot(root)[0], folder)
+
+    def test_issuer_hash_tracks_active_reports_and_controls_independently_of_other_issuers(self):
+        filings = [("a", "10-K", "2023-12-31", "2024-02-01"), ("b", "10-Q", "2024-03-31", "2024-05-01")]
+
+        def digest(day, index=None, accepted=None, controls=()):
+            return issuer_source_hash(self.facts, filings, controls, self.sub, index, accepted or {}, day)
+
+        early = digest("2024-03-10")
+        self.assertEqual(early, digest("2024-03-11", index={"unrelated": "line"}, accepted={"b": "12:00"}))
+        self.assertNotEqual(early, digest("2024-05-01"))
+        self.assertNotEqual(early, digest("2024-03-10", index={"a": "line"}))
+        self.assertNotEqual(early, digest("2024-03-10", accepted={"a": "12:00"}))
+        event = [("2023-06-30", "2024-03-11", "c")]
+        self.assertEqual(early, digest("2024-03-10", controls=event))
+        self.assertNotEqual(early, digest("2024-03-11", controls=event))

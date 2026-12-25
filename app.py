@@ -24,7 +24,7 @@ from source_checks import VERIFICATION_POLICY
 from statement_evidence import INDEX_FILE, INDEX_POLICY, read_index
 from financial_query import (
     KEYS, suggested_accounts, account_coverage, apply_policy, csv_for, ifrs_export, ifrs_table, live_coverage, period_label, reconciliations,
-    export_periods, quality_summary, status_label, table_for, zipped_csv,
+    export_periods, quality_summary, status_label, table_for, validate_grid, zipped_csv,
 )
 
 cached_json = st.cache_data(ttl=3600, max_entries=20, show_spinner=False)(get_json)
@@ -187,7 +187,8 @@ def installed_evidence(root):
 
 def read_live(selected, years, contact, cutoff, root):
     # For a single company retain the published history to suggest years without a second query.
-    query_years = tuple(range(2009, int(cutoff[:4]) + 2)) if len(selected) == 1 else years
+    # A cutoff limits filings, not the shape of the requested panel.
+    query_years = tuple(range(2009, date.today().year + 2)) if len(selected) == 1 else years
     evidence, evidence_hash = installed_evidence(root)
     signature = (CATALOG_VERSION, VERIFICATION_POLICY, FISCAL_POLICY, INDEX_POLICY,
                  evidence_hash, tuple(selected.cik), query_years, cutoff)
@@ -377,6 +378,7 @@ def show_results(frame, accounts, periods, years, full_export=None):
         basis = [k for k in ("source_check", "statement_caption", "statement_tag", "statement_file",
                               "statement_row", "reported_fy", "value_evidence", "reported_value", "reported_tag",
                               "submissions_end", "ytd_form", "comparative_value", "comparative_filed", "comparative_url",
+                              "ytd_tag", "confirmation_tag", "confirmation_url", "confirmation_ytd_url",
                               "original_ytd_value", "original_ytd_filed", "original_ytd_filing_url", "original_ytd_component_inputs",
                               "balance_file", "balance_report", "balance_capitalization",
                               *COMPONENT_FIELDS, "cumulative_value", "ytd_value", "name_at_close", "control_report_date", "control_filing_url", "cash_check_tag", "cash_check_value", "asset_check_tag", "asset_check_value", "balance_check_assets_tag", *BALANCE_FIELDS) if k in detail and detail[k].notna().any()]
@@ -398,6 +400,10 @@ def show_results(frame, accounts, periods, years, full_export=None):
                                     "comparative_url": st.column_config.LinkColumn("Informe posterior", display_text="Ver"),
                                     "ytd_component_inputs": "Componentes del acumulado anterior",
                                     "ytd_form": "Informe del acumulado restado",
+                                    "ytd_tag": "Etiqueta del acumulado restado",
+                                    "confirmation_tag": "Etiqueta común posterior",
+                                    "confirmation_url": st.column_config.LinkColumn("Confirmación anual", display_text="10-K"),
+                                    "confirmation_ytd_url": st.column_config.LinkColumn("Confirmación de nueve meses", display_text="10-Q"),
                                     "cumulative_value": "Acumulado", "ytd_value": "Acumulado restado",
                                     "original_ytd_value": "Acumulado en el 10-Q original",
                                     "original_ytd_filed": "Fecha del 10-Q original",
@@ -600,9 +606,13 @@ def render_explorer():
                 st.error("No se pudo cargar el catálogo de la SEC. Revisa el contacto o vuelve a intentarlo.")
                 return
             with st.expander("Fecha de publicación"):
-                cutoff = st.date_input("Usar informes publicados hasta", max_value=date.today(),
-                                       min_value=date(2009, 1, 1)).isoformat()
-            first, last = 2009, int(cutoff[:4]) + 1
+                selected_date = st.date_input("Usar informes publicados hasta", max_value=date.today(),
+                                              min_value=date(2009, 1, 1))
+                if not selected_date:
+                    st.info("Elige una fecha de publicación válida.")
+                    return
+                cutoff = selected_date.isoformat()
+            first, last = 2009, date.today().year + 1
         else:
             folder, info = dataset
             issuers = cached_issuers(folder / "issuers.parquet")
@@ -768,7 +778,8 @@ def render_explorer():
             for rows in pages:
                 yield export_periods(rows, periods, reconciliations(rows))
 
-        return zipped_csv(batches(), filename, total * len(accounts))
+        return zipped_csv(batches(), filename, total * len(accounts),
+                          selection=(ciks, years, periods, accounts))
 
     page_size = max(1, 30000 // (len(years) * len(query_periods) * len(accounts)))
     paged = len(ciks) > page_size
@@ -779,7 +790,9 @@ def render_explorer():
                               format_func=lambda i: f"{i + 1} a {min(i + page_size, len(ciks))} de {len(ciks)}")
         shown = ciks[offset:offset + page_size]
     frame = read_page(shown)
-    if len(frame) != len(shown) * len(years) * len(query_periods) * len(accounts):
+    try:
+        validate_grid(frame, shown, years, query_periods, accounts)
+    except ValueError:
         st.error("La consulta devolvió una cuadrícula incompleta. Revisa la fuente seleccionada.")
         return
     show_results(frame, accounts, periods, years, full_export if paged else None)

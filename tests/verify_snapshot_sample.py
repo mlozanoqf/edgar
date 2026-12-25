@@ -19,7 +19,7 @@ import duckdb
 from annual_sources import SUBMISSIONS, current_snapshot, get_json, valid_contact
 from build_annual_snapshot import download_file
 from snapshot_release import digest, validate
-from verify_sec_filings import INSTANCE, annual_exhibit, verify_document
+from verify_sec_filings import INSTANCE, annual_exhibit, parsed_xml, taxonomy_name, verify_document
 
 
 def sample(folder, year):
@@ -100,12 +100,14 @@ def inline_set(body, fetch, *, required=(), companion=None):
     """Join contexts and amounts only within the same accession's local exhibits."""
     if exhibit := annual_exhibit(body):
         return fetch(exhibit)
-    root = ET.fromstring(body)
+    root, namespaces = parsed_xml(body)
     present = {el.get("name") for el in root.findall(".//{*}nonFraction")
                if el.get("name", "").startswith(("us-gaap:", "ifrs-full:"))}
     # A cover document may include the contexts and only a few note facts.
     # Find an exhibit only when we still need facts from this same filing.
-    if present and present.issuperset(required):
+    contexts = root.find(".//{*}context") is not None
+    units = root.find(".//{*}unit") is not None
+    if present and present.issuperset(required) and (not required or (contexts and units)):
         return body
     names = set()
     for tr in root.findall(".//{*}tr"):
@@ -115,19 +117,20 @@ def inline_set(body, fetch, *, required=(), companion=None):
                 name = link.get("href", "").split("#")[0]
                 if re.fullmatch(r"[\w-][\w.-]*\.html?", name, re.I):
                     names.add(name)
-    if len(names) != 1 and required and companion and not present:
-        # A split 40-F/A can contain no exhibit links, or references to
-        # earlier annual reports alongside the actual financial statements.
+    if len(names) != 1 and required and companion:
+        # A split report may have some facts on the cover (e.g. the
+        # number of shares) and all contexts in the other indexed part.
+        # Require an explicit, unique second input of the very same form.
         forms = {"".join(el.itertext()).strip() for el in root.findall(".//{*}nonNumeric")
                  if el.get("name") == "dei:DocumentType"}
         if len(forms) == 1 and (name := companion(forms.pop())):
             names = {name}
     if len(names) == 1:
         attached = fetch(names.pop())
-        extra = ET.fromstring(attached)
+        extra, other_bindings = parsed_xml(attached)
         if not extra.findall(".//{*}nonFraction"):
             return body
-        if not present and root.find(".//{*}context") is None and root.find(".//{*}unit") is None:
+        if not present and not contexts and not units:
             return attached
 
         def signature(node):
@@ -144,6 +147,16 @@ def inline_set(body, fetch, *, required=(), companion=None):
                     definition = signature(node)
                     if not key or definitions.setdefault(key, definition) != definition:
                         raise ValueError("Identificador de contexto o unidad incompatible entre documentos.")
+        # ElementTree drops prefixes used only in text and attributes.
+        # Keep the exact unit and taxonomy bindings of both source files.
+        for prefix, uris in other_bindings.items():
+            namespaces[prefix].update(uris)
+        for prefix, uris in namespaces.items():
+            if prefix and (prefix in ("iso4217", "us-gaap", "ifrs-full")
+                           or any(taxonomy_name(u) or u == "http://www.xbrl.org/2003/iso4217" for u in uris)):
+                if len(uris) != 1 or re.fullmatch(r"ns\d+", prefix):
+                    raise ValueError("Prefijo de moneda o taxonomía incompatible entre documentos.")
+                root.set("xmlns:" + prefix, next(iter(uris)))
         root.append(extra)
         return ET.tostring(root)
     return body

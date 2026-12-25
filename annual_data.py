@@ -9,7 +9,7 @@ from sector_data import (BANK_TOTAL, BANK_DIFFERENCE, COMPONENT_FIELDS, COMPONEN
                          component_value, verified_bank_sum)
 from period_evidence import (allowed_lengths, amended_focus, comparative_boundary, confirm_annual_sequence,
                              confirm_quarter_sequence, corroborate_periods, different_scale,
-                             index_represented_periods, latest_submission, missing_annual_context,
+                             index_represented_periods, latest_submission, missing_annual_context, one_year,
                              possible_length, reconcile_annual_labels)
 from statement_evidence import attach_headlines, attribution, PRESENTED_TOTALS
 from balance_evidence import (CAPITALIZATION, CONSOLIDATED_PARTNERS, CURRENT, EQUITY,
@@ -17,6 +17,8 @@ from balance_evidence import (CAPITALIZATION, CONSOLIDATED_PARTNERS, CURRENT, EQ
 
 CATALOG_VERSION = "statements-8"
 TAX_INCLUSIVE = "RevenueFromContractWithCustomerIncludingAssessedTax"
+REVENUE_COMPARISONS = frozenset({"Revenues", "SalesRevenueNet",
+                                 "RevenueFromContractWithCustomerExcludingAssessedTax"})
 REVENUE_BASES = {
     "RevenueFromContractWithCustomerExcludingAssessedTax": "Ingresos de contratos sin impuestos cobrados",
     "Revenues": "Ingresos totales · Revenues",
@@ -113,7 +115,7 @@ CASH_FIELDS = ("cash_check_tag", "cash_check_value")
 ASSET_FIELDS = ("asset_check_tag", "asset_check_value", "balance_check_assets_tag")
 PRE_SECTOR_FIELDS = BASE_FIELDS + BALANCE_FIELDS + HISTORY_FIELDS + CASH_FIELDS + ASSET_FIELDS
 PRE_CHECK_FIELDS = PRE_SECTOR_FIELDS + COMPONENT_FIELDS + ("cumulative_value",)
-CHECK_FIELDS = ("reported_fy", "submissions_end", "ytd_submissions_end",
+CHECK_FIELDS_V1 = ("reported_fy", "submissions_end", "ytd_submissions_end",
                 "original_ytd_value", "original_ytd_accession", "original_ytd_filed",
                 "original_ytd_filing_url", "original_ytd_component_inputs",
                 "statement_caption", "statement_tag", "statement_file", "statement_row",
@@ -121,7 +123,11 @@ CHECK_FIELDS = ("reported_fy", "submissions_end", "ytd_submissions_end",
                 "reported_tag", "value_evidence", "source_check", "quality_flag", "comparative_value",
                 "comparative_accession", "comparative_filed", "comparative_url",
                 "balance_file", "balance_report", "balance_layout", "balance_capitalization")
-FIELDS = PRE_CHECK_FIELDS + CHECK_FIELDS
+CONFIRMATION_FIELDS = ("ytd_tag", "confirmation_tag", "confirmation_accession", "confirmation_filed",
+                       "confirmation_ytd_accession", "confirmation_ytd_filed")
+CHECK_FIELDS = CHECK_FIELDS_V1 + CONFIRMATION_FIELDS
+FIELDS_V1 = PRE_CHECK_FIELDS + CHECK_FIELDS_V1
+FIELDS = FIELDS_V1 + CONFIRMATION_FIELDS
 CALCULATED = ("calculado_q4", "calculado_acumulados", "calculado_balance", "calculado_componentes")
 
 
@@ -1024,7 +1030,73 @@ def unchanged_accumulations(row, current, previous, first, total, ytd):
     return "Acumulados sin cambios entre original y enmienda. " + " · ".join(evidence) if evidence else None
 
 
-def derive_quarter(row, current, previous, first):
+def confirm_revenue_basis(row, first, total, ytd, calendar, facts, filings):
+    """Prove both original cumulative amounts on one basis, without substituting a later amount.
+
+    A new revenue label is not evidence of equivalence. Require two distinct
+    next-year originals to repeat the exact FY and nine-month amounts under
+    one common tag for the original intervals. Reject any conflicting version.
+    """
+    tags = {total["tag"], ytd["tag"]}
+    if (len(tags) != 2 or not tags <= REVENUE_COMPARISONS or total.get("quality_flag")
+            or ytd.get("quality_flag") or not Decimal(total["value"]) > Decimal(ytd["value"]) > 0):
+        return None
+    year, cutoff = row["fiscal_year"], row["as_of"]
+    sequence = [(y, p, calendar.get((y, p))) for y in (year, year+1) for p in ("Q3", "FY")]
+    for y, fp, report in sequence:
+        if (not report or report.form != ("10-K" if fp == "FY" else "10-Q")
+                or report.reported_fy != y or report.reported_fp not in (None, fp)
+                or report.original_end or report.transition_end
+                or ("net_interest" in report.entries and "noninterest_income" in report.entries)):
+            return None
+    prior, closing, next_q, next_k = (r for _, _, r in sequence)
+    if (not one_year(prior, next_q) or not one_year(closing, next_k)
+            or not prior.end <= prior.filed < closing.end <= closing.filed < next_q.end
+            or not next_q.end <= next_q.filed < next_k.end <= next_k.filed <= cutoff):
+        return None
+    submissions = {(a, form, filed): end for a, form, end, filed in filings
+                   if form in FORMS and end <= filed <= cutoff}
+    for _, _, report in sequence:
+        if sum(end == report.end and form.startswith(report.form)
+               for (_, form, _), end in submissions.items()) != 1:
+            return None
+    if any(form.startswith("10-KT") and first <= end <= next_k.end
+           for (_, form, _), end in submissions.items()):
+        return None
+
+    amounts = {closing.end: Decimal(total["value"]), prior.end: Decimal(ytd["value"])}
+    labels = defaultdict(set)
+    concepts = facts["facts"].get("us-gaap", {})
+    for tag in REVENUE_BASES:
+        for item in concepts.get(tag, {}).get("units", {}).get("USD", ()):
+            acc, form, day = item.get("accn"), item.get("form"), item.get("filed")
+            end = item.get("end")
+            if ((acc, form, day) not in submissions or item.get("segment") or item.get("scenario")
+                    or item.get("val") is None):
+                continue
+            if item.get("start") == row["start"] and end == closing.end:
+                return None  # a separate Q4 disclosure must not be displaced
+            if item.get("start") != first or end not in amounts:
+                continue
+            if Decimal(str(item["val"])) != amounts[end]:
+                return None
+            if (acc, end) in ((next_k.accession, closing.end), (next_q.accession, prior.end)):
+                if str(item.get("fy")) != str(year+1) or item.get("fp") != ("FY" if end == closing.end else "Q3"):
+                    return None
+                labels[end].add(tag)
+    common = tags & labels[closing.end] & labels[prior.end]
+    if len(common) != 1:
+        return None
+    concept, = common
+    return dict(ytd_tag=ytd["tag"], confirmation_tag=concept,
+                confirmation_accession=next_k.accession, confirmation_filed=next_k.filed,
+                confirmation_ytd_accession=next_q.accession, confirmation_ytd_filed=next_q.filed,
+                value_evidence=(f"Importes originales del anual y nueve meses confirmados bajo {concept} "
+                                f"en 10-K {next_k.accession} y 10-Q {next_q.accession}."),
+                quality_flag="Cambio de etiqueta verificado en dos comparativos posteriores")
+
+
+def derive_quarter(row, current, previous, first, *, calendar=None, facts=None, filings=()):
     """Residual only for additive monetary concepts with matching annual and YTD facts."""
     fourth = row["period"] == "Q4"
     if (not first or not previous or current.form.removesuffix("/A") != ("10-K" if fourth else "10-Q")
@@ -1055,7 +1127,11 @@ def derive_quarter(row, current, previous, first):
                 total.update(a)
                 ytd.update(b)
                 break
-    if ytd["status"] != required or ytd["tag"] != total["tag"]:
+    confirmation = None
+    if (calendar and fourth and account == "revenue" and not amended and ytd["status"] == "observado"
+            and ytd["tag"] != total["tag"]):
+        confirmation = confirm_revenue_basis(row, first, total, ytd, calendar, facts, filings)
+    if ytd["status"] != required or (ytd["tag"] != total["tag"] and not confirmation):
         row["status"] = "sin_base_q4_compatible" if fourth else "sin_acumulados_compatibles"
         return
     if amended:
@@ -1088,6 +1164,8 @@ def derive_quarter(row, current, previous, first):
         row["status"] = "ingreso_t4_no_verificado" if fourth else "ingreso_trimestral_no_verificado"
         return
     row.update(total)
+    if confirmation:
+        row.update(confirmation)
     if account == "bank_income":
         row["ytd_component_inputs"] = chosen["component_inputs"]
     if account == "revenue":
@@ -1129,6 +1207,7 @@ def extract_statements(cik, facts, filings, years, accounts, as_of, periods=PERI
         return missing_rows(cik, years, accounts, as_of, "cik_no_verificable", periods)
     if int(facts["cik"]) != int(cik):
         return missing_rows(cik, years, accounts, as_of, "cik_incompatible", periods)
+    filings = tuple(filings)
     calendar, errors, rejected = fiscal_reports(facts, filings, as_of, statement_index, accepted_at=accepted_at)
     rows = []
     for year in years:
@@ -1185,7 +1264,8 @@ def extract_statements(cik, facts, filings, years, accounts, as_of, periods=PERI
                             if check_q4:
                                 check_repeated_annual(row, report, previous, first)
                             else:
-                                derive_quarter(row, report, previous, first)
+                                derive_quarter(row, report, previous, first, calendar=calendar, facts=facts,
+                                               filings=filings)
                 rows.append(row)
     return rows
 
