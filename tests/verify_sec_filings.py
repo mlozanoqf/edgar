@@ -1,5 +1,6 @@
 """Optional live validation against the original inline XBRL. Requires a SEC contact."""
 import os
+import re
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 from decimal import Decimal
@@ -17,12 +18,35 @@ CASES = {
     802481: ("FY", "Q1", "Q2", "Q3"),
     104169: ("FY", "Q2"),
     19617: ("FY", "Q2"),
+    72971: ("FY", "Q2"),
+    35527: ("FY", "Q2"),
+    4962: ("FY", "Q2"),
+    5272: ("FY", "Q2"),
+    1063761: ("FY", "Q2"),
+    1423902: ("FY", "Q2"),
+    1326160: ("FY", "Q2"),
     1874178: ("FY", "Q2"),
     1045810: ("FY", "Q2"),
     1067983: ("FY", "Q2"),
     1713445: ("FY", "Q2"),
 }
 CUTOFF = "2026-12-10"
+
+
+def annual_exhibit(document):
+    """A split inline report can put all contexts in the attached annual report."""
+    root = ET.fromstring(document)
+    if root.find(".//{*}context") is not None:
+        return None
+    candidates = set()
+    for link in root.findall(".//{*}a"):
+        label = " ".join("".join(link.itertext()).lower().split())
+        name = link.get("href", "").split("#", 1)[0]
+        # Only an unambiguous, local HTML attachment in this exact accession.
+        if ("annual report" in label
+                and re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\.html?", name, re.I)):
+            candidates.add(name)
+    return next(iter(candidates)) if len(candidates) == 1 else None
 
 
 def statement_evidence(document):
@@ -90,11 +114,19 @@ def verify(cik, periods, contact, year=2025):
         accession = next(r["accession"] for r in rows if r["period"] == period)
         if year == 2020:
             assert accession == "0000100493-21-000009"
-        url = f"https://www.sec.gov/Archives/edgar/data/{cik}/{accession.replace('-', '')}/{documents[accession]}"
-        wait_for_sec()
-        response = requests.get(url, headers={"User-Agent": contact}, timeout=45)
-        response.raise_for_status()
-        counts.update(verify_document(response.content, [r for r in rows if r["accession"] == accession]))
+        base = f"https://www.sec.gov/Archives/edgar/data/{cik}/{accession.replace('-', '')}/"
+
+        def download(name):
+            wait_for_sec()
+            response = requests.get(base + name, headers={"User-Agent": contact}, timeout=45)
+            response.raise_for_status()
+            return response.content
+
+        content = download(documents[accession])
+        if period == "FY" and (exhibit := annual_exhibit(content)):
+            content = download(exhibit)
+            counts["exhibits"] += 1
+        counts.update(verify_document(content, [r for r in rows if r["accession"] == accession]))
         counts["documents"] += 1
     return counts
 

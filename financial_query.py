@@ -110,7 +110,7 @@ def account_coverage(coverage, total):
 RELATED = {
     "cash": ("bank_cash", "cash_only", "cash_with_restrictions"),
     "equity": ("total_equity", "partners_capital", "members_equity"),
-    "revenue": ("bank_income", "net_interest", "premiums", "lease_income", "investment_income"),
+    "revenue": ("premiums", "lease_income", "investment_income"),
     "operating_income": ("pretax",),
     "net_income": ("profit_loss", "income_common"),
 }
@@ -121,18 +121,25 @@ def suggested_accounts(counts):
     selected = set(BASIC)
     n = counts.available.to_dict()
     for main, choices in RELATED.items():
-        if main == "revenue" and not n["noninterest_income"]:
-            choices = tuple(k for k in choices if k != "net_interest")
+        if main == "revenue":
+            # A bank can also have rental income. Suggest its complete breakdown
+            # before an incidental line even if the latter has more periods.
+            if n["net_interest"] and n["noninterest_income"]:
+                choices = ("bank_income", "net_interest", "noninterest_income")
+            elif n["bank_income"]:
+                choices = ("bank_income",)
+            elif n["premiums"] > n[main]:
+                choices = ("premiums",)
         best = max(choices, key=lambda key: n[key])
         if n[best] <= n[main]:
             continue
         if not n[main]:
             selected.discard(main)
         selected.add(best)
-        if best == "net_interest" and n["noninterest_income"]:
-            selected.add("noninterest_income")
-        if best == "net_interest" and n["bank_income"]:
-            selected.add("bank_income")
+        if best in ("net_interest", "noninterest_income"):
+            selected.update(("net_interest", "noninterest_income"))
+            if n["bank_income"]:
+                selected.add("bank_income")
     return [key for key in ACCOUNTS if key in selected]
 
 

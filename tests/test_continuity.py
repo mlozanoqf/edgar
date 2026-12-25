@@ -257,3 +257,20 @@ class ContinuityTests(unittest.TestCase):
         self.assertFalse({"revenue", "operating_income", "cash", "equity"} & set(selected))
         counts.at["noninterest_income", "available"] = 0
         self.assertNotIn("net_interest", suggested_accounts(counts))
+
+    def test_suggestions_do_not_prefer_incidental_lines_to_sector_disclosures(self):
+        from annual_data import ACCOUNTS
+        from financial_query import suggested_accounts
+        counts = pd.DataFrame(0, index=ACCOUNTS.keys(), columns=["available"])
+        counts.loc[["noninterest_income", "lease_income"], "available"] = 24
+        counts.at["net_interest", "available"] = 21
+        counts.at["revenue", "available"] = 20
+        selected = suggested_accounts(counts)
+        self.assertTrue({"net_interest", "noninterest_income", "revenue"} <= set(selected))
+        self.assertNotIn("lease_income", selected)
+        counts.loc[["net_interest", "noninterest_income"], "available"] = 0
+        counts.at["investment_income", "available"] = 24
+        counts.at["premiums", "available"] = 23
+        selected = suggested_accounts(counts)
+        self.assertIn("premiums", selected)
+        self.assertNotIn("investment_income", selected)
