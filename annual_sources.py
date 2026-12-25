@@ -11,7 +11,7 @@ import pandas as pd
 import requests
 
 from ifrs_data import IFRS_FORMS, extract_ifrs, include_foreign_us_annual
-from annual_data import CATALOG_VERSION, FORMS, extract_statements, missing_rows, statement_filings
+from annual_data import CATALOG_VERSION, FORMS, extract_statements, missing_rows, statement_filings, filing_url
 
 TICKERS = "https://www.sec.gov/files/company_tickers.json"
 SUBMISSIONS = "https://data.sec.gov/submissions/"
@@ -82,17 +82,57 @@ def issuer_history(sub, as_of):
     return {"first_sec_filing": first, "foreign_forms": ", ".join(sorted(foreign)) or None}
 
 
-def history(filing_data, first_year, load_page, forms=FORMS):
-    # Include the previous fiscal closing date, including January year ends.
-    filings = list(statement_filings(filing_data["recent"], forms))
+def history(filing_data, first_year, load_page, forms=FORMS, *, controls=None):
+    # Read the rows of every required SEC index page just once.
+    def collect(block):
+        if controls is not None and "items" in block:
+            for acc, form, end, filed, items in zip(*(block[k] for k in
+                    ("accessionNumber", "form", "reportDate", "filingDate", "items")), strict=True):
+                if (form in ("8-K", "8-K/A") and "5.01" in (items or "").replace(" ", "").split(",")
+                        and acc and end and filed and end <= filed):
+                    controls.append((end, filed, acc))
+        return list(statement_filings(block, forms))
+
+    filings = collect(filing_data["recent"])
     for page in filing_data["files"]:
         if page.get("filingTo", "9999") < f"{first_year-2:04d}-01-01":
             continue
         name = page["name"]
         if not re.fullmatch(r"CIK\d{10}-submissions-\d+\.json", name):
             raise ValueError("Nombre de archivo histórico SEC inesperado")
-        filings.extend(statement_filings(load_page(name), forms))
+        filings.extend(collect(load_page(name)))
     return filings
+
+
+def add_issuer_history(rows, sub, controls, as_of):
+    """Attribute observations to the name at close, and separate 8-K Item 5.01 intervals.
+
+    A rename does not establish a control change. Conversely a filing announcing
+    a change of control is a comparability warning, not a new incorporation date.
+    """
+    events = sorted({(end, acc) for end, filed, acc in controls if filed <= as_of})
+    names = [(n["from"][:10], n["to"][:10], n["name"]) for n in sub.get("formerNames", [])
+             if n.get("from") and n.get("to") and n.get("name")]
+    if not names and not events:
+        return
+    last_former = max((end for _, end, _ in names), default="")
+    current_name = sub.get("name")
+    at_close = {}
+    for row in rows:
+        end = row["end"]
+        if not end:
+            continue
+        if end not in at_close:
+            candidates = {name for start, stop, name in names if start <= end <= stop}
+            name = (next(iter(candidates)) if len(candidates) == 1
+                    else current_name if end > last_former else None)
+            date, acc = max((event for event in events if event[0] <= end), default=(None, None))
+            at_close[end] = dict(name_at_close=name, control_report_date=date, control_accession=acc,
+                                 control_filing_url=filing_url(row["cik"], acc) if acc else None)
+        row.update(at_close[end])
+        if (row["status"] == "calculado_q4" and row["control_report_date"]
+                and row["ytd_end"] < row["control_report_date"] <= end):
+            row.update(status="cambio_control_t4", value=None, tag=None, unit=None)
 
 
 def live_rows(cik, years, accounts, as_of, contact, load=get_json, periods=("FY",), *, include_ifrs=False):
@@ -107,8 +147,9 @@ def live_rows(cik, years, accounts, as_of, contact, load=get_json, periods=("FY"
             raise ValueError("CIK inconsistente en Submissions")
         metadata = issuer_history(sub, as_of)
         metadata.update(sic=str(sub["sic"]) if sub.get("sic") else None, sicDescription=sub.get("sicDescription"))
+        controls = []
         filings = history(sub["filings"], min(years), lambda name: load(SUBMISSIONS + name, contact),
-                          FORMS | IFRS_FORMS if include_ifrs else FORMS)
+                          FORMS | IFRS_FORMS if include_ifrs else FORMS, controls=controls)
         if include_ifrs:
             metadata["foreign_forms"] = foreign_history(filings, as_of)
         try:
@@ -121,8 +162,9 @@ def live_rows(cik, years, accounts, as_of, contact, load=get_json, periods=("FY"
         if include_ifrs and metadata["foreign_forms"]:
             include_foreign_us_annual(cik, facts, filings, as_of, rows)
             rows.extend(extract_ifrs(cik, facts, filings, years, as_of))
+        add_issuer_history(rows, sub, controls, as_of)
         # Fingerprint the exact facts and filing index used by this live query.
-        digest = hashlib.sha256(json.dumps([facts, sorted(filings)], sort_keys=True,
+        digest = hashlib.sha256(json.dumps([facts, sorted(filings), sorted(controls), sub.get("formerNames", [])], sort_keys=True,
                                            separators=(",", ":")).encode()).hexdigest()
         for row in rows:
             row.update(metadata)

@@ -50,6 +50,13 @@ ACCOUNTS = {
 BASIC = ("assets", "liabilities", "equity", "cash", "revenue", "operating_income", "net_income")
 # Exact XBRL inputs for independent checks. They are not extra choices in the UI.
 SUPPORT = {
+    "_noncurrent_assets": ("", "instant", ("AssetsNoncurrent", "NoncurrentAssets")),
+    "_cash_only": ("", "instant", ("Cash",)),
+    "_equivalents": ("", "instant", ("CashEquivalentsAtCarryingValue",)),
+    "_cash_including_restricted": ("", "instant", ("CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",)),
+    "_restricted": ("", "instant", ("RestrictedCashAndCashEquivalentsAtCarryingValue",
+                                      "RestrictedCashAndCashEquivalentsNoncurrent", "RestrictedCash",
+                                      "RestrictedCashCurrent", "RestrictedCashNoncurrent")),
     "_operating_lease": ("", "instant", ("OperatingLeaseLiabilityNoncurrent",)),
     "_finance_lease": ("", "instant", ("FinanceLeaseLiabilityNoncurrent",)),
     "_other_noncurrent": ("", "instant", ("OtherLiabilitiesNoncurrent",
@@ -73,7 +80,7 @@ QUARTERS = ("Q1", "Q2", "Q3", "Q4")
 CUMULATIVE = ("Q1", "H1", "9M", "FY")
 PERIODS = ("FY", *QUARTERS, "H1", "9M")
 REPORT_PERIOD = {"FY": "FY", "Q1": "Q1", "Q2": "Q2", "Q3": "Q3", "Q4": "FY", "H1": "Q2", "9M": "Q3"}
-FORMS = {"10-K", "10-K/A", "10-Q", "10-Q/A"}
+FORMS = {"10-K", "10-K/A", "10-Q", "10-Q/A", "10-KT", "10-KT/A"}
 BASE_FIELDS = ("cik", "fiscal_year", "period", "account", "value", "unit", "status", "start", "end",
           "form", "filed", "accession", "filing_url", "taxonomy", "tag", "context_ref",
           "as_of", "catalog_version", "reported_units", "annual_value", "ytd_value", "ytd_start",
@@ -82,7 +89,10 @@ BASE_FIELDS = ("cik", "fiscal_year", "period", "account", "value", "unit", "stat
 BALANCE_FIELDS_V1 = ("balance_formula", "balance_inputs", "balance_control", "current_value", "noncurrent_value", "balance_check_tag",
                   "balance_check_assets", "balance_check_equity")
 BALANCE_FIELDS = BALANCE_FIELDS_V1 + ("balance_check_redeemable",)
-FIELDS = BASE_FIELDS + BALANCE_FIELDS
+HISTORY_FIELDS = ("name_at_close", "control_report_date", "control_accession", "control_filing_url")
+CASH_FIELDS = ("cash_check_tag", "cash_check_value")
+ASSET_FIELDS = ("asset_check_tag", "asset_check_value", "balance_check_assets_tag")
+FIELDS = BASE_FIELDS + BALANCE_FIELDS + HISTORY_FIELDS + CASH_FIELDS + ASSET_FIELDS
 CALCULATED = ("calculado_q4", "calculado_balance")
 
 
@@ -94,7 +104,7 @@ def statement_filings(block, forms=FORMS):
 
 
 def annual_filings(block):
-    return (row for row in statement_filings(block) if row[1].startswith("10-K"))
+    return (row for row in statement_filings(block) if row[1] in ("10-K", "10-K/A"))
 
 
 def empty_row(cik, year, account, as_of, status, period="FY"):
@@ -117,6 +127,7 @@ class Report:
     entries: dict
     period_evidence: str | None = None
     reported_fp: str | None = None
+    transition_end: str | None = None
 
 
 def filing_url(cik, accession):
@@ -239,6 +250,47 @@ def conflicting_closes(calendar):
     return conflicts
 
 
+def transition_boundaries(groups, transitions, errors):
+    """Use a short 10-KT only as an evidenced boundary between full annual reports."""
+    for (year, period), annual in groups.items():
+        if period != "FY" or len(annual) != 1 or (year, period) in errors:
+            continue
+        previous = groups.get((year - 1, "FY"), [])
+        if len(previous) != 1 or (year - 1, "FY") in errors:
+            continue
+        prior, current = previous[0], annual[0]
+        candidates = [r for r in transitions if prior.end < r.end < current.end]
+        if len(candidates) != 1 or candidates[0].form != "10-KT":
+            continue
+        bridge = candidates[0]
+        if not prior.filed < bridge.filed < current.filed:
+            continue
+        first = date.fromisoformat(prior.end) + timedelta(days=1)
+        new_start = date.fromisoformat(bridge.end) + timedelta(days=1)
+        if not 0 < (new_start - first).days < 364:
+            continue
+        if (date.fromisoformat(current.end) - date.fromisoformat(bridge.end)).days not in allowed_lengths("FY"):
+            continue
+        # Both adjacent reports must supply the same monetary concept with the
+        # precise start date. A change in reported fiscal labels alone is insufficient.
+        for key in ("revenues_total", "contract_revenue", "net_sales", "operating_income", "net_income"):
+            short = select_value(bridge, key, first.isoformat())
+            full = select_value(current, key, new_start.isoformat())
+            if short["status"] == full["status"] == "observado":
+                break
+        else:
+            continue
+        current.transition_end = bridge.end
+        evidence = (f"Cambio de ejercicio. 10-KT {bridge.accession} del {first} al {bridge.end}. "
+                    f"Inicio del ejercicio completo {new_start} verificado en {current.accession}.")
+        current.period_evidence = evidence
+        for quarter in QUARTERS[:3]:
+            items = groups.get((year, quarter), [])
+            items[:] = [r for r in items if not prior.end < r.end <= bridge.end]
+            for item in items:
+                item.period_evidence = " ".join(filter(None, [item.period_evidence, evidence]))
+
+
 def fiscal_reports(facts, filings, as_of):
     """Identify one filing per fiscal close, independently of the accounts requested."""
     reports = {a: Report(a, form, end, filed, defaultdict(list)) for a, form, end, filed in filings
@@ -262,6 +314,10 @@ def fiscal_reports(facts, filings, as_of):
                     for account in accounts:
                         report.entries[account].append((tag, unit, fact.get("start"), fact["val"]))
 
+    # A transition report is neither a calendar FY nor a duplicate 10-K.
+    transitions = [r for r in reports.values() if r.form.startswith("10-KT")]
+    for r in transitions:
+        del reports[r.accession]
     by_close = defaultdict(list)
     for report in reports.values():
         if not report.form.endswith("/A") or any(k in ACCOUNTS for k in report.entries):
@@ -299,6 +355,8 @@ def fiscal_reports(facts, filings, as_of):
         else:
             by_period[key].append(newest[0])
     by_period = verify_fiscal_years(by_period, errors, reports.values())
+    if transitions:
+        transition_boundaries(by_period, transitions, errors)
     calendar = {}
     rejected = {}
     for key, group in by_period.items():
@@ -455,7 +513,9 @@ def period_start(calendar, year, period, end):
         previous = calendar.get((year, QUARTERS[QUARTERS.index(period) - 1]))
     if previous is None:
         return None
-    close = date.fromisoformat(previous.end)
+    annual = calendar.get((year, "FY"))
+    boundary = annual.transition_end if annual and period in CUMULATIVE else None
+    close = date.fromisoformat(boundary or previous.end)
     days = (date.fromisoformat(end) - close).days
     if days in allowed_lengths(period):
         return (close + timedelta(days=1)).isoformat()
@@ -472,17 +532,58 @@ def select_value(report, account, start):
     if not usd:
         return {"status": "unidad_incompatible", "reported_units": units}
     if account == "revenue":
-        # The tax-inclusive basis is a separate disclosure. Use it for the
-        # headline only when the filing supplies no total or net-basis USD fact.
+        # The consolidated US GAAP total is a different economic concept
+        # from contract income and net sales. Never rank amounts by size.
+        # Keep all facts for the chosen tag so conflicting totals stay missing.
+        totals = [x for x in usd if x[0] == "Revenues"]
         primary = [x for x in usd if x[0] != TAX_INCLUSIVE]
-        if primary:
-            usd = primary
+        usd = totals or primary or usd
     if len({Decimal(str(x[3])) for x in usd}) > 1:
         return {"status": "valor_ambiguo", "reported_units": units}
     tags = CONCEPTS[account][2]
     tag, unit, _, value = min(usd, key=lambda x: tags.index(x[0]))
     return {"status": "observado", "tag": tag, "taxonomy": "us-gaap", "value": str(value),
             "unit": unit, "reported_units": units}
+
+
+def verify_assets(row, report):
+    """Accept the current subtotal only if it exhausts the entire reported balance."""
+    if row["status"] != "cuenta_ausente" or "current_assets" not in report.entries:
+        return
+    current = select_value(report, "current_assets", None)
+    total = select_value(report, "_balance_total", None)
+    if current["status"] != "observado" or total["status"] != "observado":
+        return
+    if "_noncurrent_assets" in report.entries:
+        other = select_value(report, "_noncurrent_assets", None)
+        if other["status"] != "observado" or Decimal(other["value"]) != 0:
+            return
+    if Decimal(current["value"]) == Decimal(total["value"]) >= 0:
+        row.update(current, asset_check_tag=total["tag"], asset_check_value=total["value"])
+
+
+def verify_cash(row, report):
+    """Use reported Cash only with independent evidence that equivalents add nothing."""
+    if row["status"] != "cuenta_ausente" or "_cash_only" not in report.entries:
+        return
+    cash = select_value(report, "_cash_only", None)
+    if cash["status"] != "observado" or Decimal(cash["value"]) < 0:
+        return
+    if "_equivalents" in report.entries:
+        check = select_value(report, "_equivalents", None)
+        if check["status"] != "observado" or Decimal(check["value"]) != 0:
+            return
+    else:
+        # Cash <= unrestricted cash plus equivalents <= the wider cash-flow total.
+        # Equality of both endpoints identifies the requested amount at filed precision.
+        check = select_value(report, "_cash_including_restricted", None)
+        if check["status"] != "observado" or Decimal(check["value"]) != Decimal(cash["value"]):
+            return
+        if "_restricted" in report.entries:
+            restricted = select_value(report, "_restricted", None)
+            if restricted["status"] != "observado" or Decimal(restricted["value"]) != 0:
+                return
+    row.update(cash, cash_check_tag=check["tag"], cash_check_value=check["value"])
 
 
 def liability_total(row, amounts, taxonomy, unit):
@@ -514,7 +615,7 @@ def liability_total(row, amounts, taxonomy, unit):
                balance_inputs=json.dumps({tag: str(v) for tag, v in parts}, separators=(",", ":")),
                current_value=str(current[1]), noncurrent_value=str(long_term),
                balance_check_redeemable=str(separate) if redeemable else None,
-               balance_check_tag=equity[0], balance_check_equity=str(equity[1]), balance_check_assets=str(assets[1]))
+               balance_check_assets_tag=assets[0], balance_check_tag=equity[0], balance_check_equity=str(equity[1]), balance_check_assets=str(assets[1]))
     if row["value"] is None:
         row.update(status="calculado_balance", unit=unit, reported_units=unit, value=str(candidate),
                    taxonomy=taxonomy, tag=None, balance_control="Calculado y conciliado")
@@ -545,6 +646,11 @@ def us_liabilities(row, report):
         noncurrent = ["_debt_with_leases", "_other_noncurrent"]
         if "_other_only" in entries and "_deferred_tax" in entries:
             noncurrent.append("_deferred_tax")
+    elif not any(k in entries for k in ("long_term_debt", "_debt_with_leases", "_operating_lease",
+                                         "_finance_lease", "_other_than_debt", "_other_noncurrent", "_deferred_tax")):
+        # A current subtotal may be the entire liability side. The independent
+        # asset, equity and balance checks below must still tie to the dollar.
+        noncurrent = []
     else:
         return
     amounts = {"noncurrent": []}
@@ -555,6 +661,8 @@ def us_liabilities(row, report):
         roles.append(("redeemable", "_redeemable"))
     for role, account in roles:
         value = select_value(report, account, None)
+        if role == "assets":
+            verify_assets(value, report)
         if value["status"] != "observado":
             return
         pair = (value["tag"], Decimal(value["value"]))
@@ -577,11 +685,30 @@ def calculate_q4(row, annual, third, annual_start):
     if total["status"] != "observado":
         row.update(total)
         return
+    if account == "revenue" and ytd["status"] == "observado" and total["tag"] != ytd["tag"]:
+        # A duplicate tag can bridge the two reports only when it represents
+        # exactly the selected headline amount at BOTH dates.
+        for key in ("contract_revenue", "net_sales"):
+            a, b = select_value(annual, key, annual_start), select_value(third, key, annual_start)
+            if (a["status"] == b["status"] == "observado"
+                    and Decimal(a["value"]) == Decimal(total["value"])
+                    and Decimal(b["value"]) == Decimal(ytd["value"])):
+                total, ytd = a, b
+                break
     if ytd["status"] != "observado" or ytd["tag"] != total["tag"]:
         row["status"] = "sin_base_q4_compatible"
         return
+    difference = Decimal(total["value"]) - Decimal(ytd["value"])
+    if (account in ("revenue", "revenues_total", "contract_revenue", "net_sales", "contract_revenue_incl_tax")
+            and difference < 0):
+        # A disposal or a recast can make the annual perimeter smaller than
+        # that of the earlier 10-Q. Preserve negative *reported* quarters.
+        row.update(status="ingreso_t4_no_verificado", annual_value=total["value"], ytd_value=ytd["value"],
+                   ytd_start=annual_start, ytd_end=third.end, ytd_accession=third.accession,
+                   ytd_filed=third.filed, ytd_filing_url=filing_url(row["cik"], third.accession))
+        return
     row.update(total)
-    row.update(status="calculado_q4", value=str(Decimal(total["value"]) - Decimal(ytd["value"])),
+    row.update(status="calculado_q4", value=str(difference),
                annual_value=total["value"], ytd_value=ytd["value"], ytd_start=annual_start,
                ytd_end=third.end, ytd_accession=third.accession, ytd_filed=third.filed,
                ytd_filing_url=filing_url(row["cik"], third.accession))
@@ -628,6 +755,10 @@ def extract_statements(cik, facts, filings, years, accounts, as_of, periods=PERI
                     row.update(select_value(report, account, row["start"]))
                     if account == "liabilities":
                         us_liabilities(row, report)
+                    elif account == "cash":
+                        verify_cash(row, report)
+                    elif account == "assets":
+                        verify_assets(row, report)
                     if period == "Q4" and duration and row["status"] == "periodo_incompatible":
                         annual_start = period_start(calendar, year, "FY", report.end)
                         third = calendar.get((year, "Q3"))

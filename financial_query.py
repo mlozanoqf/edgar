@@ -5,7 +5,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import pandas as pd
 
-from annual_data import ACCOUNTS, BALANCE_FIELDS, CALCULATED, REVENUE_BASES
+from annual_data import ACCOUNTS, BALANCE_FIELDS, CALCULATED, HISTORY_FIELDS, REVENUE_BASES
 from ifrs_data import IFRS_ACCOUNTS
 
 SCALES = {"Millones": 1_000_000, "USD": 1, "Miles de USD": 1_000, "Millones de USD": 1_000_000}
@@ -28,6 +28,8 @@ REASONS = {
     "valor_ambiguo": "Hay importes distintos para el mismo concepto y periodo",
     "inicio_anual_no_verificado": "No se pudo verificar el inicio del ejercicio",
     "inicio_trimestral_no_verificado": "No se pudo verificar el inicio del trimestre",
+    "cambio_control_t4": "Cambio de control entre los dos informes. T4 sin calcular",
+    "ingreso_t4_no_verificado": "El acumulado de nueve meses supera los ingresos anuales. T4 sin verificar",
     "sin_base_q4_compatible": "Falta un acumulado compatible de nueve meses",
     "sin_formulario_compatible": "El índice de la SEC no contiene un 10-K, 10-Q, 20-F o 40-F compatible al corte",
     "sin_importes_verificados": "Hay informes en la SEC, pero no se verificaron importes para las cuentas y periodos cubiertos",
@@ -125,7 +127,13 @@ def table_for(frame, accounts, scale):
     display.loc[calculated, "Importe"] += " *"
     wide = display.pivot(index=["ticker", "Periodo"], columns="account", values="Importe")
     wide = wide.reindex(columns=accounts).rename(columns={a: ACCOUNTS[a][0] for a in accounts})
-    return wide.reset_index().rename(columns={"ticker": "Empresa"})
+    result = wide.reset_index().rename(columns={"ticker": "Empresa"})
+    if "name_at_close" in frame and frame.name_at_close.notna().any():
+        # Keep the present ticker as the lookup key but separate historical identities.
+        names = display.assign(nombre=frame.name_at_close).groupby(["ticker", "Periodo"]).nombre.first()
+        if "company" not in frame or (frame.name_at_close.notna() & frame.name_at_close.ne(frame.company)).any():
+            result.insert(1, "Nombre al cierre", names.reindex(wide.index).fillna("—").to_numpy())
+    return result
 
 
 def csv_for(frame, header=True):
@@ -161,6 +169,13 @@ def reconciliations(frame):
     values = grouped.value.unstack()
     labels = grouped.status.unstack()
     tags = grouped.tag.unstack()
+    breaks = {}
+    if "control_report_date" in frame and frame.control_report_date.notna().any():
+        dates = frame.loc[frame["end"].notna(), ["cik", "fiscal_year", "period", "control_report_date"]]
+        for (code, year), periods in dates.drop_duplicates().groupby(["cik", "fiscal_year"]):
+            events = dict(zip(periods.period, periods.control_report_date.fillna("")))
+            if len(set(events.values())) > 1:
+                breaks[code, year] = events
     for key, amounts in zip(values.index, values.itertuples(index=False, name=None)):
         by_period = dict(zip(values.columns, amounts))
         stock = ACCOUNTS[key[-1]][1] == "instant"
@@ -174,10 +189,14 @@ def reconciliations(frame):
             derived = (not stock and total == "FY" and "Q4" in by_period
                        and labels.at[key, "Q4"] == "calculado_q4")
             changed = None
-            if ready:
+            events = breaks.get((key[0], key[2]))
+            split = bool(not stock and events and len({events[p] for p in (*parts, total) if p in events}) > 1)
+            if ready and not split:
                 difference = str(sum(Decimal(x) for x in items) - Decimal(annual))
                 changed = len({tags.at[key, p] for p in (*parts, total)}) > 1
-            if not ready:
+            if split:
+                status = "Cambio de control"
+            elif not ready:
                 status = "Faltan datos"
             elif Decimal(difference):
                 status = "Diferencia"
@@ -228,7 +247,7 @@ def ifrs_export(frame):
     cols = ["ticker", "cik", "company", "fiscal_year", "period", "cuenta", "value", "unit", "motivo",
             "account", "base", "status", "taxonomy", "tag", "reported_units", "start", "end", "form", "filed",
             "accession", "filing_url", "as_of", "source", "source_version", "source_sha256", "queried_at",
-            "catalog_version", "sic", "sicDescription", *BALANCE_FIELDS]
+            "catalog_version", "sic", "sicDescription", *HISTORY_FIELDS, *BALANCE_FIELDS]
     return data[[c for c in cols if c in data]]
 
 

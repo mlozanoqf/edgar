@@ -73,10 +73,10 @@ class AppTests(unittest.TestCase):
             self.assertFalse(app.exception)
             self.assertFalse(app.toggle)
             row = app.dataframe[0].value.iloc[0]
-            self.assertEqual((row["Empresa"], row["Ingresos"], row["Activos totales"]), ("WMT", "—", "260,823"))
+            self.assertEqual((row["Empresa"], row["Ingresos"], row["Activos totales"]), ("WMT", "680,985", "260,823"))
             labels = {c.label for c in app.checkbox}
-            for key in ("revenues_total", "contract_revenue"):
-                self.assertIn(ACCOUNTS[key][0], labels)
+            self.assertNotIn(ACCOUNTS["revenues_total"][0], labels)
+            self.assertIn(ACCOUNTS["contract_revenue"][0], labels)
 
     def test_amazon_all_four_distinct_income_accounts_are_visible(self):
         with direct_app("AMZN") as app:

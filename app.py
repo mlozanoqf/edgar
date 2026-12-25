@@ -289,6 +289,11 @@ def show_results(frame, accounts, periods, years, full_export=None):
     else:
         right.download_button("Descargar CSV en USD", csv_for(data), f"{name}.csv", mime="text/csv", type="primary", on_click="ignore")
     annual = checks[checks.referencia.eq("FY")]
+    if "control_report_date" in data and data.control_report_date.notna().any():
+        dates = data.loc[data["end"].notna(), ["cik", "control_report_date"]].drop_duplicates()
+        changes_by_cik = dates.groupby("cik").size().gt(1)
+        if changes_by_cik.any() or annual.control.eq("Cambio de control").any():
+            st.warning("Hay cambios de control en este historial. Revisa el nombre al cierre de cada periodo.")
     gaps = annual.control.eq("Diferencia").sum()
     changes = annual.cambio_etiqueta.sum()
     differences = data.get("balance_control", pd.Series(dtype=str)).eq("Diferencia con el desglose").sum()
@@ -327,11 +332,13 @@ def show_results(frame, accounts, periods, years, full_export=None):
     elif mode == "Fuentes":
         st.caption("Valores en USD. Company Facts agrupa conceptos estándar a nivel del emisor y omite el identificador XML del contexto.")
         detail = show_evidence(data)
-        basis = [k for k in BALANCE_FIELDS if k in detail and detail[k].notna().any()]
+        basis = [k for k in ("name_at_close", "control_report_date", "control_filing_url", "cash_check_tag", "cash_check_value", "asset_check_tag", "asset_check_value", "balance_check_assets_tag", *BALANCE_FIELDS) if k in detail and detail[k].notna().any()]
         st.dataframe(detail[["ticker", "periodo", "cuenta", "value", "motivo", "definicion_ingresos", "start", "end",
                              "filed", "tag", *basis, "reported_fp", "period_evidence",
                              "filing_url", "ytd_filing_url"]], hide_index=True,
-                     column_config={"definicion_ingresos": "Definición de ingresos", "reported_fp": "Periodo declarado",
+                     column_config={"name_at_close": "Nombre al cierre", "control_report_date": "Fecha informe de control",
+                                    "control_filing_url": st.column_config.LinkColumn("Cambio de control", display_text="8-K"),
+                                    "definicion_ingresos": "Definición de ingresos", "reported_fp": "Periodo declarado",
                                     "balance_formula": "Suma", "balance_inputs": "Componentes",
                                     "balance_control": "Control de pasivos", "current_value": "Pasivo corriente",
                                     "noncurrent_value": "Pasivo no corriente", "period_evidence": "Verificación del periodo",

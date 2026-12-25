@@ -280,6 +280,7 @@ def audit_liabilities(folder):
                     valid |= (components[:2] == [current_tag, "LongTermDebtNoncurrent"] and len(parts) >= 3
                               and components[2] in other and set(components[3:]) <= {
                                   "OperatingLeaseLiabilityNoncurrent", "FinanceLeaseLiabilityNoncurrent"})
+                    valid |= components == [current_tag] and Decimal(long_term) == 0
                     valid |= components == [current_tag, "LongTermDebtNoncurrent", "LiabilitiesOtherThanLongtermDebtNoncurrent"]
                     valid |= components == [current_tag, "LongTermDebtNoncurrent",
                                              "DeferredTaxAndOtherLiabilitiesNoncurrent", "OtherLiabilitiesNoncurrent"]
@@ -315,6 +316,78 @@ def audit_liabilities(folder):
                     different += 1
             reports.append((taxonomy, len(covered), derived, exact, different))
     return reports
+
+
+def review_queue(folder):
+    """Keep a per-filing review list outside the UI and the code repository."""
+    with duckdb.connect(config={"threads": 2, "memory_limit": "512MB"}) as db:
+        db.read_parquet(str(folder / "annual.parquet")).create_view("us")
+        db.read_parquet(str(folder / "issuers.parquet")).create_view("cat")
+        return db.execute("""
+            WITH review AS (
+                SELECT cik, fiscal_year, period, "end" AS closing, accession, filing_url,
+                       name_at_close, control_accession, control_filing_url,
+                       string_agg(account, '|' ORDER BY account) FILTER (WHERE value IS NULL) AS absent,
+                       string_agg(account || '=' || status, '|' ORDER BY account)
+                           FILTER (WHERE value IS NULL) AS reasons,
+                       bool_or(balance_control='Diferencia con el desglose') AS mismatch,
+                       count(value) AS present
+                FROM us WHERE account IN (SELECT unnest(?)) AND period IN ('FY','Q1','Q2','Q3','Q4')
+                AND accession IS NOT NULL GROUP BY ALL
+            ), changes AS (
+                SELECT *, lag(control_accession) OVER (PARTITION BY cik ORDER BY closing, period) AS prior_event,
+                       lag(closing) OVER (PARTITION BY cik ORDER BY closing, period) last_close
+                FROM review
+            )
+            SELECT c.cik, ticker, c.fiscal_year, c.period, closing, name_at_close, absent, reasons,
+                   mismatch AS diferencia_pasivos, control_accession IS DISTINCT FROM prior_event AND last_close IS NOT NULL
+                       AS cambio_control, accession, filing_url, control_filing_url
+            FROM changes c JOIN cat USING(cik)
+            WHERE absent IS NOT NULL OR mismatch OR (control_accession IS DISTINCT FROM prior_event AND last_close IS NOT NULL)
+            ORDER BY c.cik, c.fiscal_year, c.period
+        """, [list(BASIC)]).df()
+
+
+def audit_headlines(folder):
+    """Test omissions against a second account path, not only populated cells."""
+    with duckdb.connect(config={"threads": 2, "memory_limit": "512MB"}) as db:
+        db.read_parquet(str(folder / "annual.parquet")).create_view("us")
+        total, mismatched = db.execute("""
+            SELECT count(*), count(*) FILTER (WHERE h.status IS DISTINCT FROM 'observado'
+                OR h.tag IS DISTINCT FROM 'Revenues' OR h.value IS DISTINCT FROM t.value
+                OR h.accession IS DISTINCT FROM t.accession OR h.unit IS DISTINCT FROM t.unit
+                OR h."start" IS DISTINCT FROM t."start" OR h."end" IS DISTINCT FROM t."end")
+            FROM us t LEFT JOIN (SELECT * FROM us WHERE account='revenue') h
+            USING (cik, fiscal_year, period)
+            WHERE t.account='revenues_total' AND t.status='observado'
+        """).fetchone()
+        if mismatched:
+            raise ValueError(f"Hay {mismatched} ingresos totales reportados que faltan o difieren en la cuenta básica.")
+        errors, withheld, cash, controls, transitions = db.execute("""
+            SELECT count(*) FILTER (WHERE
+                (status='calculado_q4' AND (control_report_date > ytd_end OR
+                    (account IN ('revenue','net_sales','contract_revenue','contract_revenue_incl_tax','revenues_total')
+                     AND value::DECIMAL(38,8)<0)))
+                OR (control_report_date IS NOT NULL AND
+                    (control_report_date>"end" OR control_accession IS NULL OR control_filing_url IS NULL))
+                OR (account='assets' AND tag='AssetsCurrent' AND
+                    (asset_check_tag IS DISTINCT FROM 'LiabilitiesAndStockholdersEquity'
+                     OR asset_check_value::DECIMAL(38,8) IS DISTINCT FROM value::DECIMAL(38,8)))
+                OR (account='cash' AND tag='Cash' AND (cash_check_tag IS NULL OR cash_check_value IS NULL
+                    OR CASE cash_check_tag
+                        WHEN 'CashEquivalentsAtCarryingValue' THEN cash_check_value::DECIMAL(38,8)<>0
+                        WHEN 'CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents'
+                            THEN cash_check_value::DECIMAL(38,8)<>value::DECIMAL(38,8)
+                        ELSE true END))),
+                count(*) FILTER (WHERE account='revenue' AND status='ingreso_t4_no_verificado'),
+                count(*) FILTER (WHERE account='cash' AND tag='Cash' AND period IN ('Q1','Q2','Q3','FY')),
+                count(DISTINCT cik) FILTER (WHERE control_report_date IS NOT NULL),
+                count(DISTINCT cik) FILTER (WHERE period_evidence LIKE '%10-KT %')
+            FROM us
+        """).fetchone()
+        if errors:
+            raise ValueError(f"Hay {errors} observaciones sin verificar en efectivo, control o T4.")
+        return total, withheld, cash, controls, transitions
 
 
 def basic_coverage(folder):
@@ -367,6 +440,15 @@ def summary(folder, info, previous=None):
                       "|---|---:|---:|---:|---:|"])
         for tax, n, derived, exact, different in audit_liabilities(folder):
             lines.append(f"| {tax} | {n:,} | {derived:,} | {exact:,} | {different:,} |")
+    if info.get("history_policy"):
+        total, withheld, cash, controls, transitions = audit_headlines(folder)
+        lines.extend(["", "### Ingresos y continuidad de las series",
+                      f"Faltantes contrastados con etiquetas directas en Company Facts · {info.get('checked_basic_gaps', 0):,}",
+                      f"Totales declarados verificados en la cuenta básica · {total:,}",
+                      f"Ingresos de T4 sin calcular por diferencias negativas · {withheld:,}",
+                      f"Saldos de efectivo corroborados · {cash:,}",
+                      f"Emisores con avisos de control · {controls:,}",
+                      f"Emisores con cambio de cierre verificado por 10-KT · {transitions:,}"])
     if "coverage_gap" in issuers:
         reasons = issuers.set_index("cik").coverage_gap
         if not reasons.notna().eq(missing).all():
@@ -421,7 +503,12 @@ if __name__ == "__main__":
         except (ValueError, OSError, KeyError, zipfile.BadZipFile):
             print("::warning::Sin versión anterior compatible. Se comprobará la cobertura actual.")
             previous = None
-        report = summary(*current_snapshot(Path(sys.argv[1])), previous)
+        folder, info = current_snapshot(Path(sys.argv[1]))
+        report = summary(folder, info, previous)
+        if info.get("history_policy"):
+            queue = review_queue(folder)
+            queue.to_csv(folder / "revision.csv", index=False, encoding="utf-8-sig")
+            report += f"\nInformes y periodos para revisión · {len(queue):,} en `revision.csv` del ZIP.\n"
         print(report)
         if os.getenv("GITHUB_STEP_SUMMARY"):
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:

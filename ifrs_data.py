@@ -5,7 +5,7 @@ from decimal import Decimal
 import re
 
 from annual_data import (ACCOUNTS, CONCEPTS, TAG_ACCOUNTS, Report, allowed_lengths, empty_row,
-                         filing_url, liability_total, select_value, us_liabilities)
+                         filing_url, liability_total, select_value, us_liabilities, verify_assets, verify_cash)
 
 IFRS_FORMS = {"20-F", "20-F/A", "40-F", "40-F/A"}
 # Standard consolidated IFRS concepts only. Equity and profit include non-controlling interests.
@@ -180,3 +180,7 @@ def include_foreign_us_annual(cik, facts, filings, as_of, rows):
                 row.update(select_value(report, key, row["start"]))
                 if key == "liabilities":
                     us_liabilities(row, report)
+                elif key == "cash":
+                    verify_cash(row, report)
+                elif key == "assets":
+                    verify_assets(row, report)

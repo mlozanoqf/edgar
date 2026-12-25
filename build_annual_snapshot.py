@@ -16,8 +16,8 @@ import pyarrow.parquet as pq
 import requests
 
 from ifrs_data import IFRS_FORMS, extract_ifrs, include_foreign_us_annual
-from annual_data import ACCOUNTS, FORMS, CATALOG_VERSION, FIELDS, PERIODS, extract_statements, missing_rows
-from annual_sources import DEFAULT_ROOT, TICKERS, foreign_history, get_json, history, issuer_catalog, issuer_history, valid_contact
+from annual_data import ACCOUNTS, BASIC, FORMS, CATALOG_VERSION, FIELDS, PERIODS, extract_statements, missing_rows
+from annual_sources import add_issuer_history, DEFAULT_ROOT, TICKERS, foreign_history, get_json, history, issuer_catalog, issuer_history, valid_contact
 
 BULK = "https://www.sec.gov/Archives/edgar/daily-index/xbrl/companyfacts.zip"
 SUBS = "https://www.sec.gov/Archives/edgar/daily-index/bulkdata/submissions.zip"
@@ -56,6 +56,36 @@ def coverage_gap(rows, extra, filings, as_of):
     return "sin_importes_verificados"
 
 
+def check_direct_gaps(rows, facts):
+    """Look up basic gaps in unprocessed Company Facts, independent of the tag index."""
+    from decimal import Decimal
+
+    direct = {k: ACCOUNTS[k][2][0] for k in BASIC}
+    direct["revenue"] = "Revenues"
+    checks = {}
+    for row in rows:
+        if (row["account"] not in direct or row["value"] is not None or not row["accession"]
+                or row["status"] not in ("cuenta_ausente", "periodo_incompatible", "valor_ambiguo",
+                                         "unidad_incompatible", "sin_base_q4_compatible")):
+            continue
+        if ACCOUNTS[row["account"]][1] == "duration" and not row["start"]:
+            continue
+        key = (row["accession"], row["form"], row["filed"], row["start"], row["end"])
+        checks.setdefault(direct[row["account"]], {})[key] = set()
+    for tag, expected in checks.items():
+        raw = facts.get("facts", {}).get("us-gaap", {}).get(tag, {}).get("units", {}).get("USD", [])
+        for fact in raw:
+            key = tuple(fact.get(k) for k in ("accn", "form", "filed", "start", "end"))
+            if (key in expected and not fact.get("scenario") and not fact.get("segment")
+                    and fact.get("fy") is not None and fact.get("fp") in ("FY", "Q1", "Q2", "Q3")
+                    and fact.get("val") is not None):
+                expected[key].add(Decimal(str(fact["val"])))
+        for key, values in expected.items():
+            if len(values) == 1:
+                raise ValueError(f"Falta un dato básico disponible en Company Facts · {tag}, informe {key[0]}, cierre {key[-1]}.")
+    return sum(map(len, checks.values()))
+
+
 def build(root, facts_path, subs_path, ticker_path, first, last, as_of):
     if first > last or last > int(as_of[:4]) + 1:
         raise ValueError("Intervalo fiscal incompatible")
@@ -69,6 +99,7 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of):
         years = range(first, last + 1)
         metadata, batch, international = [], [], []
         ifrs_count = 0
+        gaps_checked = 0
         statuses = Counter()
         with (zipfile.ZipFile(facts_path) as facts_zip, zipfile.ZipFile(subs_path) as subs_zip,
               pq.ParquetWriter(stage / "ifrs.parquet", SCHEMA, compression="zstd") as foreign_writer,
@@ -90,18 +121,23 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of):
                     rows = missing_rows(cik, years, ACCOUNTS, as_of, "sin_companyfacts", PERIODS)
                 else:
                     facts = json.loads(facts_zip.read(name))
+                    controls = []
                     filings = history(sub["filings"], first, lambda page: json.loads(subs_zip.read(page)),
-                                      FORMS | IFRS_FORMS)
+                                      FORMS | IFRS_FORMS, controls=controls)
                     metadata[-1]["foreign_forms"] = foreign_history(filings, as_of)
                     rows = extract_statements(cik, facts, filings, years, ACCOUNTS, as_of)
                     if metadata[-1]["foreign_forms"]:
                         include_foreign_us_annual(cik, facts, filings, as_of, rows)
                         extra = extract_ifrs(cik, facts, filings, years, as_of)
+                        add_issuer_history(extra, sub, controls, as_of)
                         international.extend(extra)
                         ifrs_count += len(extra)
                         if len(international) >= 8192:
                             foreign_writer.write_table(pa.Table.from_pylist(international, schema=SCHEMA))
                             international.clear()
+                    add_issuer_history(rows, sub, controls, as_of)
+                    if facts.get("cik") and int(facts["cik"]) == cik:
+                        gaps_checked += check_direct_gaps(rows, facts)
                 metadata[-1]["coverage_gap"] = coverage_gap(rows, extra, filings, as_of)
                 statuses.update(row["status"] for row in rows)
                 if i % 1000 == 0:
@@ -119,7 +155,8 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of):
         issuer_catalog(tickers, pd.DataFrame(metadata)).to_parquet(stage / "issuers.parquet", index=False)
         manifest = {
             "version": version, "catalog_version": CATALOG_VERSION, "as_of": as_of,
-            "fiscal_policy": 3, "balance_policy": 2, "built_at": datetime.now(timezone.utc).isoformat(), "first_year": first, "last_year": last,
+            "fiscal_policy": 4, "balance_policy": 2, "history_policy": 1,
+            "checked_basic_gaps": gaps_checked, "built_at": datetime.now(timezone.utc).isoformat(), "first_year": first, "last_year": last,
             "periods": PERIODS, "issuers": len(ciks), "observed": statuses["observado"], "statuses": dict(statuses),
             "ifrs_rows": ifrs_count, "expected": len(ciks) * len(years) * len(ACCOUNTS) * len(PERIODS),
             "sources_sha256": {k: content_hash(p) for k, p in

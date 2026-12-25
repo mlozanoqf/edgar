@@ -11,7 +11,7 @@ import duckdb
 import pyarrow.parquet as pq
 import requests
 
-from annual_data import ACCOUNTS, BALANCE_FIELDS_V1, BASE_FIELDS, CATALOG_VERSION, FIELDS, PERIODS
+from annual_data import ACCOUNTS, BALANCE_FIELDS, BALANCE_FIELDS_V1, BASE_FIELDS, CATALOG_VERSION, FIELDS, PERIODS
 from annual_sources import current_snapshot
 from ifrs_data import IFRS_ACCOUNTS
 
@@ -30,9 +30,11 @@ def validate(folder, info):
     if (not info["observed"] or expected != info["expected"] or
             sum(info["statuses"].values()) != expected or tuple(info["periods"]) != PERIODS):
         raise ValueError("El manifiesto no corresponde a la cobertura del catálogo.")
-    columns_needed = {0: BASE_FIELDS, 1: BASE_FIELDS + BALANCE_FIELDS_V1, 2: FIELDS}.get(info.get("balance_policy", 0))
+    columns_needed = {0: BASE_FIELDS, 1: BASE_FIELDS + BALANCE_FIELDS_V1, 2: BASE_FIELDS + BALANCE_FIELDS}.get(info.get("balance_policy", 0))
     if not columns_needed:
         raise ValueError("Versión de controles de balance desconocida.")
+    if info.get("history_policy"):
+        columns_needed = FIELDS
     for file, rows, columns in [
         ("issuers.parquet", info["issuers"], ("cik", "company", "ticker", "sic", "sicDescription",
                                              "first_sec_filing", "foreign_forms")),
@@ -117,6 +119,8 @@ def package(root, destination):
     with zipfile.ZipFile(bundle, "w") as archive:
         for name in FILES:
             archive.write(folder / name, name)
+        if (folder / "revision.csv").is_file():
+            archive.write(folder / "revision.csv", "revision.csv", compress_type=zipfile.ZIP_DEFLATED)
     pointer = {"version": info["version"], "catalog_version": CATALOG_VERSION,
                "sha256": digest(bundle), "as_of": info["as_of"]}
     (destination / "current.json").write_text(json.dumps(pointer))

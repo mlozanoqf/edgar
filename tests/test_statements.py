@@ -184,7 +184,7 @@ class StatementTests(unittest.TestCase):
                 rows = select_periods(apply_policy(data, allow), QUARTERS).dropna(subset=["value"])
                 self.assertEqual(counts.available.to_dict(), rows.groupby("account").size().to_dict())
                 self.assertEqual(counts.issuers.to_dict(), rows.groupby("account").cik.nunique().to_dict())
-                self.assertEqual(counts.at["revenue", "available"], 4 if allow else 3)
+                self.assertEqual(counts.at["revenue", "available"], 8 if allow else 6)
 
     def test_release_install_and_failed_update_preserve_current_version(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -244,7 +244,9 @@ class StatementTests(unittest.TestCase):
         self.assertTrue(missing.filing_url)
         walmart = sample("WMT", ["revenue", "revenues_total", "contract_revenue"])
         report = walmart[walmart.period.eq("FY")].set_index("account")
-        self.assertEqual(report.at["revenue", "status"], "valor_ambiguo")
+        self.assertEqual(report.at["revenue", "status"], "observado")
+        self.assertEqual(report.at["revenue", "tag"], "Revenues")
+        self.assertEqual(report.at["revenue", "value"], "680985000000")
         self.assertEqual(report.at["revenues_total", "value"], "680985000000")
         self.assertEqual(report.at["contract_revenue", "value"], "674538000000")
 
