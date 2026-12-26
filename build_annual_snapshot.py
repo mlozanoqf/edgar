@@ -27,6 +27,7 @@ from source_checks import VERIFICATION_POLICY, verify_sources
 from period_evidence import FISCAL_POLICY
 from statement_evidence import INDEX_FILE, INDEX_POLICY, prepare_index, read_index
 from precision_index import FILE as PRECISION_FILE, prepare_precision
+from filing_identity import AMENDMENT
 from joint_history import JOINT_FILE, build_joint_history
 
 BULK = "https://www.sec.gov/Archives/edgar/daily-index/xbrl/companyfacts.zip"
@@ -110,6 +111,7 @@ def check_direct_gaps(rows, facts, counts=None):
     direct = {k: tags[0] for k, (_, _, tags) in ACCOUNTS.items() if len(tags) == 1}
     direct["revenue"] = "Revenues"
     checks = {}
+    fourth_labels = set()
     for row in rows:
         if (row["account"] not in direct or row["value"] is not None or not row["accession"]
                 or row["status"] not in ("cuenta_ausente", "periodo_incompatible", "valor_ambiguo",
@@ -117,14 +119,20 @@ def check_direct_gaps(rows, facts, counts=None):
             continue
         if ACCOUNTS[row["account"]][1] == "duration" and not row["start"]:
             continue
-        key = (row["accession"], row["form"], row["filed"], row["start"], row["end"])
+        form = row["form"]
+        if (row.get("period_evidence") or "").startswith(f"{AMENDMENT} para {row['accession']}."):
+            form = form.removesuffix("/A")
+        if row.get("reported_fp") == "Q4":
+            fourth_labels.add(row["accession"])
+        key = (row["accession"], form, row["filed"], row["start"], row["end"])
         checks.setdefault(direct[row["account"]], {})[key] = set()
     for tag, expected in checks.items():
         raw = facts.get("facts", {}).get("us-gaap", {}).get(tag, {}).get("units", {}).get("USD", [])
         for fact in raw:
             key = tuple(fact.get(k) for k in ("accn", "form", "filed", "start", "end"))
             if (key in expected and not fact.get("scenario") and not fact.get("segment")
-                    and fact.get("fy") is not None and fact.get("fp") in ("FY", "Q1", "Q2", "Q3")
+                    and fact.get("fy") is not None and (fact.get("fp") in ("FY", "Q1", "Q2", "Q3")
+                        or (fact.get("fp") == "Q4" and fact.get("accn") in fourth_labels))
                     and fact.get("val") is not None):
                 expected[key].add(Decimal(str(fact["val"])))
         for key, values in expected.items():

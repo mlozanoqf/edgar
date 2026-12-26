@@ -5,6 +5,7 @@ import unittest
 from annual_data import BASIC, PERIODS, extract_statements
 from annual_sources import history
 from build_annual_snapshot import unassigned_closes
+from filing_identity import AMENDMENT, FOURTH
 from quarter_evidence import ANNUAL_PROOF, PROOF
 from source_checks import verify_sources
 
@@ -49,6 +50,121 @@ class QuarterSequenceTests(unittest.TestCase):
 
     def pick(self, period="Q2", account="revenue", **kwargs):
         return next(r for r in self.read(**kwargs) if r["period"] == period and r["account"] == account)
+
+    def legacy(self, amendment=None, same_day=False):
+        self.q2["fp"] = "Q2"
+        if amendment:
+            item = {"Q2": self.q2, "FY": self.annual}[amendment]
+            day = item["filed"] if same_day else {"Q2": "2024-08-05", "FY": "2025-02-20"}[amendment]
+            self.filing("exhibit", item["form"] + "/A", item["end"], day, 2024, amendment)
+            item.update(accn="exhibit", filed=day)
+        else:
+            self.annual["fp"] = "Q4"
+        self.tags.clear()
+        self.add_year()
+
+    def test_annual_with_q4_label_has_independent_duration_and_stock(self):
+        self.legacy()
+        prior = deepcopy(self.facts)
+        rows = self.read()
+        for period, begin, amount in (("FY", self.first, "40"), ("Q4", "2024-10-01", "10")):
+            cell = self.pick(period)
+            self.assertEqual((cell["reported_fp"], cell["start"], cell["value"]), ("Q4", begin, amount))
+            self.assertTrue(cell["period_evidence"].startswith(FOURTH))
+            self.assertEqual(self.pick(period, "assets")["value"], "104")
+        verify_sources(1, rows, self.facts, self.filings, "2026-03-01")
+        self.assertEqual(prior, self.facts)
+        annual = next(r for r in rows if r["period"] == "FY" and r["account"] == "revenue")
+        for field, value in (("reported_fp", "FY"), ("period_evidence", "Q4"), ("period", "Q4")):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                verify_sources(1, [annual | {field: value}], self.facts, self.filings, "2026-03-01")
+
+    def test_annual_with_q4_label_cannot_supply_its_own_confirmation(self):
+        self.legacy()
+        self.assertIsNone(self.pick("FY", controls=[("2024-06-01", "2024-06-02", "sale")])["value"])
+        self.assertIsNone(self.pick("FY", cutoff="2025-02-13")["value"])
+        self.assertIsNone(self.pick("FY", controls=[("2024-12-31", "2025-01-08", "sale")])["value"])
+        self.q2["fp"] = "FY"
+        self.tags.clear()
+        self.add_year()
+        self.assertIsNone(self.pick("FY")["value"])
+        self.legacy()
+        self.amount(self.q2, "LiabilitiesAndStockholdersEquity", 80, end=self.before["end"])
+        self.assertIsNone(self.pick("FY")["value"])
+        self.legacy()
+        self.filing("transition", "10-KT", "2024-07-31", "2024-08-12", 2024, "FY")
+        self.assertIsNone(self.pick("FY")["value"])
+
+    def test_form_of_amended_exhibit_is_traced_without_replacing_an_original(self):
+        self.legacy("Q2")
+        pristine = deepcopy(self.facts)
+        self.assertIsNone(self.pick(cutoff="2024-08-04")["value"])
+        self.assertIsNone(self.pick(controls=[("2024-02-01", "2024-02-02", "change")])["value"])
+        rows = self.read()
+        cell = self.pick()
+        self.assertEqual((cell["accession"], cell["form"], cell["value"]), ("exhibit", "10-Q/A", "10"))
+        self.assertTrue(cell["period_evidence"].startswith(AMENDMENT))
+        self.assertIn("Company Facts 10-Q", cell["period_evidence"])
+        self.assertEqual(self.pick("H1")["value"], "20")
+        verify_sources(1, rows, self.facts, self.filings, "2026-03-01")
+        self.assertEqual(self.facts, pristine)
+        for field, value in (("form", "10-Q"), ("period_evidence", "sin respaldo"), ("accession", "two")):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                verify_sources(1, [cell | {field: value}], self.facts, self.filings, "2026-03-01")
+        self.amount(self.q2 | {"accn": "two", "filed": "2024-08-01"}, "Assets", 856)
+        self.assertEqual(self.pick("Q2", "assets")["value"], "856")
+        self.assertIsNone(self.pick()["value"])
+
+    def test_amended_annual_requires_distinct_published_operands_for_q4(self):
+        self.legacy("FY")
+        self.assertEqual(self.pick("FY")["value"], "40")
+        self.assertEqual(self.pick("FY")["form"], "10-K/A")
+        self.assertIsNone(self.pick("Q4")["value"])
+        self.assertEqual(self.pick("Q4", "assets")["value"], "104")
+        verify_sources(1, self.read(), self.facts, self.filings, "2026-03-01")
+        # The amended annual filing is later than Q3, but the original
+        # annual must also follow the original Q3 financial statements.
+        self.filings = [(a, f, d, "2025-02-16" if a == "three" else t) for a, f, d, t in self.filings]
+        self.q3["filed"] = "2025-02-16"
+        self.tags.clear()
+        self.add_year()
+        self.assertIsNone(self.pick("FY")["value"])
+
+    def test_same_day_exhibit_requires_original_and_both_acceptance_times(self):
+        self.legacy("Q2", same_day=True)
+        self.assertIsNone(self.pick()["value"])
+        stamps = {"two": "2024-08-01T12:03:00Z", "exhibit": "2024-08-01T17:00:01Z"}
+        rows = extract_statements(1, self.facts, self.filings, [2024], BASIC, "2026-03-01", PERIODS,
+                                  accepted_at=stamps)
+        row = next(r for r in rows if r["period"] == "Q2" and r["account"] == "revenue")
+        self.assertEqual(row["value"], "10")
+        verify_sources(1, rows, self.facts, self.filings, "2026-03-01", accepted_at=stamps)
+        with self.assertRaises(ValueError):
+            verify_sources(1, rows, self.facts, self.filings, "2026-03-01")
+
+    def test_bad_amendment_identity_or_contradictory_intervals_remain_empty(self):
+        self.legacy("Q2")
+        original = deepcopy(self.tags)
+        for reason in ("wrong_form", "different_day", "wrong_year", "bad_balance", "no_quarter", "second_version"):
+            with self.subTest(reason=reason):
+                self.tags = self.facts["facts"]["us-gaap"] = deepcopy(original)
+                item = self.tags["Assets"]["units"]["USD"][3]
+                if reason == "wrong_form":
+                    item["form"] = "10-K"
+                elif reason == "different_day":
+                    item["filed"] = "2024-08-06"
+                elif reason == "wrong_year":
+                    item["fy"] = 2023
+                elif reason == "bad_balance":
+                    item["val"] = 2000
+                elif reason == "no_quarter":
+                    for tag in ("Revenues", "NetIncomeLoss"):
+                        for entry in self.tags[tag]["units"]["USD"]:
+                            if entry["start"] == "2024-04-01":
+                                entry["start"] = "2024-03-31"
+                else:
+                    self.filing("extra", "10-Q/A", "2024-06-30", "2024-08-06", 2024, "Q2")
+                self.assertIsNone(self.pick("Q2", "assets")["value"])
 
     def repeat_year(self):
         self.tags.clear()

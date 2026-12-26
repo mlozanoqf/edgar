@@ -12,7 +12,8 @@ from period_evidence import (allowed_lengths, amended_focus, comparative_boundar
                              index_represented_periods, latest_submission, missing_annual_context, one_year,
                              possible_length, reconcile_annual_labels)
 from statement_evidence import attach_headlines, attribution, PRESENTED_TOTALS
-from quarter_evidence import recover_quarters
+from filing_identity import filing_identities
+from quarter_evidence import recover_quarters, recover_supplements
 from balance_evidence import (CAPITALIZATION, CONSOLIDATED_PARTNERS, CURRENT, EQUITY,
                               SEPARATE_EQUITY, SOURCE_TAGS, TOTAL, capital_tag, stock_class_total, valid_layout)
 
@@ -417,6 +418,13 @@ def fiscal_reports(facts, filings, as_of, statement_index=None, *, accepted_at=N
     reports = {a: Report(a, form, end, filed, defaultdict(list)) for a, form, end, filed in filings
                if form in FORMS and filed <= as_of and end <= filed}
     focus = defaultdict(set)
+    anchors = {tag for k in CALENDAR_FACTS for tag in ACCOUNTS[k][2]}
+    identities = filing_identities(facts, {a: (r.form, r.end, r.filed) for a, r in reports.items()},
+                                   accepted_at, anchors, statement_index)
+    # Isolate these records until the ordinary calendar is closed. They
+    # cannot replace a selected report or make its fiscal label ambiguous.
+    supplements = {a: Report(a, reports[a].form, reports[a].end, reports[a].filed, defaultdict(list))
+                   for a in identities}
     for taxonomy, concepts in facts["facts"].items():
         for tag, concept in concepts.items():
             accounts = TAG_ACCOUNTS.get(tag, ()) if taxonomy == "us-gaap" else ()
@@ -426,13 +434,20 @@ def fiscal_reports(facts, filings, as_of, statement_index=None, *, accepted_at=N
                     report = reports.get(fact.get("accn"))
                     if not report or fact.get("end") != report.end or fact.get("filed") != report.filed:
                         continue
-                    if fact.get("form") != report.form or fact.get("segment") or fact.get("scenario") or fact.get("val") is None:
+                    if fact.get("segment") or fact.get("scenario") or fact.get("val") is None:
                         continue
                     period = fact.get("fp")
-                    allowed = ("FY",) if report.form.startswith("10-K") else ("Q1", "Q2", "Q3", "FY")
-                    if period not in allowed or fact.get("fy") is None:
-                        continue
-                    focus[report.accession].add((int(fact["fy"]), period))
+                    if report.accession in identities:
+                        identity = identities[report.accession]
+                        if (fact.get("form"), str(fact.get("fy")), period) != (
+                                identity.form, str(identity.year), identity.focus):
+                            continue
+                        report = supplements[report.accession]
+                    else:
+                        allowed = ("FY",) if report.form.startswith("10-K") else ("Q1", "Q2", "Q3", "FY")
+                        if fact.get("form") != report.form or period not in allowed or fact.get("fy") is None:
+                            continue
+                        focus[report.accession].add((int(fact["fy"]), period))
                     if balance_tag and unit == "USD" and not fact.get("start"):
                         report.face_values[tag].add(Decimal(str(fact["val"])))
                     for account in accounts:
@@ -499,7 +514,6 @@ def fiscal_reports(facts, filings, as_of, statement_index=None, *, accepted_at=N
             if proof:
                 report.period_evidence = " ".join(filter(None, (report.period_evidence, proof)))
             by_period[key].append(report)
-    anchors = {tag for k in CALENDAR_FACTS for tag in ACCOUNTS[k][2]}
     # Evaluate every disputed amendment against the same undisputed
     # calendar, independent of filing order or which page was loaded first.
     resolved = []
@@ -546,9 +560,14 @@ def fiscal_reports(facts, filings, as_of, statement_index=None, *, accepted_at=N
     for key in conflicting_closes(calendar):
         errors[key] = "cronologia_incompatible"
         rejected[key] = calendar.pop(key)
-    recover_quarters(calendar, errors, rejected, [*reports.values(), *transitions, *quarterly_transitions],
-                     focus, facts["facts"].get("us-gaap", {}), anchors | {"GrossProfit"}, FLOW_TAGS,
-                     {end for end, filed, _ in controls if filed <= as_of}, conflicting_closes)
+    sequence = [*reports.values(), *transitions, *quarterly_transitions]
+    events = {end for end, filed, _ in controls if filed <= as_of}
+    taxonomy = facts["facts"].get("us-gaap", {})
+    recover_quarters(calendar, errors, rejected, sequence, focus, taxonomy, anchors | {"GrossProfit"},
+                     FLOW_TAGS, events, conflicting_closes)
+    if supplements:
+        recover_supplements(calendar, errors, rejected, sequence, focus, taxonomy, anchors,
+                            events, conflicting_closes, identities, supplements)
     corroborate_periods(calendar, errors, facts, ACCOUNTS, CALENDAR_FACTS, QUARTERS, period_start)
     # Earlier versions can veto a residual. They never supply a missing
     # fact to the selected filing. Check every submission at this close.

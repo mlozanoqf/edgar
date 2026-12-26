@@ -5,11 +5,42 @@ import unittest
 import xml.etree.ElementTree as ET
 from zipfile import ZipFile
 
+import requests
+
 from verify_sec_filings import annual_exhibit, verify_document
 from verify_snapshot_sample import inline_set, original_facts, primary_inputs
 
 
 class FilingEvidenceTests(unittest.TestCase):
+    def test_legacy_filing_index_requires_exact_directory_and_unique_instance(self):
+        accession = "0000000123-16-000001"
+        path = "/Archives/edgar/data/123/000000012316000001/"
+        name = "issuer-20151231.xml"
+        payload = b'<xbrl xmlns="http://www.xbrl.org/2003/instance"/>'
+
+        def read(files, status=504):
+            def fetch(filename):
+                if filename == "index.json":
+                    response = requests.Response()
+                    response.status_code = status
+                    raise requests.HTTPError(response=response)
+                if filename == accession + "-index.htm":
+                    return "".join(f'<a href="{path}{f}">link</a>' for f in files).encode()
+                self.assertEqual(filename, name)
+                return payload
+
+            return original_facts(b"<html>Report</html>", fetch, "123", accession, primary="main.htm")
+
+        valid = ["main.htm", accession + ".txt", name]
+        self.assertEqual(read(valid), payload)
+        for files in (valid[1:], ["main.htm", name], valid[:2] + ["../" + name],
+                      valid + ["other-20151231.xml"], ["main.htm", "wrong.txt", name]):
+            with self.subTest(files=files), self.assertRaises(ValueError):
+                read(files)
+        for status in (403, 429):
+            with self.assertRaises(requests.HTTPError):
+                read(valid, status)
+
     def test_legacy_instance_in_same_directory_and_official_namespace_only(self):
         accession = "0000000123-16-000001"
         path = "/Archives/edgar/data/123/000000012316000001"

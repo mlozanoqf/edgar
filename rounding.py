@@ -37,8 +37,9 @@ def reconcile_intervals(bounds):
     """Carry a *single* feasible cumulative range through all comparisons.
 
     Independent pairwise checks can pass even when no common half-year
-    amount works. Treat a boundary-only intersection as unresolved unless
-    both amounts are exact. An FY minus 9M residual is not a fourth witness.
+    amount works. An exact value can sit inside a rounding interval, but
+    touching an uncertain endpoint is insufficient. An FY minus 9M
+    residual is not a fourth witness.
     """
     low, high = bounds["Q1"]
     for single, total in (("Q2", "H1"), ("Q3", "9M"), ("Q4", "FY")):
@@ -46,7 +47,14 @@ def reconcile_intervals(bounds):
             break
         low, high = low + bounds[single][0], high + bounds[single][1]
         a, b = bounds[total]
-        if low == high == a == b:
+        if low == high:
+            if not (a < low < b or a == low == b):
+                return False
+            continue
+        if a == b:
+            if not low < a < high:
+                return False
+            low = high = a
             continue
         low, high = max(low, a), min(high, b)
         if low >= high:

@@ -6,7 +6,7 @@ in memory. A missing answer and an incorrect assignment are counted separately.
 """
 import argparse
 from collections import Counter, defaultdict
-from datetime import date
+from datetime import date, timedelta
 import json
 from pathlib import Path
 from zipfile import ZipFile
@@ -60,11 +60,16 @@ def windows(facts, filings):
     return sequences, entries
 
 
-def trial(expected, entries, filings, changes, cutoff, withhold=None, untagged=None):
+def trial(expected, entries, filings, changes, cutoff, withhold=None, untagged=None, exhibit=None):
     facts = {}
     reports = []
     for key, acc in expected.items():
-        reports.append((acc, *filings[acc]))
+        if key == exhibit:
+            form, end, filed = filings[acc]
+            earlier = (date.fromisoformat(filed) - timedelta(days=1)).isoformat()
+            reports.extend([("untagged-" + acc, form, end, earlier), (acc, form + "/A", end, filed)])
+        else:
+            reports.append((acc, *filings[acc]))
         if key == untagged:
             continue  # Keep the original 10-K in Submissions, remove its facts.
         for tag, original in entries[acc]:
@@ -150,6 +155,23 @@ def exercise(code, facts, filings, cutoff):
         if disputed in run(annual_label, withhold=disputed, untagged=(y - 1, "FY")):
             raise AssertionError(f"{code} {disputed} se recuperó sin los flujos requeridos")
         totals["etiqueta_FY_sin_evidencia_retenida"] += 1
+        # Reverse the mismatch. The duration belongs to the 10-K, even
+        # when the metadata declares Q4. Withholding it must block the FY.
+        annual = y, "FY"
+        quarterly_label = {annual: (y, "Q4")}
+        full = annual in run(quarterly_label)
+        totals["anual_Q4_recuperado" if full else "anual_Q4_retenido"] += 1
+        if annual in run(quarterly_label, withhold=annual):
+            raise AssertionError(f"{code} {annual} se asignó sin contexto anual")
+        totals["anual_Q4_sin_evidencia_retenido"] += 1
+        # Keep Company Facts unmodified and hide the form suffix in the
+        # exhibit of a later amendment. Rotate through all four positions.
+        exhibit = y, ("FY", "Q1", "Q2", "Q3")[(int(code) + y) % 4]
+        selected = trial(original, entries, filings, {}, cutoff, exhibit=exhibit)
+        totals["enmienda_recuperada" if exhibit in selected else "enmienda_retenida"] += 1
+        if exhibit in trial(original, entries, filings, {}, cutoff, withhold=exhibit, exhibit=exhibit):
+            raise AssertionError(f"{code} {exhibit} se asignó sin prueba de la enmienda")
+        totals["enmienda_sin_evidencia_retenida"] += 1
         # Keep the closing balance but deny the duration evidence needed to resolve a tie.
         if any(not r.get("start") for _, r in entries[original[key]]):
             if key in run(changes, withhold=key):
@@ -199,8 +221,8 @@ def main():
                 if issuer.get("sic"):
                     sics.add(issuer["sic"])
     if not all(totals[k] for k in ("trimestre_recuperado", "sin_evidencia_retenido", "doble_recuperado",
-                                   "etiqueta_FY_recuperada")):
-        raise ValueError("Muestra insuficiente para comprobar los tres escenarios.")
+                                   "etiqueta_FY_recuperada", "anual_Q4_recuperado", "enmienda_recuperada")):
+        raise ValueError("Muestra insuficiente para comprobar todos los escenarios.")
     print(totals, "SIC", len(sics))
 
 

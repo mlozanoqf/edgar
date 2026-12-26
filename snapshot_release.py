@@ -19,6 +19,7 @@ from precision_index import FILE as PRECISION_FILE, POLICY as PRECISION_POLICY, 
 from sec_notes import MEMBERS, NAME as NOTES_NAME
 from source_checks import DERIVED, DIRECT, VERIFICATION_POLICY
 from quarter_evidence import PROOF
+from filing_identity import FOURTH
 from joint_history import JOINT_FILE
 from coverage_audit import SEARCH_FILE, coverage_index
 from financial_query import validate_revenue_confirmations
@@ -194,6 +195,9 @@ def audit_statements(folder):
                     (unit IS DISTINCT FROM 'USD' OR (tag IS NULL AND status <> 'calculado_balance' AND account <> 'bank_income') OR accession IS NULL OR "end" IS NULL
                      OR filed IS NULL OR filed > as_of OR "end" > filed))
                 OR (form IN ('20-F','40-F','20-F/A','40-F/A') AND period <> 'FY')
+                OR (form LIKE '10-K%' AND reported_fp = 'Q4' AND
+                    (form <> '10-K' OR period NOT IN ('FY', 'Q4') OR period_evidence IS NULL OR
+                     NOT starts_with(period_evidence, '{FOURTH} para ' || accession || '.')))
                 OR (form LIKE '10-Q%' AND value IS NOT NULL AND
                     (reported_fp IS NULL OR
                         (reported_fp <> CASE period WHEN 'H1' THEN 'Q2' WHEN '9M' THEN 'Q3' ELSE period END

@@ -7,6 +7,7 @@ from collections import defaultdict
 from datetime import date, timedelta
 from decimal import Decimal
 
+from filing_identity import FOURTH
 from period_evidence import amounts_at, matching_balances, one_year, possible_length, quarter_chain
 
 
@@ -295,3 +296,110 @@ def recover_quarters(calendar, errors, rejected, reports, focus, taxonomy, ancho
         calendar.update(proposed)
     recover_annual_blocks(calendar, errors, rejected, reports, focus, taxonomy, anchors, control_dates,
                           conflicting_closes)
+
+
+def verify_fourth_label(group, annual, calendar, focus, taxonomy, anchors, events):
+    """A Q4 label on a 10-K does not make its annual duration a discrete quarter."""
+    if not group or any(r.original_end or r.transition_end for r in group):
+        return False
+    before, *quarters, _ = group
+    year = annual.reported_fy
+    if (calendar.get((year-1, "FY"), before) is not before
+            or any(before.end < d <= annual.end for d in events)
+            or any(focus[r.accession] != {(year, fp)} or calendar.get((year, fp)) is not r
+                   for fp, r in zip(QUARTERS, quarters))):
+        return False
+    chain = quarter_chain(before, quarters, annual, anchors)
+    prior = paired_balances(annual, before, taxonomy, focus)
+    if (not chain or not prior or not all(prior.values()) or
+            any(paired_balances(r, before, taxonomy, focus).get(before.end) != prior[before.end]
+                for r in quarters)):
+        return False
+    annual.starts["FY"] = next_day(before.end), ""
+    annual.starts["Q4"] = next_day(quarters[-1].end), ""
+    annual.period_evidence = (f"{FOURTH} para {annual.accession}. Declarado {year} Q4, asignado {year} FY. "
+                              f"10-K con tres 10-Q y balances comparativos coincidentes. {chain}")
+    return True
+
+
+def verify_supplement_dates(report, calendar, reports, anchors, events):
+    """An untagged original cannot establish a fiscal duration by itself.
+
+    Look up the actual predecessor filings, including those without XBRL,
+    and require the amendment's USD contexts to start at those boundaries.
+    """
+    year, fp = report.reported_fy, report.reported_fp
+    duration = {"Q1": "Q1", "Q2": "H1", "Q3": "9M", "FY": "FY"}[fp]
+    prior = [r for r in reports if r.form == "10-K" and r.end < report.end]
+    if not prior:
+        return False
+    first = max(prior, key=lambda r: r.end)
+    actual = calendar.get((year-1, "FY"))
+    if ((actual and actual.end != first.end)
+            or sum(r.end == first.end for r in prior) != 1
+            or first.filed >= report.original_filed or any(first.end < d <= report.end for d in events)
+            or any(first.end < r.end <= report.end and r.form.startswith(("10-KT", "10-QT"))
+                   for r in reports)):
+        return False
+    parts = sorted((r for r in reports if r.form == "10-Q" and first.end < r.end <= report.end),
+                   key=lambda r: r.end)
+    count = 3 if fp == "FY" else int(fp[1])
+    if (len(parts) != count or (fp != "FY" and parts[-1].end != report.end)
+            or any(not consecutive(a, b) for a, b in zip([first, *parts], parts))
+            or (fp == "FY" and (not consecutive(parts[-1], report)
+                                or parts[-1].filed >= report.original_filed))):
+        return False
+    for key, part in zip(QUARTERS, parts):
+        assigned = calendar.get((year, key))
+        if assigned and assigned.end != part.end:
+            return False
+    start = next_day(first.end)
+    length = (date.fromisoformat(report.end) - date.fromisoformat(first.end)).days
+    common = amounts_at(report, start).keys() & anchors
+    if not possible_length(duration, length) or not common:
+        return False
+    report.starts[duration] = start, ""
+    if fp in ("Q2", "Q3"):
+        single = next_day(parts[-2].end)
+        common &= amounts_at(report, single).keys()
+        if not common:
+            return False
+        report.starts[fp] = single, ""
+    closes = ", ".join(f"{r.end} ({r.accession})" for r in [first, *parts])
+    report.period_evidence += f" Inicio fiscal {start} en {min(common)}. Cierres {closes}."
+    return True
+
+
+def recover_supplements(calendar, errors, rejected, reports, focus, taxonomy, anchors,
+                        events, conflicting_closes, identities, candidates):
+    """Fill empty positions only. Never let two new filings certify one another."""
+    windows = {group[-1].accession: group for group in sequences(reports)}
+    pending = defaultdict(list)
+    for acc, report in candidates.items():
+        identity = identities[acc]
+        fp = "FY" if identity.focus == "Q4" else identity.focus
+        pending[identity.year, fp].append(report)
+    accepted = {}
+    for key, group in pending.items():
+        if len(group) != 1 or key in calendar or key in errors or key in rejected:
+            continue
+        report = group[0]
+        acc = report.accession
+        identity = identities[acc]
+        report.reported_fy, report.reported_fp = identity.year, identity.focus
+        report.original_filed = identity.original_date
+        report.period_evidence = identity.proof
+        if identity.focus == "Q4":
+            label = {acc: {(identity.year, "Q4")}}
+            if not verify_fourth_label(windows.get(acc), report, calendar, focus | label, taxonomy, anchors, events):
+                continue
+        elif not verify_supplement_dates(report, calendar, reports, anchors, events):
+            continue
+        accepted[key] = report
+    proposed = calendar | accepted
+    closes = [proposed[key].end for key in sorted(proposed) if key[1] == "FY"]
+    if conflicting_closes(proposed) or closes != sorted(set(closes)):
+        return
+    for key, report in accepted.items():
+        focus[report.accession] = {(report.reported_fy, report.reported_fp)}
+        calendar[key] = report

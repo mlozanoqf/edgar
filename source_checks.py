@@ -9,8 +9,9 @@ from decimal import Decimal
 import json
 import re
 
-from annual_data import (ACCOUNTS, CALCULATED, CONFIRMATION_FIELDS, FLOW_TAGS, FORMS, REPORT_PERIOD,
+from annual_data import (ACCOUNTS, CALCULATED, CALENDAR_FACTS, CONFIRMATION_FIELDS, FLOW_TAGS, FORMS, REPORT_PERIOD,
                          REVENUE_BASES, REVENUE_COMPARISONS, filing_url)
+from filing_identity import FOURTH, filing_identities
 from ifrs_data import IFRS_ACCOUNTS
 from sector_data import (PRETAX, PRETAX_BEFORE_INVESTMENTS, PROVISION, LOAN_PROVISION,
                          AFTER_PROVISION, BANK_SUM)
@@ -44,6 +45,9 @@ def verify_sources(cik, rows, facts, filings, as_of, *, statement_index=None, ac
     checked_years = set()
     sequence_starts = {}
     reports = {(a, form, filed): end for a, form, end, filed in filings if end <= filed <= as_of}
+    identities = filing_identities(facts, {a: (form, end, filed) for (a, form, filed), end in reports.items()},
+                                   accepted_at, {t for key in CALENDAR_FACTS for t in ACCOUNTS[key][2]},
+                                   statement_index)
     same_day = defaultdict(list)
     for (acc, form, filed), end in reports.items():
         same_day[form.split("/")[0], end, filed].append(acc)
@@ -64,6 +68,9 @@ def verify_sources(cik, rows, facts, filings, as_of, *, statement_index=None, ac
                 if item.get("val") is None or item.get("segment") or item.get("scenario"):
                     continue
                 a, form, filed = item.get("accn"), item.get("form"), item.get("filed")
+                identity = identities.get(a)
+                if identity and identity.proof and identity.form == form and tax == "us-gaap":
+                    form += "/A"
                 report_end = reports.get((a, form, filed))
                 if not report_end:
                     continue
@@ -137,25 +144,30 @@ def verify_sources(cik, rows, facts, filings, as_of, *, statement_index=None, ac
             counts["verified_quarter_sequences"] += 1
         checked_quarters.add((acc, target, sequence))
 
-    def verify_repeated_year(acc, close, year, declared, evidence):
+    def verify_annual_block(acc, close, year, declared, evidence, fourth=False):
         if (acc, year, declared, evidence) in checked_years:
             return
         # Re-read submission order and original balance sheets without
         # consulting the corrected calendar or the selected account.
         order = sorted((d, family, a, f) for (a, family, f), d in reports.items() if family.startswith("10-"))
         i = next(n for n, item in enumerate(order) if item[2] == acc)
-        require(i >= 4 and i + 1 < len(order))
-        block = order[i-4:i+2]
-        require([x[1] for x in block] == ["10-K", "10-Q", "10-Q", "10-Q", "10-K", "10-Q"])
-        before, following = block[0][0], block[-1][0]
-        require((i == 4 or order[i-5][0] < before) and (i+2 == len(order) or following < order[i+2][0])
+        stop = i + (1 if fourth else 2)
+        require(i >= 4 and stop <= len(order))
+        block = order[i-4:stop]
+        forms = ["10-K", "10-Q", "10-Q", "10-Q", "10-K"] + ([] if fourth else ["10-Q"])
+        require([x[1] for x in block] == forms)
+        before, following = block[0][0], None if fourth else block[-1][0]
+        require((i == 4 or order[i-5][0] < before) and (stop == len(order) or block[-1][0] < order[stop][0])
                 and (date.fromisoformat(close) - date.fromisoformat(before)).days in (364, 365, 366, 371)
                 and all(84 <= (date.fromisoformat(b[0]) - date.fromisoformat(a[0])).days <= 119 and a[3] < b[3]
                         for a, b in zip(block, block[1:])))
         require(all(f"{d} ({a})" in evidence for d, _, a, _ in block))
-        require(f"Declarado {declared} FY, asignado {year} FY." in evidence)
+        fp = "Q4" if fourth else "FY"
+        require(f"Declarado {declared} {fp}, asignado {year} FY." in evidence)
         balances = {}
-        expected = [(str(year), p) for p in ("Q1", "Q2", "Q3")] + [(declared, "FY"), (str(year+1), "Q1")]
+        expected = [(str(year), p) for p in ("Q1", "Q2", "Q3")] + [(declared, fp)]
+        if not fourth:
+            expected.append((str(year+1), "Q1"))
         for (day, family, a, f), focus in zip(block[1:], expected, strict=True):
             for end in (close if day == following else before, day):
                 key = a, family, f, None, end
@@ -176,9 +188,13 @@ def verify_sources(cik, rows, facts, filings, as_of, *, statement_index=None, ac
             return (None not in (q1, q2, q3, half, nine, full) and (q1 or q2)
                     and (half or q3) and q1+q2 == half and half+q3 == nine)
         require(any(reconciles(tag) for tag in FLOW_TAGS))
-        require(any(amount(tag, 5, 4) is not None for tag in FLOW_TAGS))
+        if fourth:
+            sequence_starts[acc, "FY"] = (date.fromisoformat(before) + timedelta(days=1)).isoformat()
+            sequence_starts[acc, "Q4"] = (date.fromisoformat(block[3][0]) + timedelta(days=1)).isoformat()
+        else:
+            require(any(amount(tag, 5, 4) is not None for tag in FLOW_TAGS))
         checked_years.add((acc, year, declared, evidence))
-        counts["verified_repeated_years"] += 1
+        counts["verified_annual_q4" if fourth else "verified_repeated_years"] += 1
 
     def validate_close(context, original):
         a, form, filed, _, close = context
@@ -296,6 +312,30 @@ def verify_sources(cik, rows, facts, filings, as_of, *, statement_index=None, ac
                 and (not originals or ordered[0][1] in originals))
         counts["same_day_amendments"] += 1
 
+    def verify_exhibit_dates(acc, form, close, focus, original_filed, evidence):
+        """Check the physical, original SEC closes before accepting a base-form exhibit."""
+        if (acc, focus, evidence) in checked_years:
+            return
+        prior = [(d, a, f) for (a, kind, f), d in reports.items() if kind == "10-K" and d < close]
+        require(prior)
+        initial = max(prior)
+        quarters = sorted((d, a, f) for (a, kind, f), d in reports.items()
+                          if kind == "10-Q" and initial[0] < d <= close)
+        count = 3 if form == "10-K/A" else int(focus[1])
+        require(len(quarters) == count and (quarters[-1][2] < original_filed if form == "10-K/A"
+                                           else quarters[-1][0] == close))
+        order = [initial, *quarters]
+        require(initial[2] < original_filed and all(f"{d} ({a})" in evidence for d, a, _ in order))
+        require(all(a[2] < b[2] and 84 <= (date.fromisoformat(b[0])-date.fromisoformat(a[0])).days <= 119
+                    for a, b in zip(order, order[1:])))
+        first = (date.fromisoformat(initial[0]) + timedelta(days=1)).isoformat()
+        require(f"Inicio fiscal {first} " in evidence)
+        sequence_starts[acc, {"Q2": "H1", "Q3": "9M"}.get(focus, focus)] = first
+        single = "Q4" if focus == "FY" else focus
+        boundary = order[int(single[1])-1][0]
+        sequence_starts[acc, single] = (date.fromisoformat(boundary) + timedelta(days=1)).isoformat()
+        checked_years.add((acc, focus, evidence))
+
     def check_versions(context, values, prior_values=None):
         """Rebuild the amendment chain from Submissions, independently of Report."""
         selected, form, day, first, close = context
@@ -390,9 +430,25 @@ def verify_sources(cik, rows, facts, filings, as_of, *, statement_index=None, ac
         validate_close(direct, row.get("submissions_end"))
         if form.endswith("/A"):
             verify_amendment(a, form, filed, end)
-        if (row.get("period_evidence") or "").startswith(f"{ANNUAL_PROOF} para {a}."):
+        identity = identities.get(a)
+        if identity and identity.proof:
+            require(form == identity.form + "/A" and (row.get("period_evidence") or "").startswith(identity.proof))
+            require((str(identity.year), identity.focus) == (row["reported_fy"], row["reported_fp"])
+                    == (str(row["fiscal_year"]), REPORT_PERIOD[period]))
+            verify_exhibit_dates(a, form, end, identity.focus, identity.original_date, row["period_evidence"])
+            if start:
+                require(start == sequence_starts[a, period])
+            counts["verified_amendment_labels"] += 1
+        elif form == "10-K" and row["reported_fp"] == "Q4":
+            require(identity and identity.focus == "Q4" and identity.year == row["fiscal_year"]
+                    and period in ("FY", "Q4") and row["reported_fy"] == str(row["fiscal_year"])
+                    and (row.get("period_evidence") or "").startswith(f"{FOURTH} para {a}."))
+            verify_annual_block(a, end, row["fiscal_year"], row["reported_fy"], row["period_evidence"], fourth=True)
+            if start:
+                require(start == sequence_starts[a, period])
+        elif (row.get("period_evidence") or "").startswith(f"{ANNUAL_PROOF} para {a}."):
             require(form == "10-K" and period in ("FY", "Q4") and row["reported_fp"] == "FY")
-            verify_repeated_year(a, end, row["fiscal_year"], row["reported_fy"], row["period_evidence"])
+            verify_annual_block(a, end, row["fiscal_year"], row["reported_fy"], row["period_evidence"])
         elif (row.get("period_evidence") or "").startswith(f"{PROOF} para {a}."):
             require(form == "10-Q" and period in ("Q1", "Q2", "Q3", "H1", "9M"))
             verify_quarter(a, end, REPORT_PERIOD[period], sequence=True)

@@ -5,6 +5,7 @@ Requires a real SEC contact. Run with PYTHONPATH=. and a verified snapshot.
 """
 import argparse
 from collections import Counter, defaultdict
+from html.parser import HTMLParser
 from io import BytesIO
 import json
 import os
@@ -16,6 +17,7 @@ from zipfile import ZipFile
 
 import duckdb
 import pandas as pd
+import requests
 
 from annual_sources import SUBMISSIONS, current_snapshot, get_json, valid_contact
 from build_annual_snapshot import download_file
@@ -171,6 +173,21 @@ def inline_set(body, fetch, *, required=(), companion=None):
     return body
 
 
+class FilingLinks(HTMLParser):
+    """Read names in the SEC's HTML filing index without following any links."""
+    def __init__(self, path):
+        super().__init__()
+        self.path = path
+        self.names = set()
+
+    def handle_starttag(self, tag, attrs):
+        href = dict(attrs).get("href") or ""
+        if tag == "a" and href.startswith(self.path):
+            name = href[len(self.path):]
+            if re.fullmatch(r"[\w-][\w.-]*", name):
+                self.names.add(name)
+
+
 def original_facts(body, fetch, cik, accession, *, required=(), primary=None):
     """Resolve financial inputs only inside the same SEC filing directory."""
     def listing():
@@ -257,7 +274,21 @@ def original_facts(body, fetch, cik, accession, *, required=(), primary=None):
     else:
         if b"nonfraction" in data.lower():
             return data
-    names = [name for name in listing() if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*-\d{8}\.xml", name)]
+    try:
+        files = listing()
+    except requests.HTTPError as exc:
+        # Some old filing directories consistently time out on index.json.
+        # For standalone instances only, check the alternate SEC index for
+        # this exact accession, its submission text and its primary document.
+        if not primary or exc.response is None or exc.response.status_code not in (502, 503, 504):
+            raise
+        parser = FilingLinks(f"/Archives/edgar/data/{int(cik)}/{accession.replace('-', '')}/")
+        parser.feed(fetch(f"{accession}-index.htm").decode("utf-8"))
+        parser.close()
+        files = parser.names
+        if not {primary, f"{accession}.txt"}.issubset(files):
+            raise ValueError("El índice SEC no confirma el informe y el documento principal.") from exc
+    names = [name for name in files if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*-\d{8}\.xml", name)]
     if len(names) != 1:
         raise ValueError("No se identificó una sola instancia XBRL en el informe.")
     data = fetch(names[0])

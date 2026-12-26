@@ -220,6 +220,21 @@ class RoundingTests(unittest.TestCase):
         bounds.update(Q4=interval("2000", "-3"), FY=interval("13000", "-3"))
         self.assertFalse(reconcile_intervals(bounds))
 
+    def test_exact_disclosures_must_be_inside_every_uncertain_interval(self):
+        # A reported zero can be exact. Its zero-width interval is never
+        # widened or treated as a rounding allowance for the next sum.
+        bounds = {"Q1": interval("-1000", "INF"), "Q2": interval("1000", "INF"),
+                  "H1": interval("0", "-3"), "Q3": interval("2000", "-3"),
+                  "9M": interval("2100", "INF")}
+        self.assertTrue(reconcile_intervals(bounds))
+        bounds["9M"] = interval("2500", "INF")
+        self.assertFalse(reconcile_intervals(bounds))
+        bounds["H1"] = interval("0", "INF")
+        bounds["9M"] = interval("2000", "INF")
+        self.assertTrue(reconcile_intervals(bounds))
+        bounds["Q2"] = interval("1001", "INF")
+        self.assertFalse(reconcile_intervals(bounds))
+
     def test_compatible_differences_and_unchanged_originals_in_both_downloads(self):
         f = self.frame
         strict = reconciliations(f.drop(columns=[DECIMALS]))
