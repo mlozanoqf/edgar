@@ -89,7 +89,7 @@ class QuarterSequenceTests(unittest.TestCase):
         self.assertEqual(counts["verified_annual_dates"], 1)
         self.assertIsNone(self.pick("FY", cutoff="2025-05-01")["value"])
         self.assertIsNone(self.pick("FY", controls=[("2025-02-10", "2025-02-15", "control")])["value"])
-        self.assertEqual(unassigned_closes(rows, [("10-K", "2025-02-01", "2025-02-14")],
+        self.assertEqual(unassigned_closes(rows, [("annual", "10-K", "2025-02-01", "2025-02-14")],
                                            2024, 2025, "2026-03-01"), [])
         for field, altered in (("submissions_end", None), ("period_evidence", "sin prueba"),
                                ("end", "2025-02-01"), ("reported_fp", "Q4")):

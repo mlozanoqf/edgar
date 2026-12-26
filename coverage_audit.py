@@ -855,6 +855,36 @@ def audit_exports(folder, info, index, issuers):
     return year, active.sic.nunique(), len(selected | set(foreign)), us, intl
 
 
+def alignment_summary(checks, ciks):
+    """Distinguish verified additions from unsuccessful requests in the build report."""
+    if checks is None:
+        return []
+    if set(checks) - set(ciks):
+        raise ValueError("El cruce con la API contiene emisores fuera del catálogo.")
+    services = {"submissions": "Submissions", "companyfacts": "Company Facts"}
+    lines = ["", "### Informes ausentes de uno de los archivos SEC",
+             "| Fuente consultada | Emisores consultados | Informes buscados | Confirmados | Consultas sin respuesta válida |",
+             "|---|---:|---:|---:|---:|"]
+    for key, title in services.items():
+        attempts = requested = confirmed = errors = 0
+        for pair in checks.values():
+            if not pair or set(pair) - set(services):
+                raise ValueError("Fuente incorrecta en el cruce con la API.")
+            if key not in pair:
+                continue
+            item = pair[key]
+            wanted, found = item["requested"], item["confirmed"]
+            if (not wanted or sorted(set(wanted)) != wanted or sorted(set(found)) != found
+                    or set(found) - set(wanted) or (found and item.get("error"))):
+                raise ValueError("Las confirmaciones de la API no corresponden a los informes solicitados.")
+            attempts += 1
+            requested += len(wanted)
+            confirmed += len(found)
+            errors += bool(item.get("error"))
+        lines.append(f"| {title} | {attempts:,} | {requested:,} | {confirmed:,} | {errors:,} |")
+    return lines
+
+
 def summary(folder, info, previous=None):
     issuers = pd.read_parquet(folder / "issuers.parquet")
     ciks = issuers.cik
@@ -881,6 +911,7 @@ def summary(folder, info, previous=None):
              "|---|---:|---:|---:|"]
     for (key, title), revenue in zip(SERIES.items(), ("revenue_years", "revenue_quarters", "ifrs_revenue")):
         lines.append(f"| {title} | {totals[key].gt(0).sum():,} | {totals[key].sum():,} | {totals[revenue].sum():,} |")
+    lines.extend(alignment_summary(info.get("feed_alignment"), ciks))
     if info.get("balance_policy"):
         lines.extend(["", "### Cuentas básicas US GAAP por informe",
                       "| Cuenta | Emisores sin esta cuenta con otras básicas | Importes | Informes |",

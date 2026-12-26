@@ -109,9 +109,9 @@ def history(filing_data, first_year, load_page, forms=FORMS, *, controls=None, a
         if structured is not None and "isXBRL" in block:
             for form, end, filed, acc, xbrl in zip(*(block[k] for k in
                     ("form", "reportDate", "filingDate", "accessionNumber", "isXBRL")), strict=True):
-                if (form in ("10-K", "10-K/A", "10-Q", "10-Q/A") and end and filed and acc
+                if (form in forms and end and filed and acc
                         and end <= filed and xbrl in (1, "1")):
-                    structured.add((form[:4], end, filed))
+                    structured.add((acc, form, end, filed))
         if accepted_at is not None and "acceptanceDateTime" in block:
             for acc, form, stamp in zip(block["accessionNumber"], block["form"],
                                         block["acceptanceDateTime"], strict=True):
