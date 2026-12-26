@@ -1,4 +1,6 @@
-# Keep Streamlit Cloud and the SEC release checks on the tested stack.
+# Streamlit Cloud and GitHub Actions share this tested environment.
+# This deployment loads fiscal policy 7 and XBRL precision policy 1 together.
+# The previous annual_data module did not expose the shared flow tags.
 streamlit==1.68.0
 requests==2.34.2
 pandas==3.1.2
