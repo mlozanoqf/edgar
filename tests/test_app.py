@@ -66,7 +66,10 @@ def direct_app(ticker, year="2025", *, unavailable=False):
 class AppTests(unittest.TestCase):
     def test_full_history_shortcut_respects_selection_and_keeps_empty_quarters(self):
         with direct_app("TOL", "2021") as app:
+            self.assertTrue(any("Ejercicio fiscal 2021 · Anual" in c.value for c in app.caption))
+            self.assertTrue(any("1 observación por cuenta" in c.value for c in app.caption))
             app.sidebar.radio[1].set_value("Trimestral").run()
+            self.assertTrue(any("4 observaciones por cuenta" in c.value for c in app.caption))
             self.assertEqual(app.selectbox(key="first_fy").value, 2021)
             self.assertEqual(len(app.dataframe[0].value), 4)
             button = app.button(key="full_history")
@@ -75,6 +78,7 @@ class AppTests(unittest.TestCase):
             self.assertFalse(app.exception)
             self.assertEqual(app.selectbox(key="first_fy").value, 2020)
             self.assertEqual(app.selectbox(key="last_fy").value, 2021)
+            self.assertTrue(any("Ejercicios fiscales 2020–2021" in c.value for c in app.caption))
             self.assertEqual(app.radio(key="frequency").value, "Trimestral")
             self.assertFalse(any(b.key == "full_history" for b in app.button))
             self.assertTrue(app.get("download_button"))

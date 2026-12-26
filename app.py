@@ -257,7 +257,8 @@ def account_pickers(coverage, total):
     complete = [a for a in visible if counts.at[a, "available"] == total]
     head, action = st.columns([2, 1], vertical_alignment="center")
     complete_label = "cuenta sin faltantes" if len(complete) == 1 else "cuentas sin faltantes"
-    head.caption(f"{total:,} observaciones por cuenta · {len(complete)} {complete_label}",
+    observation_label = "observación" if total == 1 else "observaciones"
+    head.caption(f"{total:,} {observation_label} por cuenta · {len(complete)} {complete_label}",
                  help="El contador mide cobertura. Incluye importes calculados y cifras que requieren revisión.")
     with action.container(horizontal=True, horizontal_alignment="right"):
         if manual and (not complete or chosen == complete or no_matches):
@@ -682,7 +683,7 @@ def render_explorer():
             return
     ciks = tuple(selected.cik)
     total = len(years) * len(periods) * len(ciks)
-    span = str(years[0]) if len(years) == 1 else f"{years[0]}–{years[-1]}"
+    span = f"Ejercicio fiscal {years[0]}" if len(years) == 1 else f"Ejercicios fiscales {years[0]}–{years[-1]}"
     issuers_caption = f"{len(ciks):,} empresas"
     if len(ciks) == 1:
         requested = ()
@@ -720,7 +721,7 @@ def render_explorer():
     # registrant has a different CIK and a separate file from this index.
     if (not use_live or len(ciks) == 1) and "joint_cik" not in selected:
         offer_history(index, ciks, years, periods == QUARTERS)
-    descriptor = f"{issuers_caption} · Ejercicios fiscales {span} · {basis} · {source} al {cutoff}"
+    descriptor = f"{issuers_caption} · {span} · {basis} · {source} al {cutoff}"
     st.caption(descriptor if only_foreign else f"{descriptor} · US GAAP en USD")
     if len(ciks) == 1 and "joint_cik" not in selected and ciks[0] in alternatives:
         year, quarterly = alternatives[ciks[0]]
