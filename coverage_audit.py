@@ -275,7 +275,7 @@ def verify_search(index, actual, ciks, years):
 
 
 def lost_observations(folder, old_folder):
-    """A newly reported quarter must not disguise the disappearance of an older one."""
+    """Distinguish a vacated grid slot from loss of the underlying observation."""
     with snapshot_database("1GB") as db:
         for label, root in (("new", folder), ("old", old_folder)):
             for name in ("annual", "ifrs", "issuers"):
@@ -287,11 +287,25 @@ def lost_observations(folder, old_folder):
                     WHERE value IS NOT NULL AND period NOT IN ('H1','9M')
                     EXCEPT
                     SELECT cik, fiscal_year, period, account FROM new_{name} WHERE value IS NOT NULL
+                ), sources AS MATERIALIZED (
+                    SELECT a.cik, a.account, a.fiscal_year, a.period, a.accession, a.form, a.tag,
+                           a.unit, a."start", a."end", a.value
+                    FROM old_{name} a JOIN lost USING (cik, fiscal_year, period, account)
+                    SEMI JOIN new_issuers USING (cik)
+                    WHERE a.fiscal_year BETWEEN ? AND ?
+                ), moved AS (
+                    SELECT DISTINCT a.cik, a.account, a.fiscal_year, a.period, true AS found
+                    FROM new_{name} b JOIN sources a
+                      ON a.cik=b.cik AND a.account=b.account AND a.accession=b.accession
+                     AND a.form=b.form AND a.unit=b.unit AND a.value=b.value
+                     AND a.tag IS NOT DISTINCT FROM b.tag
+                     AND a."start" IS NOT DISTINCT FROM b."start" AND a."end"=b."end"
+                     AND (a.period='FY')=(b.period='FY') AND b.period NOT IN ('H1','9M')
                 )
-                SELECT ?, account, count(DISTINCT cik), count(*)
-                FROM lost JOIN new_issuers USING (cik)
-                WHERE fiscal_year BETWEEN ? AND ? GROUP BY account ORDER BY account
-            """, [standard, *db.execute("SELECT min(fiscal_year), max(fiscal_year) FROM new_annual").fetchone()]).fetchall()
+                SELECT ?, account, count(DISTINCT cik), count(*), count(found)
+                FROM sources LEFT JOIN moved USING (cik, fiscal_year, period, account)
+                GROUP BY account ORDER BY account
+            """, [*db.execute("SELECT min(fiscal_year), max(fiscal_year) FROM new_annual").fetchone(), standard]).fetchall()
 
 
 def audit_unchanged_issuers(folder, info, old_folder, old_info):
@@ -1013,18 +1027,22 @@ def summary(folder, info, previous=None):
                 raise ValueError(f"Se perdió la cobertura completa de {title}. Se conserva la carga anterior.")
         lost = list(lost_observations(folder, old_folder))
         if lost:
-            lines.extend(["", "Las casillas que quedan vacías incluyen cambios de asignación fiscal. "
-                          "El CSV de cambios históricos separa las reasignaciones de las retiradas en las cuentas básicas.",
-                          "", "| Norma | Cuenta | Emisores afectados | Casillas que quedan vacías |",
-                          "|---|---|---:|---:|"])
-            for standard, account, n, cells in lost:
-                lines.append(f"| {standard} | {account} | {n:,} | {cells:,} |")
+            lines.extend(["", "Una cifra reasignada conserva emisor, cuenta, frecuencia, moneda, "
+                          "importe, informe, etiqueta y fechas. Solo cambia su posición fiscal.",
+                          "", "| Norma | Cuenta | Emisores afectados | Casillas vacías nuevas | Reasignadas | Sin coincidencia |",
+                          "|---|---|---:|---:|---:|---:|"])
+            for standard, account, n, cells, moved in lost:
+                lines.append(f"| {standard} | {account} | {n:,} | {cells:,} | {moved:,} | {cells-moved:,} |")
             if (info.get("sources_sha256") and info["sources_sha256"] == old_info.get("sources_sha256")
                     and info.get("fiscal_policy") == old_info.get("fiscal_policy")
                     and info.get("sector_policy") == old_info.get("sector_policy")
                     and info["as_of"] == old_info["as_of"] and info["first_year"] == old_info["first_year"]):
                 raise ValueError("Desaparecieron importes con las mismas fuentes SEC y fecha de corte.")
-            print(f"::warning::Hay pérdidas de cobertura en {len(lost)} cuentas. Consultar el resumen.")
+            reassigned = sum(row[4] for row in lost)
+            missing = sum(row[3] for row in lost) - reassigned
+            level = "warning" if missing else "notice"
+            print(f"::{level}::Casillas vacías nuevas · {reassigned:,} cifras reasignadas "
+                  f"y {missing:,} sin la misma cifra y fuente en otra posición fiscal.")
         stable = audit_unchanged_issuers(folder, info, old_folder, old_info)
         if stable:
             lines.extend(["", f"Emisores con idénticas fuentes y reglas · {stable:,}. "

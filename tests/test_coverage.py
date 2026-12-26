@@ -14,7 +14,7 @@ import financial_query
 from annual_sources import current_snapshot, snapshot_ifrs
 from build_annual_snapshot import build, coverage_gap
 from coverage_audit import (audit_exports, audit_suggestions, audit_unchanged_issuers, availability_notes,
-                            by_issuer, coverage_index, export_sample, live_index, other_periods, summary)
+                            by_issuer, coverage_index, export_sample, live_index, lost_observations, other_periods, summary)
 from tests.test_ifrs import CIK, fixture, make_snapshot
 from snapshot_release import digest
 
@@ -44,6 +44,24 @@ def query(symbol):
 
 
 class CoverageTests(unittest.TestCase):
+    def test_vacated_slots_only_count_as_moves_with_matching_source_dates_and_amount(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            before, after = Path(tmp) / "before", Path(tmp) / "after"
+            base = dict(fiscal_year=2023, period="Q2", account="assets", value="0", unit="USD",
+                        tag="Assets", form="10-Q", start=None, end="2023-06-30", accession="same")
+            cases = [{}, {"value": "1"}, {"accession": "other"}, {"unit": "CAD"}, {"tag": "Other"},
+                     {"start": "2023-01-01"}, {"end": "2023-06-29"}, {"period": "FY"}, {"period": "H1"},
+                     {"form": "10-Q/A"}]
+            old = [base | {"cik": str(i)} for i in range(len(cases))]
+            new = [row | {"period": "Q1"} | change for row, change in zip(old, cases, strict=True)]
+            for folder, rows in ((before, old), (after, new)):
+                folder.mkdir()
+                frame = pd.DataFrame(rows)
+                frame[["cik"]].to_parquet(folder / "issuers.parquet")
+                frame.to_parquet(folder / "annual.parquet")
+                frame.iloc[:0].to_parquet(folder / "ifrs.parquet")
+            self.assertEqual(list(lost_observations(after, before)), [("US GAAP", "assets", 10, 10, 1)])
+
     def test_ifrs_grid_rejects_partial_unknown_duplicate_or_mixed_sources(self):
         with installed() as (folder, info):
             firms = pd.read_parquet(folder / "issuers.parquet").query("cik == @CIK")
