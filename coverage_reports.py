@@ -1,4 +1,4 @@
-"""Compare the seven quarterly US GAAP accounts between two published SEC snapshots."""
+"""Compare SEC snapshots and publish coverage and review counts from the download path."""
 import json
 from pathlib import Path
 import re
@@ -6,10 +6,11 @@ import subprocess
 import tempfile
 
 import duckdb
+import pandas as pd
 
-from annual_data import ACCOUNTS, BASIC
-from annual_sources import current_snapshot
-from financial_query import status_label
+from annual_data import ACCOUNTS, BASIC, PERIODS, QUARTERS
+from annual_sources import current_snapshot, snapshot_pages
+from financial_query import apply_policy, export_periods, reconciliations, status_label, validate_grid
 from snapshot_release import BUNDLE, install
 
 LABELS = {
@@ -17,6 +18,55 @@ LABELS = {
     "cash": "efectivo", "revenue": "ingresos", "operating_income": "utilidad_operativa",
     "net_income": "utilidad_neta_controladora",
 }
+
+
+def basic_quality(folder, info, years):
+    """Count the four mutually exclusive CSV states for each issuer, including empty panels."""
+    issuers = pd.read_parquet(folder / "issuers.parquet", columns=[
+        "ticker", "cik", "company", "sic", "first_sec_filing"])
+    if issuers.empty or not issuers.cik.is_unique or issuers.cik.isna().any() or len(issuers) != info["issuers"]:
+        raise ValueError("Catálogo incompleto en el control de calidad.")
+    states = {"Reportado": "reportados", "Calculado": "calculados",
+              "Revisar": "revisar", "Faltante": "faltantes"}
+    by_account = [LABELS[k] + "_sin_alertas" for k in BASIC]
+    summaries = []
+    # The snapshot is grouped by CIK. Keep neighboring issuers together even
+    # when the reader needs a second pass to complete a split issuer.
+    for page in snapshot_pages(folder, sorted(issuers.cik), years, BASIC, PERIODS, 128):
+        frame = apply_policy(page.merge(issuers, on="cik", validate="many_to_one"))
+        checks = reconciliations(frame)
+        codes = page.cik.unique()
+        for frequency, periods in (("Anual", ("FY",)), ("Trimestral", QUARTERS)):
+            data = export_periods(frame, periods, checks)
+            validate_grid(data, codes, years, periods, BASIC)
+            cells = len(periods) * len(years)
+            totals = data.groupby(["cik", "estado_dato"]).size().unstack(fill_value=0)
+            totals = totals.reindex(columns=list(states), fill_value=0).rename(columns=states)
+            observed = page.loc[page.period.isin(periods)].groupby("cik").value.count()
+            clean = data.value.notna() & data.revision.isna()
+            per_account = clean.groupby([data.cik, data.account]).sum().unstack()[list(BASIC)]
+            totals["frecuencia"] = frequency
+            totals["periodos_por_cuenta"] = cells
+            totals["esperados"] = len(BASIC) * cells
+            totals["sin_alertas"] = totals.reportados + totals.calculados
+            totals["disponibles"] = totals.sin_alertas + totals.revisar
+            if (not (totals.disponibles + totals.faltantes).eq(totals.esperados).all()
+                    or not totals.disponibles.eq(observed).all()
+                    or not totals.sin_alertas.eq(per_account.sum(axis=1)).all()):
+                raise ValueError("El resumen de calidad difiere de las cifras o de las alertas del CSV.")
+            per_account.columns = by_account
+            summaries.append(totals.join(per_account))
+    counts = pd.concat(summaries).reset_index()
+    if len(counts) != 2 * len(issuers) or counts.duplicated(["cik", "frecuencia"]).any():
+        raise ValueError("Falta una frecuencia o un emisor en el resumen.")
+    table = issuers.drop(columns="first_sec_filing").merge(counts, on="cik", validate="one_to_many")
+    table["desde"], table["hasta"], table["corte"] = years[0], years[-1], info["as_of"]
+    for field in ("ticker", "company", "sic"):
+        table[field] = table[field].astype("string").str.replace(r"^(?=\s*[=+@-])", "'", regex=True)
+    columns = ["ticker", "cik", "company", "sic", "frecuencia", "desde", "hasta", "corte",
+               "periodos_por_cuenta", "esperados", "disponibles", "sin_alertas",
+               *states.values(), *by_account]
+    return table[columns].sort_values(["ticker", "frecuencia"], ignore_index=True)
 
 
 def sector_report(db, years):
@@ -126,6 +176,13 @@ def reports(previous, current, destination):
     for column in ("estado_previo", "estado_actual"):
         changes[column] = changes[column].map(status_label)
     destination.mkdir(exist_ok=True, parents=True)
+    if info.get("verification_policy"):
+        quality = basic_quality(folder, info, range(first, last + 1))
+        quarters = quality.loc[quality.frecuencia.eq("Trimestral")].set_index("cik")
+        if not coverage.cik.map(quarters.disponibles).eq(coverage.disponibles_ahora_de_168).all():
+            raise ValueError("La disponibilidad trimestral no coincide con el resumen de calidad.")
+        quality.to_csv(destination / f"calidad-basicas-US-GAAP-{first}-{last}.csv",
+                       index=False, encoding="utf-8-sig")
     if info.get("sector_policy"):
         sectors.to_csv(destination / f"sectores-US-GAAP-{first}-{last}.csv", index=False, encoding="utf-8-sig")
     for name, table in (("cobertura-trimestral", coverage), ("cambios-trimestrales", changes)):

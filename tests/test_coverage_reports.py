@@ -4,12 +4,59 @@ import unittest
 from pathlib import Path
 
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
-from annual_data import BASIC, FIELDS, QUARTERS
-from coverage_reports import reports
+from annual_data import BASIC, FIELDS, PERIODS, QUARTERS, missing_rows
+from build_annual_snapshot import SCHEMA
+from coverage_reports import basic_quality, reports
 
 
 class CoverageReportTests(unittest.TestCase):
+    def test_quality_preserves_zeroes_empty_issuers_and_review_flags_in_both_frequencies(self):
+        first, second = "0000000001", "0000000002"
+        info = dict(as_of="2026-03-30", issuers=2)
+        years = [2025]
+        rows = [item for code in (first, second)
+                for item in missing_rows(code, years, BASIC, info["as_of"], "cuenta_ausente", PERIODS)]
+        ends = {"Q1": "03-31", "Q2": "06-30", "Q3": "09-30", "Q4": "12-31", "FY": "12-31"}
+        starts = {"Q1": "01-01", "Q2": "04-01", "Q3": "07-01", "Q4": "10-01", "FY": "01-01"}
+        for row in rows:
+            p, key = row["period"], row["account"]
+            if row["cik"] != first or p not in ends:
+                continue
+            if key == "revenue":
+                # The four quarters sum to 40, while the original annual states 41.
+                row.update(value="41" if p == "FY" else "10", tag="Revenues", start="2025-" + starts[p])
+            elif p in ("FY", "Q4") and key == "cash":
+                row.update(value="0", tag="CashAndCashEquivalentsAtCarryingValue")
+            elif p in ("FY", "Q4") and key == "liabilities":
+                row.update(value="20", tag="LiabilitiesCurrent")
+            else:
+                continue
+            row.update(status="calculado_balance" if key == "liabilities" else "observado",
+                       accession="filing-" + ends[p], end="2025-" + ends[p], unit="USD")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            pd.DataFrame({"cik": [first, second], "ticker": ["TEST", "EMPTY"], "sic": ["6021", None],
+                          "company": ["=Synthetic", "Empty"], "first_sec_filing": [None, None]}).to_parquet(
+                folder / "issuers.parquet")
+            pq.write_table(pa.Table.from_pylist(rows, schema=SCHEMA), folder / "annual.parquet")
+            quality = basic_quality(folder, info, years).set_index(["cik", "frecuencia"])
+            self.assertEqual(len(quality), 4)
+            for frequency, n in (("Anual", 1), ("Trimestral", 4)):
+                active = quality.loc[first, frequency]
+                absent = quality.loc[second, frequency]
+                self.assertEqual(active.company, "'=Synthetic")
+                self.assertEqual((active.reportados, active.calculados, active.revisar), (1, 1, n))
+                self.assertEqual((active.sin_alertas, active.disponibles), (2, 2+n))
+                self.assertEqual((active.ingresos_sin_alertas, active.efectivo_sin_alertas), (0, 1))
+                self.assertEqual(active.faltantes, len(BASIC)*n - (2+n))
+                self.assertEqual((absent.faltantes, absent.sin_alertas), (len(BASIC)*n, 0))
+            pq.write_table(pa.Table.from_pylist(rows[:-1], schema=SCHEMA), folder / "annual.parquet")
+            with self.assertRaises(ValueError):
+                basic_quality(folder, info, years)
+
     def test_compare_exact_quarters_and_keep_new_company_separate(self):
         def snapshot(folder, symbols, cutoff):
             folder.mkdir()
