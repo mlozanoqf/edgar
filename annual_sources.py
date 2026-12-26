@@ -1,7 +1,9 @@
 """Adapters for the SEC API and immutable financial Parquet snapshots."""
+from contextlib import contextmanager
 import hashlib
 import json
 import re
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -21,6 +23,19 @@ COMPANYFACTS = "https://data.sec.gov/api/xbrl/companyfacts/"
 DEFAULT_ROOT = Path(__file__).resolve().parent / ".annual_data"
 SEC_REQUEST_LOCK = threading.Lock()
 _last_request = 0.0
+
+
+@contextmanager
+def snapshot_database(memory_limit="192MB", *, threads=2):
+    """Give concurrent downloads and audits independent DuckDB spill files."""
+    with tempfile.TemporaryDirectory(prefix="edgar-") as directory:
+        options = {"threads": threads, "temp_directory": directory}
+        if memory_limit:
+            options["memory_limit"] = memory_limit
+        with duckdb.connect(config=options) as db:
+            # Publishing scripts reserve stdout for a single version identifier.
+            db.execute("SET enable_progress_bar=false")
+            yield db
 
 
 def wait_for_sec():
@@ -86,11 +101,17 @@ def issuer_history(sub, as_of):
     return {"first_sec_filing": first, "foreign_forms": ", ".join(sorted(foreign)) or None}
 
 
-def history(filing_data, first_year, load_page, forms=FORMS, *, controls=None, accepted_at=None):
+def history(filing_data, first_year, load_page, forms=FORMS, *, controls=None, accepted_at=None, structured=None):
     # Use the same historical window for a one-year panel and a full series.
     # An old 8-K control change or 10-K year label can still affect a later row.
     history_start = min(first_year, 2009) - 2
     def collect(block):
+        if structured is not None and "isXBRL" in block:
+            for form, end, filed, acc, xbrl in zip(*(block[k] for k in
+                    ("form", "reportDate", "filingDate", "accessionNumber", "isXBRL")), strict=True):
+                if (form in ("10-K", "10-K/A", "10-Q", "10-Q/A") and end and filed and acc
+                        and end <= filed and xbrl in (1, "1")):
+                    structured.add((form[:4], end, filed))
         if accepted_at is not None and "acceptanceDateTime" in block:
             for acc, form, stamp in zip(block["accessionNumber"], block["form"],
                                         block["acceptanceDateTime"], strict=True):
@@ -115,6 +136,12 @@ def history(filing_data, first_year, load_page, forms=FORMS, *, controls=None, a
             raise ValueError("Nombre de archivo histórico SEC inesperado")
         filings.extend(collect(load_page(name)))
     return filings
+
+
+def has_statement_filing(filings, as_of):
+    """Only a dated statement filing can provide a period. Index pages must be read first."""
+    return any(form.removesuffix("/A") in ("10-K", "10-Q", "20-F", "40-F")
+               and end <= filed <= as_of for _, form, end, filed in filings)
 
 
 def add_issuer_history(rows, sub, controls, as_of):
@@ -188,6 +215,11 @@ def live_rows(cik, years, accounts, as_of, contact, load=get_json, periods=("FY"
                           FORMS | IFRS_FORMS if include_ifrs else FORMS, controls=controls, accepted_at=accepted)
         if include_ifrs:
             metadata["foreign_forms"] = foreign_history(filings, as_of)
+            # An entity with only fund notices or registration fees can have
+            # a bulk facts file even when the Company Facts endpoint says 404.
+            if not has_statement_filing(filings, as_of):
+                return [row | metadata for row in
+                        missing_rows(cik, years, accounts, as_of, "sin_formulario_compatible", periods)]
         try:
             facts = load(f"{COMPANYFACTS}CIK{cik}.json", contact)
         except requests.HTTPError as exc:
@@ -195,7 +227,7 @@ def live_rows(cik, years, accounts, as_of, contact, load=get_json, periods=("FY"
                 return [row | metadata for row in missing_rows(cik, years, accounts, as_of, "sin_companyfacts", periods)]
             raise
         rows = extract_statements(cik, facts, filings, years, accounts, as_of, periods,
-                                  statement_index=statement_index, accepted_at=accepted)
+                                  statement_index=statement_index, accepted_at=accepted, controls=controls)
         if include_ifrs and metadata["foreign_forms"]:
             include_foreign_us_annual(cik, facts, filings, as_of, rows, statement_index, accepted_at=accepted)
             rows.extend(extract_ifrs(cik, facts, filings, years, as_of, accepted_at=accepted))
@@ -241,7 +273,7 @@ def current_snapshot(root):
 def snapshot_ifrs(folder, ciks, years):
     # A global SQL sort of every wide XBRL row exceeds the bounded DuckDB
     # working set for long panels. Read once and sort the Arrow-backed frame.
-    with duckdb.connect(config={"threads": 1, "memory_limit": "192MB"}) as db:
+    with snapshot_database(threads=1) as db:
         frame = db.execute("""
             SELECT * FROM read_parquet(?)
             WHERE cik IN (SELECT unnest(?)) AND fiscal_year IN (SELECT unnest(?))
@@ -264,15 +296,16 @@ def selection_sql(**selection):
 
 
 def snapshot_batches(folder, ciks, years, accounts, periods=("FY",), *, batch_rows=None):
+    from precision_index import attach_precision
     # Read the filtered columns in bounded batches, even for all years of an industry.
     # The builder writes a complete grid per CIK. A single scan thread keeps
     # adjacent company rows together for paged downloads without a global sort.
-    with duckdb.connect(config={"threads": 1 if batch_rows else 2, "memory_limit": "192MB"}) as db:
+    with snapshot_database(threads=1 if batch_rows else 2) as db:
         where, params = selection_sql(cik=ciks, fiscal_year=years, account=accounts, period=periods)
         rel = db.execute(f"SELECT * FROM read_parquet(?) WHERE {where}",
                          [str(folder / "annual.parquet"), *params])
         for batch in rel.to_arrow_reader(batch_rows or 16384):
-            yield batch.to_pandas(types_mapper=pd.ArrowDtype)
+            yield attach_precision(batch.to_pandas(types_mapper=pd.ArrowDtype), folder)
 
 
 def snapshot_rows(folder, ciks, years, accounts, periods=("FY",)):
@@ -309,7 +342,7 @@ def snapshot_pages(folder, ciks, years, accounts, periods, page_size):
 
 
 def snapshot_coverage(folder, ciks, years, periods, allow_calculated=True):
-    with duckdb.connect(config={"threads": 2, "memory_limit": "192MB"}) as db:
+    with snapshot_database() as db:
         where, params = selection_sql(cik=ciks, fiscal_year=years, period=periods)
         path = str(folder / "annual.parquet")
         # Keep the previous release readable during deployment.

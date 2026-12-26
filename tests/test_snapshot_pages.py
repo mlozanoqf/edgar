@@ -10,6 +10,20 @@ import annual_sources
 
 
 class SnapshotPagesTests(unittest.TestCase):
+    def test_concurrent_snapshot_readers_use_different_temporary_files(self):
+        def directory(db):
+            return Path(db.execute("SELECT current_setting('temp_directory')").fetchone()[0])
+
+        with annual_sources.snapshot_database() as left:
+            first = directory(left)
+            with annual_sources.snapshot_database() as right:
+                second = directory(right)
+                self.assertNotEqual(first, second)
+                self.assertTrue(first.is_dir() and second.is_dir())
+            self.assertFalse(second.exists())
+            self.assertTrue(first.is_dir())
+        self.assertFalse(first.exists())
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

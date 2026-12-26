@@ -180,10 +180,12 @@ def verify_document(document, rows):
             continue
         key = row.get("taxonomy", "us-gaap") + ":" + row["tag"], row["start"], row["end"], row.get("stock_class")
         actual = Decimal(row["value"])
-        if (key, actual) in seen:
+        precision = row.get("decimales_xbrl")
+        if (key, actual, precision) in seen:
             continue
-        seen.add((key, actual))
+        seen.add((key, actual, precision))
         values = []
+        exact_decimals = set()
         for el in evidence[key]:
             raw = "".join(el.itertext()).strip()
             if not raw:
@@ -203,8 +205,13 @@ def verify_document(document, rows):
             decimals = el.get("decimals", "INF")
             tolerance = Decimal(0) if decimals == "INF" else Decimal("0.5").scaleb(-int(decimals))
             values.append((value, tolerance))
+            if value == actual:
+                exact_decimals.add(el.get("decimals"))
         assert any(value == actual for value, _ in values), (row["cik"], key, values, actual)
         assert all(abs(value - actual) <= tolerance for value, tolerance in values), (key, values, actual)
+        if precision is not None:
+            assert exact_decimals == {precision}, (key, exact_decimals, precision)
+            counts["verified_decimals"] += 1
         counts["verified"] += 1
         if len({v for v, _ in values}) > 1:
             counts["also_rounded"] += 1

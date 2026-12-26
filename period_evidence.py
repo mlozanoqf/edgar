@@ -4,7 +4,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 import re
 
-FISCAL_POLICY = 6
+FISCAL_POLICY = 7
 
 
 def latest_submission(candidates, accepted_at):

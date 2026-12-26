@@ -10,9 +10,92 @@ import pyarrow.parquet as pq
 from annual_data import BASIC, FIELDS, PERIODS, QUARTERS, missing_rows
 from build_annual_snapshot import SCHEMA
 from coverage_reports import basic_quality, reports
+from historical_coverage import historical_changes, historical_table, history_page
 
 
 class CoverageReportTests(unittest.TestCase):
+    def test_history_is_per_issuer_and_keeps_internal_gaps_and_pending_closes(self):
+        codes = ["0000000001", "0000000002", "0000000003"]
+        first, second, third = codes
+        rows = []
+        for cik in codes:
+            for i, date in enumerate(pd.date_range("2011-03-31", periods=38, freq="QE")):
+                q = "Q" + str(date.quarter)
+                active = (cik == first and 1 <= i <= 35 and i != 5) or (cik == third and i == 3)
+                for key in BASIC:
+                    available = active and (i != 1 or key != "cash")
+                    start = date.to_period("Q").start_time.date().isoformat() if key in BASIC[4:] else None
+                    rows.append(dict(cik=cik, account=key, fiscal_year=date.year, period=q,
+                                     accession=str(i) if active or i == 5 else None,
+                                     reported_fy=str(date.year) if active else None,
+                                     end=date.date().isoformat() if active else None, start=start if active else None,
+                                     form="10-K" if q == "Q4" else "10-Q", value="0" if available else None,
+                                     control_report_date="2013-12-04" if i >= 12 else None,
+                                     estado_dato="Reportado" if available else "Faltante", revision=None))
+        meta = dict(issuers=3, as_of="2026-11-01",
+                    unassigned_xbrl={first: [["10-Q", "2011-03-31"], ["10-Q", "2012-06-30"]]})
+        data = pd.DataFrame(rows).sample(frac=1, random_state=5)
+        by_code = {r["cik"]: r for r in history_page(data, "Trimestral", meta)}
+        main = by_code[first]
+        self.assertEqual((main["primer_periodo"], main["ultimo_periodo"]), ("2011 Q2", "2019 Q4"))
+        self.assertEqual((main["periodos_por_cuenta"], main["periodos_con_informe"]), (35, 34))
+        self.assertEqual((main["huecos_internos"], main["faltantes"], main["cierres_xbrl_sin_asignar"]), (1, 8, 2))
+        self.assertEqual((main["efectivo_sin_alertas"], main["activos_sin_alertas"]), (33, 34))
+        self.assertEqual((main["mayor_serie_sin_alertas"], main["serie_desde"]), (24, "2014 Q1"))
+        self.assertEqual(by_code[second]["esperados"], 0)
+        self.assertEqual(by_code[second]["historial"], "Sin informes asignados")
+        self.assertEqual(by_code[third]["historial"], "Solo cierres anuales")
+        self.assertFalse(any(row["historial_continuo_sin_alertas"] for row in by_code.values()))
+        self.assertEqual(main["periodos_completos_sin_alertas"], 33)
+        part = data.loc[data.cik.eq(first) & data.fiscal_year.between(2014, 2018)]
+        self.assertFalse(next(history_page(part, "Trimestral", meta))["historial_continuo_sin_alertas"])
+        self.assertTrue(next(history_page(part, "Trimestral", meta | {"unassigned_xbrl": {}}))
+                        ["historial_continuo_sin_alertas"])
+        # Do not join semesters if the dates are discontinuous even with no missing fiscal label.
+        data.loc[data.start.eq("2017-01-01"), "start"] = "2017-01-03"
+        changed = next(history_page(data, "Trimestral", meta))
+        self.assertEqual((changed["mayor_serie_sin_alertas"], changed["serie_desde"]), (12, "2017 Q1"))
+        with self.assertRaises(ValueError):
+            historical_table(list(by_code.values()), pd.DataFrame(), meta)
+
+    def test_historical_changes_pair_same_filing_before_same_slot_and_preserve_exact_usd(self):
+        code, other = "0000000001", "0000000002"
+
+        def make(folder, new):
+            folder.mkdir()
+            symbols = ["=SYMBOL", "NEW"] if new else ["OLD"]
+            pd.DataFrame({"cik": [code, other][:len(symbols)], "ticker": symbols}).to_parquet(
+                folder / "issuers.parquet")
+            rows = []
+
+            def item(acc, year, amount, end, period="Q2", cik=code):
+                rows.append(dict(cik=cik, fiscal_year=year, period=period, account="assets", value=amount,
+                                 unit="USD", accession=acc, status="observado", tag="Assets", end=end,
+                                 form="10-K" if period in ("FY", "Q4") else "10-Q"))
+
+            item("a", 2013 if new else 2012, "9007199254740993.25", "2013-02-01")
+            item("b", 2014 if new else 2013, "0", "2014-02-01")
+            item("c", 2014, "9007199254740993" if new else "9007199254740992", "2014-12-31", "FY")
+            item("c", 2014, "9007199254740993", "2014-12-31", "Q4")
+            if new:
+                item("d", 2015, "125", "2015-06-30")
+                item("e", 2014, "100", "2014-06-30", cik=other)
+            else:
+                item("f", 2016, "47", "2016-06-30")
+            pq.write_table(pa.Table.from_pylist(rows, schema=SCHEMA), folder / "annual.parquet")
+            return folder, dict(as_of="2026-11-30", first_year=2009, last_year=2027)
+
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            changes = historical_changes(make(base / "prior", False), make(base / "latest", True))
+            self.assertCountEqual(changes.cambio, ["Reasignado", "Reasignado", "Modificado",
+                                                  "Incorporado", "Retirado"])
+            self.assertEqual(set(changes.ticker), {"'=SYMBOL"})
+            self.assertEqual(changes.loc[changes.informe_actual.eq("a"), "importe_usd_actual"].item(),
+                             "9007199254740993.25")
+            self.assertEqual(changes.loc[changes.informe_actual.eq("b"), "importe_usd_actual"].item(), "0")
+            self.assertEqual(changes.loc[changes.informe_actual.eq("c"), "periodo_actual"].item(), "FY")
+
     def test_quality_preserves_zeroes_empty_issuers_and_review_flags_in_both_frequencies(self):
         first, second = "0000000001", "0000000002"
         info = dict(as_of="2026-03-30", issuers=2)

@@ -311,7 +311,10 @@ class Cases(unittest.TestCase):
         baseline = json.dumps(self.facts)
         reports = {a: (f, e, d) for a, f, e, d in self.reports}
         result = exercise(CIK, self.facts, reports, CUTOFF)
-        self.assertEqual(result, {"ejercicios": 1, "trimestre_recuperado": 1, "sin_evidencia_retenido": 1})
+        # This fixture has no comparative balance totals. The independent
+        # challenge with an untagged prior 10-K must stay unresolved.
+        self.assertEqual(result, {"ejercicios": 1, "trimestre_recuperado": 1, "sin_evidencia_retenido": 1,
+                                  "etiqueta_FY_retenida": 1, "etiqueta_FY_sin_evidencia_retenida": 1})
         self.assertEqual(baseline, json.dumps(self.facts))
         reports["additional"] = ("10-Q/A", self.two["end"], "2024-08-12")
         self.assertFalse(exercise(CIK, self.facts, reports, CUTOFF))

@@ -9,7 +9,7 @@ from decimal import Decimal
 import json
 import re
 
-from annual_data import (ACCOUNTS, CALCULATED, CONFIRMATION_FIELDS, FORMS, REPORT_PERIOD,
+from annual_data import (ACCOUNTS, CALCULATED, CONFIRMATION_FIELDS, FLOW_TAGS, FORMS, REPORT_PERIOD,
                          REVENUE_BASES, REVENUE_COMPARISONS, filing_url)
 from ifrs_data import IFRS_ACCOUNTS
 from sector_data import (PRETAX, PRETAX_BEFORE_INVESTMENTS, PROVISION, LOAN_PROVISION,
@@ -17,8 +17,9 @@ from sector_data import (PRETAX, PRETAX_BEFORE_INVESTMENTS, PROVISION, LOAN_PROV
 from statement_evidence import attribution, quarter_id, rounded_end, INTERVALS
 from balance_evidence import CAPITALIZATION, REDEEMABLE, valid_layout
 from period_evidence import different_scale
+from quarter_evidence import ANNUAL_PROOF, PROOF
 
-VERIFICATION_POLICY = 2
+VERIFICATION_POLICY = 3
 DIRECT = "Importe cotejado con SEC"
 DERIVED = "Insumos cotejados con SEC"
 DIRECT_STATUSES = ("observado", "observado_ifrs")
@@ -40,6 +41,8 @@ def verify_sources(cik, rows, facts, filings, as_of, *, statement_index=None, ac
     cache = {}
     declared_focus = defaultdict(set)
     checked_quarters = set()
+    checked_years = set()
+    sequence_starts = {}
     reports = {(a, form, filed): end for a, form, end, filed in filings if end <= filed <= as_of}
     same_day = defaultdict(list)
     for (acc, form, filed), end in reports.items():
@@ -86,8 +89,8 @@ def verify_sources(cik, rows, facts, filings, as_of, *, statement_index=None, ac
             require((row["reported_fy"], row["reported_fp"]) in declared_focus[tax, unit, tag, context])
         counts["inputs"] += 1
 
-    def verify_quarter(acc, close, target):
-        if (acc, target) in checked_quarters:
+    def verify_quarter(acc, close, target, *, sequence=False):
+        if (acc, target, sequence) in checked_quarters:
             return
         # Independent of the extraction calendar. Locate the physical
         # original 10-Q inside the five filings named in its evidence.
@@ -102,7 +105,80 @@ def verify_sources(cik, rows, facts, filings, as_of, *, statement_index=None, ac
         require(all(day in row["period_evidence"] for day in [before, after, *(d for d, _ in within)]))
         require(not any(before < d <= after and family.startswith("10-KT")
                         for (_, family, _), d in reports.items()))
-        checked_quarters.add((acc, target))
+        if sequence:
+            # Read original SEC dates again. Neither a second filing at a close
+            # nor an untagged amendment can be hidden by the fiscal mapping.
+            window = sorted((day, family, name, published)
+                            for (name, family, published), day in reports.items()
+                            if family.startswith("10-") and before <= day <= after)
+            require([x[1] for x in window] == ["10-K", "10-Q", "10-Q", "10-Q", "10-K"])
+            number = int(target[1])
+            require(window[number][2] == acc and
+                    all(84 <= (date.fromisoformat(y[0]) - date.fromisoformat(x[0])).days <= 119
+                        and x[3] < y[3] for x, y in zip(window, window[1:])))
+            require(all(f"{d} ({name})" in row["period_evidence"] for d, _, name, _ in window))
+            # Check both date ranges against the SEC sequence, even if the
+            # first account encountered in this 10-Q is a stock.
+            for label, prior in ((target, window[number - 1][0]), ({"Q2": "H1", "Q3": "9M"}.get(target, target), before)):
+                sequence_starts[acc, label] = (date.fromisoformat(prior) + timedelta(days=1)).isoformat()
+            balances = []
+            for d, family, name, published in (window[number], window[-1]):
+                focus = ((str(row["fiscal_year"]), "FY") if family == "10-K"
+                         else (row["reported_fy"], row["reported_fp"]))
+                for day in (before, d):
+                    key = name, family, published, None, day
+                    assets = inputs("Assets")[0].get(key, set())
+                    require(len(assets) == 1 and inputs("LiabilitiesAndStockholdersEquity")[0].get(key) == assets)
+                    for tag in ("Assets", "LiabilitiesAndStockholdersEquity"):
+                        require(focus in declared_focus[tax, unit, tag, key])
+                    if day == before:
+                        balances.append(assets)
+            require(balances[0] == balances[1] and next(iter(balances[0])) > 0)
+            counts["verified_quarter_sequences"] += 1
+        checked_quarters.add((acc, target, sequence))
+
+    def verify_repeated_year(acc, close, year, declared, evidence):
+        if (acc, year, declared, evidence) in checked_years:
+            return
+        # Re-read submission order and original balance sheets without
+        # consulting the corrected calendar or the selected account.
+        order = sorted((d, family, a, f) for (a, family, f), d in reports.items() if family.startswith("10-"))
+        i = next(n for n, item in enumerate(order) if item[2] == acc)
+        require(i >= 4 and i + 1 < len(order))
+        block = order[i-4:i+2]
+        require([x[1] for x in block] == ["10-K", "10-Q", "10-Q", "10-Q", "10-K", "10-Q"])
+        before, following = block[0][0], block[-1][0]
+        require((i == 4 or order[i-5][0] < before) and (i+2 == len(order) or following < order[i+2][0])
+                and (date.fromisoformat(close) - date.fromisoformat(before)).days in (364, 365, 366, 371)
+                and all(84 <= (date.fromisoformat(b[0]) - date.fromisoformat(a[0])).days <= 119 and a[3] < b[3]
+                        for a, b in zip(block, block[1:])))
+        require(all(f"{d} ({a})" in evidence for d, _, a, _ in block))
+        require(f"Declarado {declared} FY, asignado {year} FY." in evidence)
+        balances = {}
+        expected = [(str(year), p) for p in ("Q1", "Q2", "Q3")] + [(declared, "FY"), (str(year+1), "Q1")]
+        for (day, family, a, f), focus in zip(block[1:], expected, strict=True):
+            for end in (close if day == following else before, day):
+                key = a, family, f, None, end
+                asset = inputs("Assets")[0].get(key, set())
+                require(len(asset) == 1 and inputs("LiabilitiesAndStockholdersEquity")[0].get(key) == asset)
+                require(balances.setdefault(end, asset) == asset)
+                for tag in ("Assets", "LiabilitiesAndStockholdersEquity"):
+                    require(declared_focus[tax, unit, tag, key] == {focus})
+        require(all(next(iter(balances[d])) > 0 for d in (before, close)))
+        def amount(tag, position, base):
+            d, family, a, f = block[position]
+            start = (date.fromisoformat(block[base][0]) + timedelta(days=1)).isoformat()
+            values = inputs(tag)[0].get((a, family, f, start, d), set())
+            return next(iter(values)) if len(values) == 1 else None
+        def reconciles(tag):
+            q1, q2, q3, half, nine, full = (amount(tag, x, y) for x, y in
+                                            ((1, 0), (2, 1), (3, 2), (2, 0), (3, 0), (4, 0)))
+            return (None not in (q1, q2, q3, half, nine, full) and (q1 or q2)
+                    and (half or q3) and q1+q2 == half and half+q3 == nine)
+        require(any(reconciles(tag) for tag in FLOW_TAGS))
+        require(any(amount(tag, 5, 4) is not None for tag in FLOW_TAGS))
+        checked_years.add((acc, year, declared, evidence))
+        counts["verified_repeated_years"] += 1
 
     def validate_close(context, original):
         a, form, filed, _, close = context
@@ -314,6 +390,17 @@ def verify_sources(cik, rows, facts, filings, as_of, *, statement_index=None, ac
         validate_close(direct, row.get("submissions_end"))
         if form.endswith("/A"):
             verify_amendment(a, form, filed, end)
+        if (row.get("period_evidence") or "").startswith(f"{ANNUAL_PROOF} para {a}."):
+            require(form == "10-K" and period in ("FY", "Q4") and row["reported_fp"] == "FY")
+            verify_repeated_year(a, end, row["fiscal_year"], row["reported_fy"], row["period_evidence"])
+        elif (row.get("period_evidence") or "").startswith(f"{PROOF} para {a}."):
+            require(form == "10-Q" and period in ("Q1", "Q2", "Q3", "H1", "9M"))
+            verify_quarter(a, end, REPORT_PERIOD[period], sequence=True)
+            require(f"asignado {row['fiscal_year']} {REPORT_PERIOD[period]}." in row["period_evidence"])
+            if start:
+                require(start == sequence_starts[a, period])
+        elif form == "10-Q" and row["reported_fp"] == "FY":
+            require(period == "Q1")
         if (row["reported_fy"], row["reported_fp"]) != (str(row["fiscal_year"]), REPORT_PERIOD[period]):
             require(row["period_evidence"])
             if form.startswith("10-Q") and row["reported_fp"] not in ("FY", REPORT_PERIOD[period]):

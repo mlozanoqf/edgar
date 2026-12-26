@@ -15,7 +15,8 @@ from annual_data import ACCOUNTS, fiscal_reports
 from annual_sources import history
 
 
-TAGS = {tag for _, _, family in ACCOUNTS.values() for tag in family}
+BALANCE = {"Assets", "LiabilitiesAndStockholdersEquity"}
+TAGS = {tag for _, _, family in ACCOUNTS.values() for tag in family} | BALANCE
 
 
 def windows(facts, filings):
@@ -27,9 +28,14 @@ def windows(facts, filings):
             continue
         for row in data["units"].get("USD", ()):
             acc = row.get("accn")
-            if (acc not in filings or filings[acc] != (row.get("form"), row.get("end"), row.get("filed"))
+            if (acc not in filings or filings[acc][0] != row.get("form") or filings[acc][2] != row.get("filed")
                     or row.get("val") is None or row.get("scenario") or row.get("segment")
                     or not row.get("fy") or not row.get("fp")):
+                continue
+            if filings[acc][1] != row.get("end"):
+                # Keep only genuine prior balances, never use them in the answer key.
+                if tag in BALANCE and not row.get("start") and (row.get("end") or "") < filings[acc][1]:
+                    entries[acc].append((tag, row))
                 continue
             labels[acc].add((int(row["fy"]), row["fp"]))
             entries[acc].append((tag, row))
@@ -94,6 +100,18 @@ def challenge_annual_labels(y, expected, run, totals):
         raise AssertionError("Se decidió el año antes del cierre que lo confirma.")
     totals["salto_sin_evidencia_retenido"] += 1
 
+    # The last two 10-Ks share a year, with no subsequent 10-K in scope.
+    # Keep only the next opening 10-Q to independently confirm the last balance.
+    truncated = prior_to_next | {(y + 1, "Q1"): expected[y + 1, "Q1"]}
+    annual_pair = {(y, "FY"), missing}
+    result = run(shifted, truncated)
+    if annual_pair & result and not annual_pair <= result:
+        raise AssertionError("Se aceptó un solo ejercicio de un par ambiguo.")
+    totals["par_recuperado" if annual_pair <= result else "par_retenido"] += 1
+    if annual_pair & run(shifted, truncated, withhold=(y+1, "Q1")):
+        raise AssertionError("Se usó un trimestre de confirmación sin datos de duración.")
+    totals["par_sin_evidencia_retenido"] += 1
+
     # The next exercise is complete but the two previous 10-Ks now
     # share a label. Shift all three quarter labels one year ahead.
     duplicate = {(y - 2, "FY"): missing}
@@ -123,6 +141,15 @@ def exercise(code, facts, filings, cutoff):
         changes = {key: (y, f"Q{1 + other}")}
         restored = run(changes)
         totals["trimestre_recuperado" if key in restored else "trimestre_retenido"] += 1
+        # Hide the prior 10-K facts and label a second or third quarter as
+        # annual. There is no following filing to rescue a failed reconciliation.
+        disputed = y, f"Q{2 + (int(code) + y) % 2}"
+        annual_label = {disputed: (y, "FY")}
+        recovered = run(annual_label, untagged=(y - 1, "FY"))
+        totals["etiqueta_FY_recuperada" if disputed in recovered else "etiqueta_FY_retenida"] += 1
+        if disputed in run(annual_label, withhold=disputed, untagged=(y - 1, "FY")):
+            raise AssertionError(f"{code} {disputed} se recuperó sin los flujos requeridos")
+        totals["etiqueta_FY_sin_evidencia_retenida"] += 1
         # Keep the closing balance but deny the duration evidence needed to resolve a tie.
         if any(not r.get("start") for _, r in entries[original[key]]):
             if key in run(changes, withhold=key):
@@ -171,7 +198,8 @@ def main():
                 totals["emisores"] += 1
                 if issuer.get("sic"):
                     sics.add(issuer["sic"])
-    if not all(totals[k] for k in ("trimestre_recuperado", "sin_evidencia_retenido", "doble_recuperado")):
+    if not all(totals[k] for k in ("trimestre_recuperado", "sin_evidencia_retenido", "doble_recuperado",
+                                   "etiqueta_FY_recuperada")):
         raise ValueError("Muestra insuficiente para comprobar los tres escenarios.")
     print(totals, "SIC", len(sics))
 

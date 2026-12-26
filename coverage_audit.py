@@ -7,11 +7,10 @@ from decimal import Decimal
 import tempfile
 import zipfile
 
-import duckdb
 import pandas as pd
 
 from annual_data import ACCOUNTS, BASIC, CALCULATED, PERIODS, QUARTERS
-from annual_sources import current_snapshot, snapshot_ifrs, snapshot_pages
+from annual_sources import current_snapshot, snapshot_database, snapshot_ifrs, snapshot_pages
 from financial_query import (KEYS, apply_policy, csv_for, export_periods, ifrs_export, ifrs_panel,
                              reconciliations, status_label, suggested_accounts)
 from sector_data import BANK_DIFFERENCE, BANK_SUM, SECTOR_ACCOUNTS, verified_bank_sum
@@ -34,7 +33,7 @@ def search_index(folder):
 
 def coverage_index(folder):
     """One count per issuer and fiscal year, independent of ticker aliases."""
-    with duckdb.connect(config={"threads": 2, "memory_limit": "192MB"}) as db:
+    with snapshot_database() as db:
         db.read_parquet(str(folder / "annual.parquet")).create_view("domestic")
         db.read_parquet(str(folder / "ifrs.parquet")).create_view("international")
         return db.execute("""
@@ -130,7 +129,7 @@ def availability_notes(totals, quarterly, alternatives=None):
 
 def verify_downloads(folder, index, ciks, years):
     """Compare the search index with actual values, independent of its status predicates."""
-    with duckdb.connect(config={"threads": 2, "memory_limit": "1GB"}) as db:
+    with snapshot_database("1GB") as db:
         for table, name in (("us", "annual"), ("intl", "ifrs"), ("catalog", "issuers")):
             db.read_parquet(str(folder / f"{name}.parquet")).create_view(table)
         # A count alone cannot catch a duplicate account replacing a missing one.
@@ -277,7 +276,7 @@ def verify_search(index, actual, ciks, years):
 
 def lost_observations(folder, old_folder):
     """A newly reported quarter must not disguise the disappearance of an older one."""
-    with duckdb.connect(config={"threads": 2, "memory_limit": "1GB"}) as db:
+    with snapshot_database("1GB") as db:
         for label, root in (("new", folder), ("old", old_folder)):
             for name in ("annual", "ifrs", "issuers"):
                 db.read_parquet(str(root / f"{name}.parquet")).create_view(f"{label}_{name}")
@@ -311,7 +310,7 @@ def audit_unchanged_issuers(folder, info, old_folder, old_info):
               "cumulative_value", "ytd_value", "ytd_accession", "ytd_tag", "original_ytd_accession",
               "confirmation_accession", "confirmation_ytd_accession", "confirmation_tag", "quality_flag")
     mismatch = " OR ".join(f'a."{k}" IS DISTINCT FROM b."{k}"' for k in fields)
-    with duckdb.connect(config={"threads": 1, "memory_limit": "768MB"}) as db:
+    with snapshot_database("768MB", threads=1) as db:
         db.read_parquet(str(old_folder / "issuers.parquet")).create_view("before_catalog")
         db.read_parquet(str(folder / "issuers.parquet")).create_view("after_catalog")
         db.execute("""
@@ -350,7 +349,7 @@ def audit_liabilities(folder):
     import json
 
     reports = []
-    with duckdb.connect(config={"threads": 2, "memory_limit": "512MB"}) as db:
+    with snapshot_database("512MB") as db:
         for name, taxonomy, account, current_tag, long_tag in (
                 ("annual", "us-gaap", "liabilities", "LiabilitiesCurrent", "LiabilitiesNoncurrent"),
                 ("ifrs", "ifrs-full", "Liabilities", "CurrentLiabilities", "NoncurrentLiabilities")):
@@ -456,7 +455,7 @@ def audit_intervals(folder):
     release failure, even if its embedded operands happen to be self-consistent.
     """
     flows = [k for k, (_, kind, _) in ACCOUNTS.items() if kind == "duration"]
-    with duckdb.connect(config={"threads": 2, "memory_limit": "1GB"}) as db:
+    with snapshot_database("1GB") as db:
         db.read_parquet(str(folder / "annual.parquet")).create_view("us")
         # Reconstruct candidate pairs from the serialized rows. If the two
         # sources exist, an ordinary absence is an extraction error. An
@@ -546,7 +545,7 @@ def audit_intervals(folder):
 
 def review_queue(folder):
     """Keep a per-filing review list outside the UI and the code repository."""
-    with duckdb.connect(config={"threads": 2, "memory_limit": "1500MB"}) as db:
+    with snapshot_database("1500MB") as db:
         db.read_parquet(str(folder / "annual.parquet")).create_view("us")
         db.read_parquet(str(folder / "issuers.parquet")).create_view("cat")
         columns = {r[0] for r in db.execute("DESCRIBE us").fetchall()}
@@ -595,7 +594,7 @@ def audit_headlines(folder):
     """Test omissions against a second account path, not only populated cells."""
     # Offline only. Keep the join of reported totals and their alternative
     # concepts in memory. Interactive lookups retain their own smaller limit.
-    with duckdb.connect(config={"threads": 2, "memory_limit": "1500MB"}) as db:
+    with snapshot_database("1500MB") as db:
         db.read_parquet(str(folder / "annual.parquet")).create_view("us")
         # The published 'Revenues' concept can also be used in a note. An
         # override needs a matching primary statement AND a separate tagged row.
@@ -674,7 +673,7 @@ def audit_headlines(folder):
 
 def audit_sectors(folder):
     """Validate each computed bank subtotal and each additional standalone quarter."""
-    with duckdb.connect(config={"threads": 2, "memory_limit": "768MB"}) as db:
+    with snapshot_database("768MB") as db:
         db.read_parquet(str(folder / "annual.parquet")).create_view("us")
         columns = {r[0] for r in db.execute("DESCRIBE us").fetchall()}
         recast = "original_ytd_value IS NOT NULL" if "original_ytd_value" in columns else "false"
@@ -720,7 +719,7 @@ def audit_sectors(folder):
 
 def basic_coverage(folder):
     """Find systematic gaps even if another account made the issuer searchable."""
-    with duckdb.connect(config={"threads": 2, "memory_limit": "384MB"}) as db:
+    with snapshot_database("384MB") as db:
         db.read_parquet(str(folder / "annual.parquet")).create_view("us")
         return db.execute("""
             WITH per_issuer AS (
@@ -741,8 +740,14 @@ def check_csv(source, payload):
                      "end", "form", "filed", "accession", "filing_url", "source_check", "source_version"]
     if "source_sha256" in source:
         fields.append("source_sha256")
+    precision = "decimales_xbrl" in source
+    if precision:
+        fields.extend(["decimales_xbrl", "archivo_precision_sec"])
+    annotations = ["estado_dato", "revision"]
+    if precision:
+        annotations.extend(["precision_serie", "redondeo_compatible"])
     decoded = pd.read_csv(BytesIO(payload), encoding="utf-8-sig", dtype="string", keep_default_na=False,
-                          usecols=fields + ["estado_dato", "revision"])
+                          usecols=fields + annotations)
     if len(source) != len(decoded) or decoded.duplicated(KEYS).any():
         raise ValueError("El CSV contiene filas repetidas o incompletas.")
     expected = source[fields].astype("string").fillna("").set_index(KEYS)
@@ -755,12 +760,18 @@ def check_csv(source, payload):
     states.loc[decoded.value.eq("")] = "Faltante"
     if not states.equals(decoded.estado_dato):
         raise ValueError("El estado de una cifra del CSV contradice su valor, origen o revisión.")
+    if precision:
+        rounded = decoded.redondeo_compatible.eq("True")
+        if (not decoded.redondeo_compatible.isin(["True", "False"]).all()
+                or (rounded & (decoded.precision_serie.eq("") | decoded.value.eq(""))).any()
+                or (decoded.decimales_xbrl.eq("") != decoded.archivo_precision_sec.eq("")).any()):
+            raise ValueError("La conciliación por precisión no conserva la evidencia de la SEC.")
     return len(decoded)
 
 
 def audit_suggestions(folder, first, last):
     """Exercise the app's defaults against actual amounts, including zeros and partial series."""
-    with duckdb.connect(config={"threads": 2, "memory_limit": "512MB"}) as db:
+    with snapshot_database("512MB") as db:
         db.read_parquet(str(folder / "annual.parquet")).create_view("us")
         db.read_parquet(str(folder / "issuers.parquet")).create_view("firms")
         groups = db.execute("""
@@ -901,11 +912,24 @@ def summary(folder, info, previous=None):
     if info.get("verification_policy"):
         checks = info["verified"]
         year, industries, sampled, us, intl = audit_exports(folder, info, current, issuers)
-        start = max(info["first_year"], year - 5)
-        firms, sectors = audit_suggestions(folder, start, year)
-        lines.extend(["", f"### Selecciones iniciales con datos · {start}–{year}",
-                      f"Consultas anuales y trimestrales verificadas · {firms:,} por emisor y {sectors:,} por SIC",
-                      "", f"### Prueba de descarga del ejercicio {year}",
+        # Include businesses only active outside the six-year benchmark.
+        # Also test earlier years on their own so later concepts cannot hide omissions.
+        start = max(years[0], year - 5)
+        for first, last in dict.fromkeys(((years[0], years[-1]), (years[0], start - 1), (start, year))):
+            if first > last:
+                continue
+            firms, sectors = audit_suggestions(folder, first, last)
+            lines.extend(["", f"### Selecciones iniciales con datos · {first}–{last}",
+                          f"Consultas anuales y trimestrales verificadas · {firms:,} por emisor y {sectors:,} por SIC"])
+        if "unassigned_xbrl" in info:
+            pending = info["unassigned_xbrl"]
+            if not set(pending).issubset(set(ciks)):
+                raise ValueError("Los informes sin asignar no corresponden al catálogo.")
+            lines.extend(["", "### Asignación de periodos en todo el historial",
+                          f"Trimestres con importes verificados por secuencia · {checks.get('verified_quarter_sequences', 0):,}",
+                          f"Cierres XBRL de 10-K o 10-Q pendientes · {sum(map(len, pending.values())):,} "
+                          f"en {len(pending):,} emisores"])
+        lines.extend(["", f"### Prueba de descarga del ejercicio {year}",
                       f"Emisores seleccionados · {sampled:,} en {industries:,} códigos SIC identificados",
                       f"Filas del CSV verificadas contra la base · {us:,} US GAAP y {intl:,} IFRS"])
         lines.extend(["", "### Comprobación de las fuentes antes de publicar",
@@ -958,7 +982,9 @@ def summary(folder, info, previous=None):
                 raise ValueError(f"Se perdió la cobertura completa de {title}. Se conserva la carga anterior.")
         lost = list(lost_observations(folder, old_folder))
         if lost:
-            lines.extend(["", "| Norma | Cuenta | Emisores que perdieron datos | Importes perdidos |",
+            lines.extend(["", "Las casillas que quedan vacías incluyen cambios de asignación fiscal. "
+                          "El CSV de cambios históricos separa las reasignaciones de las retiradas en las cuentas básicas.",
+                          "", "| Norma | Cuenta | Emisores afectados | Casillas que quedan vacías |",
                           "|---|---|---:|---:|"])
             for standard, account, n, cells in lost:
                 lines.append(f"| {standard} | {account} | {n:,} | {cells:,} |")

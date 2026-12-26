@@ -11,6 +11,8 @@ from annual_data import (ACCOUNTS, BASIC, BALANCE_FIELDS, CALCULATED, CHECK_FIEL
                          missing_rows)
 from ifrs_data import IFRS_ACCOUNTS
 from sector_data import BANK_DIFFERENCE, COMPONENT_FIELDS
+from rounding import COMPATIBLE, PROOF as PRECISION_PROOF, classify
+from precision_index import ARCHIVE as PRECISION_ARCHIVE, DECIMALS
 
 SCALES = {"Millones": 1_000_000, "USD": 1, "Miles de USD": 1_000, "Millones de USD": 1_000_000}
 KEYS = ["cik", "fiscal_year", "period", "account"]
@@ -79,7 +81,8 @@ def apply_policy(frame, allow_calculated=True):
         frame.loc[mask, "status"] = "solo_reportados"
     if "first_sec_filing" in frame:
         first = pd.to_numeric(frame.first_sec_filing.astype("string").str[:4], errors="coerce")
-        missing_report = frame.status.isin(["sin_10k_identificado", "sin_10q_identificado", "sin_companyfacts", "sin_anual_ifrs"])
+        missing_report = frame.status.isin(["sin_10k_identificado", "sin_10q_identificado", "sin_companyfacts",
+                                            "sin_formulario_compatible", "sin_anual_ifrs"])
         frame.loc[missing_report & (frame.fiscal_year < first), "status"] = "antes_del_historial_sec"
     return frame
 
@@ -223,7 +226,13 @@ def csv_for(frame, header=True):
     export["etiquetas_buscadas"] = export.account.map({a: " | ".join(spec[2]) for a, spec in ACCOUNTS.items()})
     first = ["ticker", "cik", "company", "fiscal_year", "period", "cuenta", "value", "unit", "motivo"]
     first.extend(k for k in ("estado_dato", "revision") if k in export)
-    ordered = export[first + [c for c in export if c not in first]]
+    # Keep a stable schema when the notes have not arrived or the live
+    # query runs without an installed release. Missing precision is unknown.
+    evidence = [DECIMALS, PRECISION_ARCHIVE, PRECISION_PROOF, "redondeo_compatible"]
+    for field in evidence:
+        if field not in export:
+            export[field] = False if field == "redondeo_compatible" else None
+    ordered = export[first + [c for c in export if c not in first + evidence] + evidence]
     return ordered.to_csv(index=False, header=header).encode("utf-8-sig" if header else "utf-8")
 
 
@@ -368,9 +377,10 @@ def reconciliations(frame):
             else:
                 status = "Coincide"
             output.append((*key, " + ".join(parts), total, difference, status, derived, changed, pair, pair_difference))
-    return pd.DataFrame(output, columns=index + ["componentes", "referencia", "diferencia_usd",
-                                                "control", "t4_calculado", "cambio_etiqueta",
-                                                "acumulado_mas_trimestre", "diferencia_acumulado_usd"])
+    checks = pd.DataFrame(output, columns=index + ["componentes", "referencia", "diferencia_usd",
+                                                  "control", "t4_calculado", "cambio_etiqueta",
+                                                  "acumulado_mas_trimestre", "diferencia_acumulado_usd"])
+    return classify(frame, checks)
 
 
 RESIDUAL_SOURCES = {"Q2": ("H1", "Q1"), "Q3": ("9M", "H1"), "Q4": ("FY", "9M")}
@@ -452,7 +462,8 @@ def export_periods(frame, periods, checks):
     validate_residuals(frame)
     keys = ["cik", "fiscal_year", "account"]
     annual = checks.loc[checks.referencia.eq("FY"), keys + [
-        "control", "diferencia_usd", "t4_calculado", "cambio_etiqueta", "diferencia_acumulado_usd"]].rename(columns={
+        "control", "diferencia_usd", "t4_calculado", "cambio_etiqueta", "diferencia_acumulado_usd"]
+        + ([PRECISION_PROOF] if PRECISION_PROOF in checks else [])].rename(columns={
             "control": "control_anual", "diferencia_usd": "diferencia_anual_usd",
             "diferencia_acumulado_usd": "diferencia_nueve_meses_t4_usd",
             "cambio_etiqueta": "cambio_etiqueta_anual"})
@@ -550,6 +561,17 @@ def annotate(data):
     if "comparative_value" in data:
         mark(data.comparative_value.notna(), "Otro importe en un informe posterior")
     if "control_anual" in data:
+        # Count a resolved review only on the observations the exact
+        # reconciliation would have flagged. The whole year keeps its proof.
+        resolved = pd.Series(False, index=data.index)
+        if PRECISION_PROOF in data:
+            for reference, affected in (("anual", valid), ("semestre", data.period.isin(["FY", "Q1", "Q2"])),
+                                         ("nueve_meses", data.period.ne("Q4"))):
+                mask = data["control_"+reference].eq(COMPATIBLE) & affected
+                if mask.any():
+                    diff = data.loc[mask, "diferencia_"+reference+"_usd"]
+                    resolved.loc[mask] = [prior or (pd.notna(v) and Decimal(v) != 0)
+                                          for prior, v in zip(resolved.loc[mask], diff)]
         mark(data.control_anual.eq("Cambio de control"), "Cambio de control")
         mark(data.control_anual.eq("Diferencia"), "La suma trimestral difiere del anual")
         mark(data.control_semestre.eq("Diferencia") & data.period.isin(["FY", "Q1", "Q2"]),
@@ -561,8 +583,11 @@ def annotate(data):
             ("diferencia_nueve_meses_t4_usd", "Q4", "control_anual", "Nueve meses más T4 difiere del anual"),
         ):
             if column in data:
-                mark(data[column].notna() & data[column].ne("0") & data[control].ne("Diferencia")
-                     & data.period.isin(["FY", quarter]), note)
+                mismatch = data[column].notna() & data[column].ne("0") & data.period.isin(["FY", quarter])
+                resolved |= (mismatch & data[control].eq(COMPATIBLE)).fillna(False)
+                mark(mismatch & ~data[control].isin(["Diferencia", COMPATIBLE]), note)
+        if PRECISION_PROOF in data:
+            data["redondeo_compatible"] = resolved & valid & data[PRECISION_PROOF].notna()
         mark(data.cambio_etiqueta_anual.eq(True)
              | (data.cambio_etiqueta_semestre.eq(True) & data.period.isin(["FY", "Q1", "Q2"]))
              | (data.cambio_etiqueta_nueve_meses.eq(True) & data.period.ne("Q4")),

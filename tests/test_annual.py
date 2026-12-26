@@ -90,6 +90,35 @@ class AnnualTests(unittest.TestCase):
         self.assertEqual(len(rows), 2 * len(ACCOUNTS))
         self.assertEqual({r["status"] for r in rows}, {"error_consulta_red"})
 
+    def test_no_periodic_filing_uses_submission_history_before_requesting_facts(self):
+        calls = []
+        archive = "CIK0000320193-submissions-001.json"
+        recent = dict(accessionNumber=["a", "b"], form=["N-CSR", "10-K"], reportDate=["2024-06-30", "2025-12-31"],
+                      filingDate=["2024-08-01", "2026-03-01"])
+        older = dict(accessionNumber=["c"], form=["N-2"], reportDate=["2023-09-30"], filingDate=["2023-10-20"])
+
+        def load(url, contact):
+            calls.append(url.split("/")[-1])
+            if url.endswith(archive):
+                return older
+            if "companyfacts" in url:
+                response = requests.Response()
+                response.status_code = 404
+                raise requests.HTTPError(response=response)
+            return dict(cik=320193, filings=dict(recent=recent, files=[{"name": archive}]))
+
+        def query():
+            return live_rows("0000320193", [2023, 2024], ["assets", "revenue"], self.cutoff, "", load,
+                             ("Q1", "Q2"), include_ifrs=True)
+
+        rows = query()
+        self.assertEqual(calls, ["CIK0000320193.json", archive])
+        self.assertEqual(len(rows), 8)
+        self.assertTrue(all(r["status"] == "sin_formulario_compatible" and r["value"] is None for r in rows))
+        for form in ("10-K", "10-Q", "20-F", "40-F"):
+            older["form"] = [form]
+            self.assertEqual({r["status"] for r in query()}, {"sin_companyfacts"})
+
     def test_short_query_keeps_the_same_control_history_as_the_full_panel(self):
         page = "CIK0000320193-submissions-001.json"
         self.sub["filings"]["files"] = [{"name": page, "filingTo": "2010-06-01"}]

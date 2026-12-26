@@ -21,11 +21,12 @@ from sector_data import SECTOR_ACCOUNTS
 from ifrs_data import IFRS_FORMS, extract_ifrs, include_foreign_us_annual
 from annual_data import ACCOUNTS, BASIC, FORMS, CATALOG_VERSION, FIELDS, PERIODS, extract_statements, missing_rows
 from annual_sources import (add_issuer_history, current_snapshot, DEFAULT_ROOT, TICKERS, foreign_history,
-                            get_json, history, issuer_catalog, issuer_history, issuer_source_hash, valid_contact,
-                            wait_for_sec)
+                            get_json, has_statement_filing, history, issuer_catalog, issuer_history,
+                            issuer_source_hash, valid_contact, wait_for_sec)
 from source_checks import VERIFICATION_POLICY, verify_sources
 from period_evidence import FISCAL_POLICY
 from statement_evidence import INDEX_FILE, INDEX_POLICY, prepare_index, read_index
+from precision_index import FILE as PRECISION_FILE, prepare_precision
 from joint_history import JOINT_FILE, build_joint_history
 
 BULK = "https://www.sec.gov/Archives/edgar/daily-index/xbrl/companyfacts.zip"
@@ -91,7 +92,7 @@ def coverage_gap(rows, extra, filings, as_of):
             return None
     if rows[0]["status"] in {"sin_companyfacts", "sin_submissions", "cik_no_verificable", "cik_incompatible"}:
         return rows[0]["status"]
-    if not any(end <= filed <= as_of for _, _, end, filed in filings):
+    if not has_statement_filing(filings, as_of):
         return "sin_formulario_compatible"
     if any(r["status"] == "moneda_ifrs_incompatible" for r in extra):
         return "moneda_ifrs_incompatible"
@@ -135,8 +136,28 @@ def check_direct_gaps(rows, facts, counts=None):
     return sum(map(len, checks.values()))
 
 
+def unassigned_closes(rows, filings, first, last, as_of):
+    """Compare SEC Submissions to *assigned filings*, even when every amount is missing.
+
+    An original and amendments for the same close count once. Report dates
+    here are calendar dates. Unknown fiscal labels never create extra rows.
+    """
+    pending = {(form, end) for form, end, filed in filings
+               if filed <= as_of and f"{first}-01-01" <= end <= f"{last}-12-31"}
+    if pending:
+        for row in rows:
+            # A rejected filing retains its accession for diagnosis, but has
+            # no assigned year. Do not silently count it as resolved.
+            if (row["accession"] and row.get("reported_fy") and row["account"] == "assets"
+                    and row["period"] in ("Q1", "Q2", "Q3", "Q4")):
+                family = row["form"][:4]
+                pending.discard((family, row["end"]))
+                pending.discard((family, row.get("submissions_end")))
+    return sorted(pending)
+
+
 def build(root, facts_path, subs_path, ticker_path, first, last, as_of, *,
-          statement_index_path=None, presentation_archives=None, include_joint=False):
+          statement_index_path=None, presentation_archives=None, include_joint=False, precision=None):
     if first > last or last > int(as_of[:4]) + 1:
         raise ValueError("Intervalo fiscal incompatible")
     root.mkdir(parents=True, exist_ok=True)
@@ -151,6 +172,12 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of, *,
             statement_index = read_index(path)
             presentation = {"policy": INDEX_POLICY, "archives": presentation_archives or {},
                             "sha256": content_hash(path), "rows": pq.read_metadata(path).num_rows}
+        precision_metadata = None
+        if precision:
+            source, precision_metadata = precision
+            shutil.copyfile(source, stage / PRECISION_FILE)
+            if content_hash(stage / PRECISION_FILE) != precision_metadata["sha256"]:
+                raise ValueError("Cambió el índice de precisión de la SEC.")
         verified = Counter()
         cofilers = None
         tickers = json.loads(ticker_path.read_bytes())
@@ -158,6 +185,7 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of, *,
         years = range(first, last + 1)
         metadata = []
         issuer_hashes = {}
+        unassigned = {}
         ifrs_count = 0
         gaps_checked = 0
         gap_counts = Counter()
@@ -177,21 +205,25 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of, *,
                     sub = {}
                 metadata.append({"cik_str": cik, "sic": sub.get("sic"), "sicDescription": sub.get("sicDescription"),
                                  **issuer_history(sub, as_of)})
-                filings, extra = [], []
+                filings, extra, structured = [], [], set()
+                if sub:
+                    controls, accepted = [], {}
+                    filings = history(sub["filings"], first, lambda page: json.loads(subs_zip.read(page)),
+                                      FORMS | IFRS_FORMS, controls=controls, accepted_at=accepted,
+                                      structured=structured)
+                    metadata[-1]["foreign_forms"] = foreign_history(filings, as_of)
                 if not sub:
                     rows = missing_rows(cik, years, ACCOUNTS, as_of, "sin_submissions", PERIODS)
+                elif not has_statement_filing(filings, as_of):
+                    rows = missing_rows(cik, years, ACCOUNTS, as_of, "sin_formulario_compatible", PERIODS)
                 elif name not in facts_zip.NameToInfo:
                     rows = missing_rows(cik, years, ACCOUNTS, as_of, "sin_companyfacts", PERIODS)
                 else:
                     facts = json.loads(facts_zip.read(name), parse_float=str)
-                    controls, accepted = [], {}
-                    filings = history(sub["filings"], first, lambda page: json.loads(subs_zip.read(page)),
-                                      FORMS | IFRS_FORMS, controls=controls, accepted_at=accepted)
                     issuer_hashes[f"{cik:010}"] = issuer_source_hash(
                         facts, filings, controls, sub, statement_index, accepted, as_of)
-                    metadata[-1]["foreign_forms"] = foreign_history(filings, as_of)
                     rows = extract_statements(cik, facts, filings, years, ACCOUNTS, as_of,
-                                              statement_index=statement_index, accepted_at=accepted)
+                                              statement_index=statement_index, accepted_at=accepted, controls=controls)
                     if metadata[-1]["foreign_forms"]:
                         include_foreign_us_annual(cik, facts, filings, as_of, rows, statement_index,
                                                   accepted_at=accepted)
@@ -205,6 +237,9 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of, *,
                         ifrs_count += len(extra)
                     if facts.get("cik") and int(facts["cik"]) == cik:
                         gaps_checked += check_direct_gaps(rows, facts, gap_counts)
+                pending = unassigned_closes(rows, structured, first, last, as_of)
+                if pending:
+                    unassigned[f"{cik:010}"] = pending
                 metadata[-1]["coverage_gap"] = coverage_gap(rows, extra, filings, as_of)
                 statuses.update(row["status"] for row in rows)
                 if i % 1000 == 0:
@@ -226,6 +261,8 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of, *,
             "sector_policy": 1, "fiscal_policy": FISCAL_POLICY, "balance_policy": 2, "history_policy": 1,
             "verification_policy": VERIFICATION_POLICY, "verified": dict(verified), "presentation": presentation,
             "issuer_hash_policy": 1, "issuer_hash_count": len(issuer_hashes),
+            "unassigned_xbrl": unassigned,
+            "precision": precision_metadata,
             "cofilers": cofilers,
             "file_hashes": {name: content_hash(stage / name) for name in
                             ("annual.parquet", "ifrs.parquet", "issuers.parquet")},
@@ -257,7 +294,7 @@ def main():
     last = args.last_year or (args.as_of.year + 1)
     with tempfile.TemporaryDirectory() as tmp:
         folder = args.archives or Path(tmp)
-        path, archives = args.statement_index, None
+        path, archives, precision = args.statement_index, None, None
         if not args.archives:
             contact = os.getenv("SEC_USER_AGENT") or os.getenv("SEC_CONTACT_EMAIL")
             if not valid_contact(contact):
@@ -281,9 +318,14 @@ def main():
                 path = folder / INDEX_FILE
                 archives = prepare_index(path, args.as_of, lambda url, out: download_file(url, contact, out),
                                          previous=previous)
+                notes = folder / PRECISION_FILE
+                proof = prepare_precision(notes, args.as_of, contact, previous)
+                if proof:
+                    precision = notes, proof
         result = build(args.root, folder / "companyfacts.zip", folder / "submissions.zip",
                        folder / "tickers.json", args.first_year, last, args.as_of.isoformat(),
-                       statement_index_path=path, presentation_archives=archives, include_joint=True)
+                       statement_index_path=path, presentation_archives=archives, include_joint=True,
+                       precision=precision)
         print(json.dumps(result, indent=2))
 
 

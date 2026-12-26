@@ -64,6 +64,25 @@ def direct_app(ticker, year="2025", *, unavailable=False):
 
 
 class AppTests(unittest.TestCase):
+    def test_full_history_shortcut_respects_selection_and_keeps_empty_quarters(self):
+        with direct_app("TOL", "2021") as app:
+            app.sidebar.radio[1].set_value("Trimestral").run()
+            self.assertEqual(app.selectbox(key="first_fy").value, 2021)
+            self.assertEqual(len(app.dataframe[0].value), 4)
+            button = app.button(key="full_history")
+            self.assertEqual(button.label, "Ver historial 2020–2021")
+            button.click().run()
+            self.assertFalse(app.exception)
+            self.assertEqual(app.selectbox(key="first_fy").value, 2020)
+            self.assertEqual(app.selectbox(key="last_fy").value, 2021)
+            self.assertEqual(app.radio(key="frequency").value, "Trimestral")
+            self.assertFalse(any(b.key == "full_history" for b in app.button))
+            self.assertTrue(app.get("download_button"))
+            data = app.dataframe[0].value
+            self.assertEqual(len(data), 8)
+            self.assertEqual(data["Ingresos"].iloc[:3].tolist(), ["—"] * 3)
+            self.assertEqual(data["Ingresos"].iloc[4], "1,563.376")
+
     def test_live_foreign_404_retains_blank_rows_and_network_errors_block_download(self):
         from tests.test_ifrs import CIK, fixture
         import financial_query
@@ -163,6 +182,22 @@ class AppTests(unittest.TestCase):
                 self.assertIn("No se pudo verificar", app.error[0].value)
                 self.assertFalse(app.get("download_button"))
                 self.assertFalse(app.dataframe)
+
+    def test_live_reconciliation_uses_only_verified_precision_and_refreshes_on_change(self):
+        from precision_index import FILE, POLICY
+        with direct_app("WMT") as app, tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / FILE
+            path.write_bytes(b"unverified metadata")
+            proof = {"policy": POLICY, "sha256": "0"*64}
+            with patch.object(annual_sources, "current_snapshot", return_value=(path.parent, {"precision": proof})):
+                app.run()
+                self.assertFalse(app.exception)
+                self.assertTrue(app.get("download_button"))
+                proof["sha256"] = snapshot_release.digest(path)
+                app.run()
+                self.assertFalse(app.exception)
+                self.assertFalse(app.get("download_button"))
+                self.assertIn("Consultar la SEC", app.info[0].value)
 
     def test_toll_brothers_uses_all_four_standalone_quarters(self):
         with direct_app("TOL", "2021") as app:

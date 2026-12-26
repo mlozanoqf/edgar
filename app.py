@@ -22,6 +22,7 @@ from period_evidence import FISCAL_POLICY
 from snapshot_release import BASE as RELEASES, digest, file_stamp, refresh, validate
 from source_checks import VERIFICATION_POLICY
 from statement_evidence import INDEX_FILE, INDEX_POLICY, read_index
+from precision_index import FILE as PRECISION_FILE, POLICY as PRECISION_POLICY, attach_precision
 from financial_query import (
     KEYS, suggested_accounts, account_coverage, apply_policy, csv_for, ifrs_export, ifrs_panel, ifrs_table, live_coverage, period_label, reconciliations,
     export_periods, quality_summary, scale_warnings, status_label, table_for, validate_grid, zipped_csv,
@@ -176,22 +177,30 @@ def installed_evidence(root):
     """Direct API queries must work without a release or an auxiliary download."""
     try:
         cached = current_snapshot(root)
-        if cached and (cached[1].get("presentation") or {}).get("policy") == INDEX_POLICY:
-            path = cached[0] / INDEX_FILE
-            if digest(path) == cached[1]["presentation"]["sha256"]:
-                return path, cached[1]["presentation"]["sha256"]
     except (OSError, ValueError, KeyError):
-        pass
-    return None, None
+        cached = None
+
+    def verified(key, policy, name):
+        if cached:
+            metadata = cached[1].get(key) or {}
+            path = cached[0] / name
+            try:
+                if metadata.get("policy") == policy and digest(path) == metadata.get("sha256"):
+                    return path, metadata["sha256"]
+            except OSError:
+                pass
+        return None, None
+
+    return verified("presentation", INDEX_POLICY, INDEX_FILE), verified("precision", PRECISION_POLICY, PRECISION_FILE)
 
 
 def read_live(selected, years, contact, cutoff, root):
     # For a single company retain the published history to suggest years without a second query.
     # A cutoff limits filings, not the shape of the requested panel.
     query_years = tuple(range(2009, date.today().year + 2)) if len(selected) == 1 else years
-    evidence, evidence_hash = installed_evidence(root)
+    (evidence, evidence_hash), (precision, precision_hash) = installed_evidence(root)
     signature = (CATALOG_VERSION, VERIFICATION_POLICY, FISCAL_POLICY, INDEX_POLICY,
-                 evidence_hash, tuple(selected.cik), query_years, cutoff)
+                 evidence_hash, precision_hash, tuple(selected.cik), query_years, cutoff)
     if len(selected) > 20:
         st.caption(f"Esta consulta en vivo puede requerir {2 * len(selected):,} solicitudes o más.")
     if st.button("Consultar la SEC", type="primary"):
@@ -205,7 +214,7 @@ def read_live(selected, years, contact, cutoff, root):
             bar.progress(i / len(selected), text=f"{i} de {len(selected)} empresas")
         bar.empty()
         data = pa.Table.from_batches(batches).to_pandas(types_mapper=pd.ArrowDtype)
-        st.session_state["statements"] = signature, data
+        st.session_state["statements"] = signature, attach_precision(data, precision.parent if precision else None)
     result = st.session_state.get("statements")
     return result[1] if result and result[0] == signature else None
 
@@ -369,15 +378,19 @@ def show_results(frame, accounts, periods, years, full_export=None):
         st.caption("El balance compara T4 con el cierre del 10-K. En resultados se resta el total publicado de la suma de trimestres y se verifica también el acumulado anterior más el trimestre, en USD. Los informes 20-F y 40-F solo aportan cifras anuales.")
         if frame.status.eq("calculado_q4").any():
             st.caption("Cuando T4 se obtiene por resta, la coincidencia anual depende de ese cálculo.")
+        if "precision_serie" in checks and checks.precision_serie.notna().any():
+            st.caption("El redondeo declarado permite conciliar las cifras. Se conserva la diferencia exacta en USD.")
         checks["cuenta"] = checks.account.map({a: ACCOUNTS[a][0] for a in accounts})
-        st.dataframe(checks.drop(columns=["account", "cik"]), hide_index=True)
+        st.dataframe(checks.drop(columns=["account", "cik"]), hide_index=True,
+                     column_config={"precision_serie": "Precisión e informes SEC"})
         st.download_button("Controles de esta página" if full_export else "Descargar controles",
                            checks.to_csv(index=False).encode("utf-8-sig"),
                            f"{name}_controles.csv", mime="text/csv")
     elif mode == "Fuentes":
         st.caption("Valores en USD. Company Facts agrupa conceptos estándar a nivel del emisor y omite el identificador XML del contexto.")
         detail = show_evidence(data)
-        basis = [k for k in ("source_check", "statement_caption", "statement_tag", "statement_file",
+        basis = [k for k in ("source_check", "decimales_xbrl", "archivo_precision_sec", "precision_serie",
+                              "statement_caption", "statement_tag", "statement_file",
                               "statement_row", "reported_fy", "value_evidence", "reported_value", "reported_tag",
                               "submissions_end", "ytd_form", "comparative_value", "comparative_filed", "comparative_url",
                               "ytd_tag", "confirmation_tag", "confirmation_url", "confirmation_ytd_url",
@@ -390,6 +403,8 @@ def show_results(frame, accounts, periods, years, full_export=None):
                              "ytd_filing_url"]], hide_index=True,
                      column_config={"component_formula": "Fórmula", "component_inputs": "Cifras y controles",
                                     "revision": "Revisar", "value": "USD", "source_check": "Comprobación",
+                                    "decimales_xbrl": "Decimales XBRL", "archivo_precision_sec": "Archivo SEC",
+                                    "precision_serie": "Precisión e informes SEC",
                                     "submissions_end": "Cierre en el índice SEC",
                                     "reported_fy": "Ejercicio en Company Facts", "reported_tag": "Etiqueta original",
                                     "value_evidence": "Criterio del cálculo", "reported_value": "T4 original",
@@ -430,10 +445,23 @@ def show_results(frame, accounts, periods, years, full_export=None):
                      column_config={"Revisar": st.column_config.TextColumn("Revisar", width="medium")})
 
 
-def select_fiscal_year(year, quarterly):
+def select_fiscal_year(year, quarterly, last=None):
     st.session_state["first_fy"] = year
-    st.session_state["last_fy"] = year
+    st.session_state["last_fy"] = last if last is not None else year
     st.session_state["frequency"] = "Trimestral" if quarterly else "Anual"
+
+
+def offer_history(index, ciks, years, quarterly):
+    """Expand on request to the union of observed years. Never trim the CSV to complete periods."""
+    selected = index[index.cik.isin(ciks)]
+    active = selected.loc[has_coverage(selected, quarterly), "fiscal_year"]
+    if active.empty:
+        return
+    first, last = int(active.min()), int(active.max())
+    if first < last and (first < years[0] or last > years[-1]):
+        st.sidebar.button(f"Ver historial {first}–{last}", type="tertiary", key="full_history",
+                          on_click=select_fiscal_year, args=(first, quarterly, last),
+                          help="Del primer al último ejercicio con cifras de la selección. Se conservan los faltantes.")
 
 
 def offer_fiscal_year(year, quarterly, rows):
@@ -669,7 +697,8 @@ def render_explorer():
     if use_live:
         if len(ciks) == 1:
             history = live
-            alternatives = other_periods(live_index(history), years, periods == QUARTERS)
+            index = live_index(history)
+            alternatives = other_periods(index, years, periods == QUARTERS)
             live = history[history.fiscal_year.isin(years)]
         is_ifrs = live.taxonomy.eq("ifrs-full").fillna(False)
         native = live[is_ifrs]
@@ -687,6 +716,10 @@ def render_explorer():
         if not foreign.empty:
             native = snapshot_ifrs(folder, foreign.cik, years)
     only_foreign = coverage.empty and len(foreign) == len(ciks)
+    # Multi-company direct API calls only hold the requested years. A joint
+    # registrant has a different CIK and a separate file from this index.
+    if (not use_live or len(ciks) == 1) and "joint_cik" not in selected:
+        offer_history(index, ciks, years, periods == QUARTERS)
     descriptor = f"{issuers_caption} · Ejercicios fiscales {span} · {basis} · {source} al {cutoff}"
     st.caption(descriptor if only_foreign else f"{descriptor} · US GAAP en USD")
     if len(ciks) == 1 and "joint_cik" not in selected and ciks[0] in alternatives:

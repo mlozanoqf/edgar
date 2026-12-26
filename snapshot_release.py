@@ -7,16 +7,18 @@ from pathlib import Path
 import tempfile
 import zipfile
 
-import duckdb
 import pyarrow.parquet as pq
 import requests
 
 from annual_data import (ORIGINAL_ACCOUNTS, PRE_SECTOR_FIELDS, PRE_CHECK_FIELDS, ACCOUNTS, BALANCE_FIELDS,
                          BALANCE_FIELDS_V1, BASE_FIELDS, CATALOG_VERSION, FIELDS, FIELDS_V1, PERIODS, filing_url)
-from annual_sources import current_snapshot
+from annual_sources import current_snapshot, snapshot_database
 from ifrs_data import IFRS_ACCOUNTS
 from statement_evidence import INDEX_FILE, INDEX_POLICY, SCHEMA
+from precision_index import FILE as PRECISION_FILE, POLICY as PRECISION_POLICY, SCHEMA as PRECISION_SCHEMA
+from sec_notes import MEMBERS, NAME as NOTES_NAME
 from source_checks import DERIVED, DIRECT, VERIFICATION_POLICY
+from quarter_evidence import PROOF
 from joint_history import JOINT_FILE
 from coverage_audit import SEARCH_FILE, coverage_index
 from financial_query import validate_revenue_confirmations
@@ -34,7 +36,8 @@ def digest(path):
 def file_stamp(folder, info):
     """Detect local changes during the remote refresh TTL, without rehashing on each click."""
     names = list(FILES)
-    for key, name in (("presentation", INDEX_FILE), ("search_sha256", SEARCH_FILE), ("cofilers", JOINT_FILE)):
+    for key, name in (("presentation", INDEX_FILE), ("search_sha256", SEARCH_FILE), ("cofilers", JOINT_FILE),
+                      ("precision", PRECISION_FILE)):
         if info.get(key):
             names.append(name)
     stats = [(folder / name).stat() for name in names]
@@ -53,7 +56,7 @@ def validate(folder, info):
     if info.get("history_policy"):
         columns_needed = PRE_CHECK_FIELDS if info.get("sector_policy") else PRE_SECTOR_FIELDS
     if info.get("verification_policy"):
-        if info["verification_policy"] not in (1, VERIFICATION_POLICY):
+        if info["verification_policy"] not in (1, 2, VERIFICATION_POLICY):
             raise ValueError("La versión no tiene controles contables compatibles.")
         if not info.get("file_hashes"):
             raise ValueError("Faltan las huellas de los archivos verificados.")
@@ -68,6 +71,20 @@ def validate(folder, info):
             if (evidence["policy"] != INDEX_POLICY or parquet.metadata.num_rows != evidence["rows"]
                     or parquet.schema_arrow != SCHEMA or digest(folder / INDEX_FILE) != evidence["sha256"]):
                 raise ValueError("Índice de estados financieros incompatible.")
+    if info.get("precision"):
+        precision = info["precision"]
+        sources = precision["archives"]
+        with pq.ParquetFile(folder / PRECISION_FILE) as parquet:
+            if (precision["policy"] != PRECISION_POLICY or parquet.schema_arrow != PRECISION_SCHEMA
+                    or not sources or parquet.metadata.num_rows != precision["rows"]
+                    or precision["rows"] != sum(item["rows"] for item in sources.values())
+                    or any(not NOTES_NAME.fullmatch(name) or item["rows"] < 0 or
+                           not all(re.fullmatch("[a-f0-9]{64}", item[m]) for m in MEMBERS)
+                           for name, item in sources.items())
+                    or digest(folder / PRECISION_FILE) != precision["sha256"]):
+                raise ValueError("Índice de precisión incompatible.")
+    elif (folder / PRECISION_FILE).exists():
+        raise ValueError("El índice de precisión no está en el manifiesto.")
     if info.get("search_sha256") and digest(folder / SEARCH_FILE) != info["search_sha256"]:
         raise ValueError("El índice de búsqueda no coincide con la versión verificada.")
     if info.get("cofilers"):
@@ -103,7 +120,7 @@ def audit_verified(folder, info):
     if not info.get("verification_policy"):
         return
     actual = [0] * 11
-    with duckdb.connect(config={"threads": 2, "memory_limit": "512MB"}) as db:
+    with snapshot_database("512MB") as db:
         if info["verification_policy"] >= 2:
             proof = db.execute("""
                 SELECT * FROM read_parquet(?)
@@ -166,7 +183,7 @@ def audit_verified(folder, info):
 
 def audit_statements(folder):
     """Check every issuer before publication, without adding work to app startup."""
-    with duckdb.connect(config={"threads": 2}) as db:
+    with snapshot_database(None) as db:
         db.read_parquet(str(folder / "annual.parquet")).create_view("statements")
         columns = {r[0] for r in db.execute("DESCRIBE statements").fetchall()}
         recast = "original_ytd_value IS NOT NULL" if "original_ytd_value" in columns else "false"
@@ -182,7 +199,8 @@ def audit_statements(folder):
                         (reported_fp <> CASE period WHEN 'H1' THEN 'Q2' WHEN '9M' THEN 'Q3' ELSE period END
                          AND period_evidence IS NULL)))
                 OR (form LIKE '10-Q%' AND reported_fp = 'FY' AND
-                    (period_evidence IS NULL OR (form = '10-Q' AND period <> 'Q1')
+                    (period_evidence IS NULL OR (form = '10-Q' AND period <> 'Q1'
+                       AND NOT starts_with(period_evidence, '{PROOF} para ' || accession || '.'))
                      OR period NOT IN ('Q1', 'Q2', 'Q3', 'H1', '9M')))
                 OR (status = 'calculado_q4' AND (
                     period <> 'Q4' OR annual_value IS NULL OR ytd_value IS NULL
@@ -201,7 +219,7 @@ def audit_statements(folder):
 
 
 def audit_ifrs(folder):
-    with duckdb.connect(config={"threads": 2}) as db:
+    with snapshot_database(None) as db:
         db.read_parquet(str(folder / "ifrs.parquet")).create_view("international")
         bad = db.execute("""
             SELECT count(*) FROM (
@@ -231,7 +249,7 @@ def audit_cofilers(folder, info):
     """Never let a related registrant become part of the active sector grid."""
     meta = info["cofilers"]
     listed = set(pq.read_table(folder / "issuers.parquet", columns=["cik"]).column(0).to_pylist())
-    with duckdb.connect(config={"threads": 1, "memory_limit": "192MB"}) as db:
+    with snapshot_database(threads=1) as db:
         db.read_parquet(str(folder / JOINT_FILE)).create_view("extra")
         groups = db.execute("""
             SELECT cik, count(*), count(DISTINCT (fiscal_year, account, period)),
@@ -292,6 +310,8 @@ def package(root, destination):
             archive.write(folder / JOINT_FILE, JOINT_FILE)
         if info.get("presentation"):
             archive.write(folder / INDEX_FILE, INDEX_FILE)
+        if info.get("precision"):
+            archive.write(folder / PRECISION_FILE, PRECISION_FILE)
         if (folder / "revision.csv").is_file():
             archive.write(folder / "revision.csv", "revision.csv", compress_type=zipfile.ZIP_DEFLATED)
     pointer = {"version": info["version"], "catalog_version": CATALOG_VERSION,
@@ -314,7 +334,7 @@ def install(root, bundle, pointer):
         with zipfile.ZipFile(bundle) as archive:
             for name in FILES:
                 archive.extract(name, incoming)
-            for name in (INDEX_FILE, SEARCH_FILE, JOINT_FILE):
+            for name in (INDEX_FILE, SEARCH_FILE, JOINT_FILE, PRECISION_FILE):
                 if name in archive.namelist():
                     archive.extract(name, incoming)
         folder, info = current_snapshot(stage)

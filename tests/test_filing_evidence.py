@@ -29,6 +29,11 @@ class FilingEvidenceTests(unittest.TestCase):
             return original_facts(b"<html>Report&nbsp;</html>", fetch, "123", accession)
 
         self.assertEqual(verify_document(read(), [row])["verified"], 1)
+        self.assertEqual(verify_document(read(), [row | {"decimales_xbrl": "-3"}])["verified_decimals"], 1)
+        with self.assertRaises(AssertionError):
+            verify_document(read(), [row, row | {"decimales_xbrl": "-6"}])
+        with self.assertRaises(AssertionError):
+            verify_document(instance.replace(b'decimals="-3"', b''), [row | {"decimales_xbrl": "INF"}])
         early = instance.replace(b"fasb.org/us-gaap/2015-01-31", b"xbrl.us/us-gaap/2009-01-31")
         self.assertEqual(verify_document(early, [row])["verified"], 1)
         alias = early.replace(b"iso4217:", b"fx:").replace(b"xmlns:iso4217=", b"xmlns:fx=")

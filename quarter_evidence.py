@@ -1,0 +1,297 @@
+"""Place disputed 10-Q filings using complete, dated SEC reporting intervals.
+
+A later filing can corroborate a period but never contributes an amount to it.
+Work on the issuer's whole filing history, before any account or year filter.
+"""
+from collections import defaultdict
+from datetime import date, timedelta
+from decimal import Decimal
+
+from period_evidence import amounts_at, matching_balances, one_year, possible_length, quarter_chain
+
+
+PROOF = "Secuencia fiscal verificada"
+ANNUAL_PROOF = "Ejercicio repetido verificado"
+QUARTERS = ("Q1", "Q2", "Q3")
+YTD = ("Q1", "H1", "9M")
+
+
+def next_day(day):
+    return (date.fromisoformat(day) + timedelta(days=1)).isoformat()
+
+
+def consecutive(a, b):
+    return (a.filed < b.filed and
+            possible_length("Q1", (date.fromisoformat(b.end) - date.fromisoformat(a.end)).days))
+
+
+def sequences(reports):
+    """Exactly five originals. An amendment, a transition or an extra close vetoes the interval."""
+    ordered = sorted(reports, key=lambda r: r.end)
+    for i in range(len(ordered) - 4):
+        group = ordered[i:i+5]
+        if [r.form for r in group] != ["10-K", "10-Q", "10-Q", "10-Q", "10-K"]:
+            continue
+        if ((i and ordered[i-1].end == group[0].end)
+                or (i+5 < len(ordered) and ordered[i+5].end == group[-1].end)
+                or not one_year(group[0], group[-1])):
+            continue
+        if all(consecutive(a, b) for a, b in zip(group, group[1:])):
+            yield group
+
+
+def confirmed_values(taxonomy, later, label, start, end, amounts):
+    """Recheck a comparative at the original dates, including currency and stated focus."""
+    confirmed = set()
+    for tag, expected in amounts.items():
+        values = set()
+        for item in taxonomy.get(tag, {}).get("units", {}).get("USD", ()):
+            if (item.get("accn") != later.accession or item.get("form") != later.form
+                    or item.get("filed") != later.filed or item.get("start") != start
+                    or item.get("end") != end or item.get("val") is None
+                    or item.get("segment") or item.get("scenario")):
+                continue
+            if (str(item.get("fy")), item.get("fp")) != (str(label[0]), label[1]):
+                return set()
+            values.add(Decimal(str(item["val"])))
+        if values and values != {expected}:
+            return set()
+        if expected and values:
+            confirmed.add(tag)
+    return confirmed
+
+
+def comparative_proof(year, pos, group, calendar, reports, focus, taxonomy, anchors, duration_tags):
+    """Require a matching standalone and cumulative disclosure in the next year's same 10-Q."""
+    quarter = QUARTERS[pos]
+    current = group[pos+1]
+    key = (year + 1, quarter)
+    later = calendar.get(key)
+    if (not later or later.form != "10-Q" or later.original_end
+            or focus[later.accession] != {key} or not one_year(current, later)
+            or later.filed <= group[-1].filed
+            or any(r is not later and r.form.startswith("10-Q") and r.end == later.end for r in reports)
+            or any(group[-1].end < r.end <= later.end and r.form.startswith(("10-K", "10-QT"))
+                   for r in reports)):
+        return None
+    # The confirmation is itself in the stated position after the annual close.
+    following = sorted((r for r in reports if group[-1].end < r.end <= later.end), key=lambda r: r.end)
+    if (len(following) != pos+1 or following[-1] is not later
+            or any(r.form != "10-Q" for r in following)
+            or not all(consecutive(a, b) for a, b in zip([group[-1], *following], following))):
+        return None
+    first = next_day(group[0].end)
+    single = next_day(group[pos].end)
+    common = set(duration_tags)
+    for start in sorted({first, single}):
+        originals = {k: v for k, v in amounts_at(current, start).items() if k in duration_tags}
+        common &= confirmed_values(taxonomy, later, key, start, current.end, originals)
+    matched = common & anchors & amounts_at(group[-1], first).keys()
+    if len(common) < 2 or not matched:
+        return None
+    primary = min(matched)
+    return (f"Comparativo del 10-Q {later.accession} ({later.filed}), {year+1} {quarter}. "
+            f"Trimestre desde {single} y acumulado desde {first} hasta {current.end} "
+            f"confirmados en USD por {primary} y {min(common - {primary})}.")
+
+
+def confirm_numbering(year, before, annual, calendar, reports, focus, taxonomy, anchors):
+    """A convention switch may skip a fiscal label, even with consecutive annual closes.
+
+    Require a following 10-K which repeats an original full-year amount and
+    continues the new numbering. Do not infer the next year from a date alone.
+    """
+    previous = calendar.get((year-2, "FY"))
+    key = year+1, "FY"
+    after = calendar.get(key)
+    if (previous is not before or (year-1, "FY") in calendar or not after
+            or after.form != "10-K" or after.filed <= annual.filed or not one_year(annual, after)
+            or focus[after.accession] != {key} or focus[before.accession] != {(year-2, "FY")}
+            or any(annual.end < r.end <= after.end and r is not after and
+                   r.form.startswith(("10-K", "10-QT")) for r in reports)):
+        return None
+    first = next_day(before.end)
+    originals = {t: v for t, v in amounts_at(annual, first).items() if t in anchors}
+    matches = confirmed_values(taxonomy, after, key, first, annual.end, originals)
+    if matches:
+        return (f"Cambio de numeración fiscal. El 10-K {after.accession} ({after.filed}) "
+                f"confirma {min(matches)} en USD del {first} al {annual.end}.")
+
+
+def paired_balances(report, prior, taxonomy, focus):
+    labels = focus[report.accession]
+    if len(labels) != 1:
+        return {}
+    y, p = next(iter(labels))
+    return matching_balances(taxonomy, report.accession, report.form, report.filed, "USD",
+                             "LiabilitiesAndStockholdersEquity", (prior.end, report.end), (str(y), p))
+
+
+def recover_annual_blocks(calendar, errors, rejected, reports, focus, taxonomy, anchors,
+                          control_dates, conflicting_closes):
+    """Only a complete chain of independently labelled quarters can separate repeated FYs.
+
+    The last 10-K must also be confirmed by the next 10-Q. A repeated
+    quarterly label, late amendment, transition or control change blocks
+    the entire chain. Never assign a year from the closing date alone.
+    """
+    repeated = defaultdict(list)
+    for r in reports:
+        if r.form != "10-K" or len(focus[r.accession]) != 1:
+            continue
+        key = next(iter(focus[r.accession]))
+        repeated[key].append(r)
+    collisions = [(k[0], items) for k, items in repeated.items()
+                  if len(items) > 1 and errors.get(k) == "ejercicio_ambiguo"]
+    if not collisions:
+        return
+    windows = {group[-1].accession: group for group in sequences(reports)}
+    used = {r.accession for r in (*calendar.values(), *rejected.values())}
+    plans = []
+    for first, items in collisions:
+        prior = calendar.get((first-1, "FY"))
+        if not prior or focus[prior.accession] != {(first-1, "FY")}:
+            continue
+        block = {}
+        for i, annual in enumerate(sorted(items, key=lambda r: r.end)):
+            y = first + i
+            key = y, "FY"
+            group = windows.get(annual.accession)
+            if (not group or prior is not group[0] or annual.accession in used
+                    or key in calendar or key in rejected or (i and key in errors)
+                    or abs(y - int(annual.end[:4])) > 1
+                    or any(r.original_end or r.transition_end for r in group)):
+                break
+            qs = group[1:-1]
+            if any(focus[r.accession] != {(y, p)} or calendar.get((y, p)) is not r
+                   for r, p in zip(qs, QUARTERS)):
+                break
+            following = sorted((r for r in reports if r.end > annual.end), key=lambda r: r.end)
+            next_key = y+1, "Q1"
+            after = calendar.get(next_key)
+            if (not following or after is not following[0] or after.form != "10-Q" or after.original_end
+                    or not consecutive(annual, after) or focus[after.accession] != {next_key}
+                    or (len(following) > 1 and following[1].end == after.end)
+                    or any(prior.end < d <= after.end for d in control_dates)):
+                break
+            chain = quarter_chain(prior, qs, annual, anchors)
+            basis = paired_balances(annual, prior, taxonomy, focus)
+            if (not chain or not basis or not all(basis.values())
+                    or any(paired_balances(r, prior, taxonomy, focus).get(prior.end) != basis[prior.end] for r in qs)
+                    or paired_balances(after, annual, taxonomy, focus).get(annual.end) != basis[annual.end]
+                    or not (amounts_at(after, next_day(annual.end)).keys() & anchors)):
+                break
+            note = (f"{ANNUAL_PROOF} para {annual.accession}. Declarado {first} FY, asignado {y} FY. "
+                    f"{chain} Tres 10-Q de {y} y saldo confirmado en {after.end} ({after.accession}), {y+1} Q1.")
+            block[key] = annual, note
+            prior = annual
+        else:
+            plans.append(block)
+    for plan in plans:
+        if any(k in calendar or any(k in other for other in plans if other is not plan) for k in plan):
+            continue
+        proposed = calendar | {k: r for k, (r, _) in plan.items()}
+        closes = [proposed[k].end for k in sorted(proposed) if k[1] == "FY"]
+        if conflicting_closes(proposed) or closes != sorted(set(closes)):
+            continue
+        for key, (annual, note) in plan.items():
+            annual.reported_fy, annual.reported_fp = next(iter(focus[annual.accession]))
+            annual.period_evidence = note
+            errors.pop(key, None)
+        calendar.update(proposed)
+
+
+def recover_quarters(calendar, errors, rejected, reports, focus, taxonomy, anchors, duration_tags,
+                     control_dates, conflicting_closes):
+    """Reconcile the physical sequence with labels after the normal calendar has been built.
+
+    Never let one candidate supply evidence for another, displace an unrelated
+    filing, or move a partial set of previously assigned quarters across years.
+    """
+    years = {r.accession: y for (y, p), r in calendar.items() if p == "FY" and r.form == "10-K"}
+    positions = {r.accession: k for k, r in calendar.items()}
+    blocked = {r.accession for r in rejected.values()}
+    plans = []
+    for group in sequences(reports):
+        before, *quarters, annual = group
+        year = years.get(annual.accession)
+        if (not year or annual.transition_end or focus[annual.accession] != {(year, "FY")}
+                or any(r.original_end for r in group)):
+            continue
+        targets = [(year, q) for q in QUARTERS]
+        original = [positions.get(r.accession) for r in quarters]
+        if original == targets:
+            continue
+        if (any(k in rejected or errors.get(k) not in (None, "ejercicio_ambiguo") for k in targets)
+                or any(r.accession in blocked for r in quarters)
+                or any(k in calendar and calendar[k].accession not in {r.accession for r in quarters}
+                       for k in targets)):
+            continue
+        previous = calendar.get((year-1, "FY"))
+        if previous and previous is not before:
+            continue
+        # The prior 10-K may predate structured filing. Check the two
+        # balanced dates in the current 10-K and again in each disputed 10-Q.
+        basis = paired_balances(annual, before, taxonomy, focus)
+        if not basis or not basis[before.end]:
+            continue
+        supported = [paired_balances(r, before, taxonomy, focus).get(before.end) == basis[before.end]
+                     for r in quarters]
+        if not any(supported):
+            continue
+        labels = [next(iter(focus[r.accession])) if len(focus[r.accession]) == 1 else None
+                  for r in quarters]
+        changed_year = any(k and k[0] != year for k in original)
+        switch = None
+        if changed_year:
+            switch = confirm_numbering(year, before, annual, calendar, reports, focus, taxonomy, anchors)
+            if not switch or any(k and k[0] not in (year-1, year) for k in original):
+                continue
+        chain = None
+        if (all(supported) and all(k and k[0] in ((year-1, year) if switch else (year,)) for k in labels)
+                and not any(before.end < d <= annual.end for d in control_dates)):
+            chain = quarter_chain(before, quarters, annual, anchors)
+        if changed_year and not chain:
+            continue
+        actions = {}
+        for pos, (r, key, old, label) in enumerate(zip(quarters, targets, original, labels)):
+            if key == old or not supported[pos] or not label:
+                continue
+            if not chain and (old or label[0] != year):
+                continue
+            proof = chain or comparative_proof(year, pos, group, calendar, reports, focus, taxonomy,
+                                               anchors, duration_tags)
+            if not proof:
+                continue
+            sequence = ", ".join(f"{v.end} ({v.accession})" for v in group)
+            note = (f"{PROOF} para {r.accession}. Declarado {label[0]} {label[1]}, asignado {year} {key[1]}. "
+                    f"Balances comparativos en USD. {sequence}. {proof}")
+            actions[key] = r, label, " ".join(filter(None, (note, switch)))
+        if not actions or any(old and old != k and k not in actions for k, old in zip(targets, original)):
+            continue
+        if any(old and old[0] != year and old[1] != k[1] for k, old in zip(targets, original)):
+            continue
+        plans.append((group, targets, original, actions))
+
+    for group, targets, original, actions in plans:
+        proposed = dict(calendar)
+        for key, old in zip(targets, original):
+            if old and old != key:
+                proposed.pop(old, None)
+        proposed.update({k: step[0] for k, step in actions.items()})
+        if conflicting_closes(proposed) or len({r.accession for r in proposed.values()}) != len(proposed):
+            continue
+        for pos, key in enumerate(targets):
+            if key not in actions:
+                continue
+            r, declared, note = actions[key]
+            r.reported_fy, r.reported_fp = declared
+            r.original_filed = r.filed
+            r.period_evidence = note
+            r.starts[QUARTERS[pos]] = next_day(group[pos].end), ""
+            r.starts[YTD[pos]] = next_day(group[0].end), ""
+            errors.pop(key, None)
+        calendar.clear()
+        calendar.update(proposed)
+    recover_annual_blocks(calendar, errors, rejected, reports, focus, taxonomy, anchors, control_dates,
+                          conflicting_closes)

@@ -12,6 +12,7 @@ from period_evidence import (allowed_lengths, amended_focus, comparative_boundar
                              index_represented_periods, latest_submission, missing_annual_context, one_year,
                              possible_length, reconcile_annual_labels)
 from statement_evidence import attach_headlines, attribution, PRESENTED_TOTALS
+from quarter_evidence import recover_quarters
 from balance_evidence import (CAPITALIZATION, CONSOLIDATED_PARTNERS, CURRENT, EQUITY,
                               SEPARATE_EQUITY, SOURCE_TAGS, TOTAL, capital_tag, stock_class_total, valid_layout)
 
@@ -101,7 +102,8 @@ QUARTERS = ("Q1", "Q2", "Q3", "Q4")
 CUMULATIVE = ("Q1", "H1", "9M", "FY")
 PERIODS = ("FY", *QUARTERS, "H1", "9M")
 REPORT_PERIOD = {"FY": "FY", "Q1": "Q1", "Q2": "Q2", "Q3": "Q3", "Q4": "FY", "H1": "Q2", "9M": "Q3"}
-FORMS = {"10-K", "10-K/A", "10-Q", "10-Q/A", "10-KT", "10-KT/A"}
+FORMS = {"10-K", "10-K/A", "10-Q", "10-Q/A", "10-KT", "10-KT/A", "10-QT", "10-QT/A"}
+FLOW_TAGS = frozenset(t for _, kind, tags in ACCOUNTS.values() if kind == "duration" for t in tags)
 BASE_FIELDS = ("cik", "fiscal_year", "period", "account", "value", "unit", "status", "start", "end",
           "form", "filed", "accession", "filing_url", "taxonomy", "tag", "context_ref",
           "as_of", "catalog_version", "reported_units", "annual_value", "ytd_value", "ytd_start",
@@ -410,7 +412,7 @@ def transition_boundaries(groups, transitions, errors, reports, taxonomy, anchor
                 item.period_evidence = " ".join(filter(None, [item.period_evidence, evidence]))
 
 
-def fiscal_reports(facts, filings, as_of, statement_index=None, *, accepted_at=None):
+def fiscal_reports(facts, filings, as_of, statement_index=None, *, accepted_at=None, controls=()):
     """Identify one filing per fiscal close, independently of the accounts requested."""
     reports = {a: Report(a, form, end, filed, defaultdict(list)) for a, form, end, filed in filings
                if form in FORMS and filed <= as_of and end <= filed}
@@ -438,7 +440,8 @@ def fiscal_reports(facts, filings, as_of, statement_index=None, *, accepted_at=N
 
     # A transition report is neither a calendar FY nor a duplicate 10-K.
     transitions = [r for r in reports.values() if r.form.startswith("10-KT")]
-    for r in transitions:
+    quarterly_transitions = [r for r in reports.values() if r.form.startswith("10-QT")]
+    for r in transitions + quarterly_transitions:
         del reports[r.accession]
     by_close = defaultdict(list)
     for report in reports.values():
@@ -543,6 +546,9 @@ def fiscal_reports(facts, filings, as_of, statement_index=None, *, accepted_at=N
     for key in conflicting_closes(calendar):
         errors[key] = "cronologia_incompatible"
         rejected[key] = calendar.pop(key)
+    recover_quarters(calendar, errors, rejected, [*reports.values(), *transitions, *quarterly_transitions],
+                     focus, facts["facts"].get("us-gaap", {}), anchors | {"GrossProfit"}, FLOW_TAGS,
+                     {end for end, filed, _ in controls if filed <= as_of}, conflicting_closes)
     corroborate_periods(calendar, errors, facts, ACCOUNTS, CALENDAR_FACTS, QUARTERS, period_start)
     # Earlier versions can veto a residual. They never supply a missing
     # fact to the selected filing. Check every submission at this close.
@@ -1272,13 +1278,14 @@ def check_quarter_scales(rows, facts, filings, calendar, as_of):
 
 
 def extract_statements(cik, facts, filings, years, accounts, as_of, periods=PERIODS, *,
-                       statement_index=None, accepted_at=None):
+                       statement_index=None, accepted_at=None, controls=()):
     if not facts.get("cik"):
         return missing_rows(cik, years, accounts, as_of, "cik_no_verificable", periods)
     if int(facts["cik"]) != int(cik):
         return missing_rows(cik, years, accounts, as_of, "cik_incompatible", periods)
     filings = tuple(filings)
-    calendar, errors, rejected = fiscal_reports(facts, filings, as_of, statement_index, accepted_at=accepted_at)
+    calendar, errors, rejected = fiscal_reports(facts, filings, as_of, statement_index,
+                                               accepted_at=accepted_at, controls=controls)
     rows = []
     for year in years:
         for period in periods:

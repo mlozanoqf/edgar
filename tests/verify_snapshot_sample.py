@@ -15,9 +15,11 @@ import xml.etree.ElementTree as ET
 from zipfile import ZipFile
 
 import duckdb
+import pandas as pd
 
 from annual_sources import SUBMISSIONS, current_snapshot, get_json, valid_contact
 from build_annual_snapshot import download_file
+from precision_index import DECIMALS, FILE as PRECISION_FILE, attach_precision
 from snapshot_release import digest, validate
 from verify_sec_filings import INSTANCE, annual_exhibit, parsed_xml, taxonomy_name, verify_document
 
@@ -46,8 +48,13 @@ def sample(folder, year):
             WHERE r.fiscal_year = ? AND r.value IS NOT NULL
         """, [year])
         keys = [d[0] for d in cursor.description]
-        for record in cursor.fetchall():
-            row = dict(zip(keys, record))
+        records = [dict(zip(keys, record)) for record in cursor.fetchall()]
+        if records and (folder / PRECISION_FILE).is_file():
+            precision = attach_precision(pd.DataFrame(records), folder)
+            for row, digits in zip(records, precision[DECIMALS], strict=True):
+                if pd.notna(digits):
+                    row[DECIMALS] = digits
+        for row in records:
             results[row["cik"], row["accession"]].append(row)
     for sic, cik, accession, form in selected:
         yield sic, cik, accession, form, results[cik, accession]
@@ -68,6 +75,8 @@ def primary_inputs(rows):
 
         if row["status"] in ("observado", "observado_ifrs"):
             add(row["tag"], row["value"])
+            if row.get(DECIMALS) is not None:
+                inputs[-1][DECIMALS] = row[DECIMALS]
         if row["status"] in ("calculado_q4", "calculado_acumulados"):
             add(row["tag"], row["cumulative_value"], row["ytd_start"])
             add(row.get("reported_tag"), row.get("reported_value"))
