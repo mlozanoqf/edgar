@@ -12,8 +12,8 @@ from period_evidence import (allowed_lengths, amended_focus, comparative_boundar
                              index_represented_periods, latest_submission, missing_annual_context, one_year,
                              possible_length, reconcile_annual_labels)
 from statement_evidence import attach_headlines, attribution, PRESENTED_TOTALS
-from filing_identity import filing_identities
-from quarter_evidence import recover_quarters, recover_supplements
+from filing_identity import annual_dates, filing_identities
+from quarter_evidence import recover_annual_dates, recover_quarters, recover_supplements
 from balance_evidence import (CAPITALIZATION, CONSOLIDATED_PARTNERS, CURRENT, EQUITY,
                               SEPARATE_EQUITY, SOURCE_TAGS, TOTAL, capital_tag, stock_class_total, valid_layout)
 
@@ -568,6 +568,28 @@ def fiscal_reports(facts, filings, as_of, statement_index=None, *, accepted_at=N
     if supplements:
         recover_supplements(calendar, errors, rejected, sequence, focus, taxonomy, anchors,
                             events, conflicting_closes, identities, supplements)
+    empty = {a: r for a, r in reports.items() if r.form == "10-K" and not focus[a] and not r.entries}
+    dates = annual_dates(facts, empty, statement_index)
+    if dates:
+        proposed = {}
+        for acc, (year, end) in dates.items():
+            report = empty[acc]
+            proposed[acc] = Report(acc, "10-K", end, report.filed, defaultdict(list), original_end=report.end,
+                                   reported_fy=year, reported_fp="FY")
+        for tag, concept in taxonomy.items():
+            accounts = TAG_ACCOUNTS.get(tag, ())
+            for unit, observations in concept.get("units", {}).items():
+                for fact in observations:
+                    report = proposed.get(fact.get("accn"))
+                    if (not report or fact.get("end") != report.end or fact.get("val") is None
+                            or fact.get("segment") or fact.get("scenario")):
+                        continue
+                    if statement_index and tag in SOURCE_TAGS and unit == "USD" and not fact.get("start"):
+                        report.face_values[tag].add(Decimal(str(fact["val"])))
+                    for account in accounts:
+                        report.entries[account].append((tag, unit, fact.get("start"), fact["val"]))
+        recover_annual_dates(calendar, errors, rejected, sequence, focus, taxonomy, anchors,
+                             events, conflicting_closes, proposed)
     corroborate_periods(calendar, errors, facts, ACCOUNTS, CALENDAR_FACTS, QUARTERS, period_start)
     # Earlier versions can veto a residual. They never supply a missing
     # fact to the selected filing. Check every submission at this close.

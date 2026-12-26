@@ -60,11 +60,17 @@ def windows(facts, filings):
     return sequences, entries
 
 
-def trial(expected, entries, filings, changes, cutoff, withhold=None, untagged=None, exhibit=None):
+def trial(expected, entries, filings, changes, cutoff, withhold=None, untagged=None, exhibit=None,
+          wrong_close=None):
     facts = {}
     reports = []
     for key, acc in expected.items():
-        if key == exhibit:
+        if key == wrong_close:
+            form, end, filed = filings[acc]
+            # A filing date in place of the period end is a real SEC failure mode.
+            shifted = filed if filed != end else (date.fromisoformat(end) - timedelta(days=1)).isoformat()
+            reports.append((acc, form, shifted, filed))
+        elif key == exhibit:
             form, end, filed = filings[acc]
             earlier = (date.fromisoformat(filed) - timedelta(days=1)).isoformat()
             reports.extend([("untagged-" + acc, form, end, earlier), (acc, form + "/A", end, filed)])
@@ -82,6 +88,8 @@ def trial(expected, entries, filings, changes, cutoff, withhold=None, untagged=N
     for key, report in result.items():
         if expected.get(key) != report.accession:
             raise AssertionError(f"{report.accession} en {key}, se esperaba {expected.get(key)}")
+        if report.end != filings[report.accession][1]:
+            raise AssertionError(f"Cierre alterado en {report.accession}, {key}")
     return set(result)
 
 
@@ -179,6 +187,13 @@ def exercise(code, facts, filings, cutoff):
             totals["sin_evidencia_retenido"] += 1
         if y + 1 in years and years[y + 1][y, "FY"] == original[y, "FY"]:
             both = original | years[y + 1]
+            following = y + 1, "Q1"
+            six = original | {following: both[following]}
+            restored = trial(six, entries, filings, {}, cutoff, wrong_close=annual)
+            totals["fecha_anual_recuperada" if annual in restored else "fecha_anual_retenida"] += 1
+            if annual in trial(six, entries, filings, {}, cutoff, withhold=following, wrong_close=annual):
+                raise AssertionError(f"{code} {annual} se aceptó sin apertura del siguiente ejercicio.")
+            totals["fecha_sin_apertura_retenida"] += 1
             altered = {(y, "FY"): (y - 1, "FY"), (y, "Q3"): (y, "Q2")}
             completed = run(altered, both) == both.keys()
             totals["doble_recuperado" if completed else "doble_retenido"] += 1

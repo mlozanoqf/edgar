@@ -15,6 +15,7 @@ from statement_evidence import rounded_end
 
 AMENDMENT = "Enmienda verificada"
 FOURTH = "Cierre anual verificado"
+ANNUAL_CLOSE = "Fecha anual corroborada"
 WINDOWS = {"FY": ("FY",), "Q1": ("Q1",), "Q2": ("Q2", "H1"), "Q3": ("Q3", "9M")}
 
 
@@ -24,6 +25,60 @@ class Identity(NamedTuple):
     focus: str
     original_date: str
     proof: str
+
+
+def annual_dates(facts, empty, index):
+    """Propose a date only for an otherwise empty original 10-K.
+
+    A candidate is just a starting point for a separate six-filing test.
+    No distance threshold or date substitution can authorize it alone.
+    """
+    if not empty:
+        return {}
+    assets = facts["facts"].get("us-gaap", {}).get("Assets", {}).get("units", {}).get("USD", ())
+    ends = defaultdict(set)
+    for item in assets:
+        acc = item.get("accn")
+        if (acc in empty and item.get("val") is not None and item.get("end")
+                and not (item.get("start") or item.get("segment") or item.get("scenario"))):
+            ends[acc].add(item["end"])
+    if not ends:
+        return {}
+    totals = defaultdict(set)
+    balances = facts["facts"]["us-gaap"].get("LiabilitiesAndStockholdersEquity", {})
+    for item in balances.get("units", {}).get("USD", ()):
+        acc = item.get("accn")
+        if (acc in ends and item.get("val") is not None and item.get("end")
+                and not (item.get("start") or item.get("segment") or item.get("scenario"))):
+            totals[acc].add(item["end"])
+    conflict = set()
+    labels = defaultdict(set)
+    for concepts in facts["facts"].values():
+        for concept in concepts.values():
+            for entries in concept.get("units", {}).values():
+                for item in entries:
+                    a = item.get("accn")
+                    if (a not in ends or item.get("val") is None or item.get("segment") or item.get("scenario")):
+                        continue
+                    if item.get("end") == empty[a].end:
+                        conflict.add(a)
+                    labels[a].add((item.get("form"), item.get("filed"), str(item.get("fy")), item.get("fp")))
+    result = {}
+    for a, dates in ends.items():
+        if (a in conflict or len(labels[a]) != 1 or len(dates) < 2
+                or not totals[a] or max(totals[a]) != max(dates)):
+            continue
+        form, filed, year, fp = next(iter(labels[a]))
+        end = max(dates)
+        if ((form, filed, fp) != ("10-K", empty[a].filed, "FY") or not year.isdigit()
+                or end > filed or abs(int(year) - int(end[:4])) > 1):
+            continue
+        expected = str(facts.get("cik", "")).zfill(10), a, form, filed, rounded_end(end), year, fp
+        if any((v.cik, v.accession, v.form, v.filed, v.period, v.fy, v.fp) != expected
+               for v in (index or {}).get(a, {}).values()):
+            continue
+        result[a] = int(year), end
+    return result
 
 
 def filing_identities(facts, submissions, accepted_at, anchors, index):

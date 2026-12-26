@@ -5,7 +5,7 @@ import unittest
 from annual_data import BASIC, PERIODS, extract_statements
 from annual_sources import history
 from build_annual_snapshot import unassigned_closes
-from filing_identity import AMENDMENT, FOURTH
+from filing_identity import AMENDMENT, ANNUAL_CLOSE, FOURTH
 from quarter_evidence import ANNUAL_PROOF, PROOF
 from source_checks import verify_sources
 
@@ -62,6 +62,70 @@ class QuarterSequenceTests(unittest.TestCase):
             self.annual["fp"] = "Q4"
         self.tags.clear()
         self.add_year()
+
+    def conflicting_annual_date(self):
+        self.q2["fp"] = "Q2"
+        self.tags.clear()
+        self.add_year()
+        self.filings[-1] = ("annual", "10-K", "2025-02-01", self.annual["filed"])
+        after = self.filing("next", "10-Q", "2025-03-31", "2025-05-02", 2025, "Q1")
+        for tag in ("Assets", "LiabilitiesAndStockholdersEquity"):
+            self.amount(self.before, tag, 100)
+            self.amount(after, tag, 104, end="2024-12-31")
+            self.amount(after, tag, 105)
+        self.amount(after, "Revenues", 11, "2025-01-01")
+
+    def test_annual_date_requires_five_independent_neighbors_and_keeps_both_closes(self):
+        self.conflicting_annual_date()
+        rows = self.read()
+        for period, start, value in (("FY", self.first, "40"), ("Q4", "2024-10-01", "10")):
+            row = self.pick(period)
+            self.assertEqual((row["submissions_end"], row["end"], row["start"], row["value"]),
+                             ("2025-02-01", "2024-12-31", start, value))
+            self.assertTrue(row["period_evidence"].startswith(ANNUAL_CLOSE))
+            self.assertIn("2025-03-31 (next)", row["period_evidence"])
+            self.assertEqual(self.pick(period, "assets")["value"], "104")
+        counts = verify_sources(1, rows, self.facts, self.filings, "2026-03-01")
+        self.assertEqual(counts["verified_annual_dates"], 1)
+        self.assertIsNone(self.pick("FY", cutoff="2025-05-01")["value"])
+        self.assertIsNone(self.pick("FY", controls=[("2025-02-10", "2025-02-15", "control")])["value"])
+        self.assertEqual(unassigned_closes(rows, [("10-K", "2025-02-01", "2025-02-14")],
+                                           2024, 2025, "2026-03-01"), [])
+        for field, altered in (("submissions_end", None), ("period_evidence", "sin prueba"),
+                               ("end", "2025-02-01"), ("reported_fp", "Q4")):
+            wrong = deepcopy(rows)
+            cell = next(r for r in wrong if r["period"] == "FY" and r["account"] == "revenue")
+            cell[field] = altered
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                verify_sources(1, wrong, self.facts, self.filings, "2026-03-01")
+
+    def test_disputed_annual_date_never_overrides_a_conflicting_filing_or_balance(self):
+        for issue in ("extra", "amendment", "original_context", "split", "dates", "balance", "ytd"):
+            with self.subTest(issue=issue):
+                self.setUp()
+                self.conflicting_annual_date()
+                rows = self.read()
+                if issue == "extra":
+                    self.filing("collision", "10-K", "2024-12-31", "2025-02-05", 2024, "FY")
+                elif issue == "amendment":
+                    self.filing("amendment", "10-K/A", "2025-02-01", "2025-02-21", 2024, "FY")
+                elif issue == "original_context":
+                    self.amount(self.annual, "OtherAssets", 7, end="2025-02-01")
+                elif issue == "split":
+                    self.amount(self.annual | {"fy": 2025}, "OtherAssets", 3)
+                elif issue == "dates":
+                    self.tags["Revenues"]["units"]["USD"][-1]["start"] = "2025-01-02"
+                elif issue == "balance":
+                    self.tags["Assets"]["units"]["USD"][-2]["val"] = 103
+                else:
+                    for tag in ("Revenues", "NetIncomeLoss"):
+                        for r in self.tags[tag]["units"]["USD"]:
+                            if r["accn"] == "three" and r["start"] == self.first:
+                                r["val"] += 1
+                self.assertIsNone(self.pick("FY", "assets")["value"])
+                if issue in ("amendment", "dates", "balance", "ytd"):
+                    with self.assertRaises(ValueError):
+                        verify_sources(1, rows, self.facts, self.filings, "2026-03-01")
 
     def test_annual_with_q4_label_has_independent_duration_and_stock(self):
         self.legacy()

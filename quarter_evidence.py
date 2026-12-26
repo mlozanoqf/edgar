@@ -7,7 +7,7 @@ from collections import defaultdict
 from datetime import date, timedelta
 from decimal import Decimal
 
-from filing_identity import FOURTH
+from filing_identity import ANNUAL_CLOSE, FOURTH
 from period_evidence import amounts_at, matching_balances, one_year, possible_length, quarter_chain
 
 
@@ -128,6 +128,75 @@ def paired_balances(report, prior, taxonomy, focus):
                              "LiabilitiesAndStockholdersEquity", (prior.end, report.end), (str(y), p))
 
 
+def annual_support(y, group, reports, calendar, focus, taxonomy, anchors, control_dates):
+    """Independently labelled three quarters and the next Q1 must support the 10-K."""
+    prior, annual = group[0], group[-1]
+    qs = group[1:-1]
+    if any(focus[r.accession] != {(y, p)} or calendar.get((y, p)) is not r
+           for r, p in zip(qs, QUARTERS)):
+        return None
+    following = sorted((r for r in reports if r.end > annual.end), key=lambda r: r.end)
+    next_key = y+1, "Q1"
+    after = calendar.get(next_key)
+    if (not following or after is not following[0] or after.form != "10-Q" or after.original_end
+            or not consecutive(annual, after) or focus[after.accession] != {next_key}
+            or (len(following) > 1 and following[1].end == after.end)
+            or any(prior.end < d <= after.end for d in control_dates)):
+        return None
+    chain = quarter_chain(prior, qs, annual, anchors)
+    basis = paired_balances(annual, prior, taxonomy, focus)
+    if (not chain or not basis or not all(basis.values())
+            or any(paired_balances(r, prior, taxonomy, focus).get(prior.end) != basis[prior.end] for r in qs)
+            or paired_balances(after, annual, taxonomy, focus).get(annual.end) != basis[annual.end]
+            or not (amounts_at(after, next_day(annual.end)).keys() & anchors)):
+        return None
+    return chain, after
+
+
+def recover_annual_dates(calendar, errors, rejected, reports, focus, taxonomy, anchors,
+                         control_dates, conflicting_closes, proposed):
+    """A discrepant annual close needs five other original filings with undisputed dates."""
+    pending = defaultdict(list)
+    for report in proposed.values():
+        pending[report.reported_fy, "FY"].append(report)
+    used = {r.accession for r in (*calendar.values(), *rejected.values())}
+    additions = {}
+    for key, candidates in pending.items():
+        if len(candidates) != 1 or key in calendar or key in errors or key in rejected:
+            continue
+        annual = candidates[0]
+        a = annual.accession
+        y = annual.reported_fy
+        if (a in used or any(r.accession != a and r.end in (annual.end, annual.original_end) for r in reports)):
+            continue
+        # Never let a second proposed correction validate the first.
+        trial = [annual if r.accession == a else r for r in reports]
+        group = next((g for g in sequences(trial) if g[-1] is annual), None)
+        if (not group or group[0] is not calendar.get((y-1, "FY"))
+                or focus[group[0].accession] != {(y-1, "FY")}
+                or any(r.original_end or r.transition_end for r in group[:-1])):
+            continue
+        support = annual_support(y, group, trial, calendar, focus | {a: {key}}, taxonomy, anchors, control_dates)
+        if not support:
+            continue
+        chain, after = support
+        annual.period_evidence = (
+            f"{ANNUAL_CLOSE} para {a}. Submissions {annual.original_end}. Cierre XBRL {annual.end}. "
+            f"Declarado {y} FY, asignado {y} FY. {chain} "
+            f"Saldo e inicio del siguiente ejercicio confirmados en {after.end} ({after.accession}), {y+1} Q1."
+        )
+        annual.starts["FY"] = next_day(group[0].end), ""
+        annual.starts["Q4"] = next_day(group[3].end), ""
+        additions[key] = annual
+    result = calendar | additions
+    closes = [result[k].end for k in sorted(result) if k[1] == "FY"]
+    if conflicting_closes(result) or closes != sorted(set(closes)):
+        return
+    for key, report in additions.items():
+        focus[report.accession] = {key}
+        calendar[key] = report
+
+
 def recover_annual_blocks(calendar, errors, rejected, reports, focus, taxonomy, anchors,
                           control_dates, conflicting_closes):
     """Only a complete chain of independently labelled quarters can separate repeated FYs.
@@ -163,25 +232,10 @@ def recover_annual_blocks(calendar, errors, rejected, reports, focus, taxonomy, 
                     or abs(y - int(annual.end[:4])) > 1
                     or any(r.original_end or r.transition_end for r in group)):
                 break
-            qs = group[1:-1]
-            if any(focus[r.accession] != {(y, p)} or calendar.get((y, p)) is not r
-                   for r, p in zip(qs, QUARTERS)):
+            support = annual_support(y, group, reports, calendar, focus, taxonomy, anchors, control_dates)
+            if not support:
                 break
-            following = sorted((r for r in reports if r.end > annual.end), key=lambda r: r.end)
-            next_key = y+1, "Q1"
-            after = calendar.get(next_key)
-            if (not following or after is not following[0] or after.form != "10-Q" or after.original_end
-                    or not consecutive(annual, after) or focus[after.accession] != {next_key}
-                    or (len(following) > 1 and following[1].end == after.end)
-                    or any(prior.end < d <= after.end for d in control_dates)):
-                break
-            chain = quarter_chain(prior, qs, annual, anchors)
-            basis = paired_balances(annual, prior, taxonomy, focus)
-            if (not chain or not basis or not all(basis.values())
-                    or any(paired_balances(r, prior, taxonomy, focus).get(prior.end) != basis[prior.end] for r in qs)
-                    or paired_balances(after, annual, taxonomy, focus).get(annual.end) != basis[annual.end]
-                    or not (amounts_at(after, next_day(annual.end)).keys() & anchors)):
-                break
+            chain, after = support
             note = (f"{ANNUAL_PROOF} para {annual.accession}. Declarado {first} FY, asignado {y} FY. "
                     f"{chain} Tres 10-Q de {y} y saldo confirmado en {after.end} ({after.accession}), {y+1} Q1.")
             block[key] = annual, note

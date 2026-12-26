@@ -11,7 +11,7 @@ import re
 
 from annual_data import (ACCOUNTS, CALCULATED, CALENDAR_FACTS, CONFIRMATION_FIELDS, FLOW_TAGS, FORMS, REPORT_PERIOD,
                          REVENUE_BASES, REVENUE_COMPARISONS, filing_url)
-from filing_identity import FOURTH, filing_identities
+from filing_identity import ANNUAL_CLOSE, FOURTH, filing_identities
 from ifrs_data import IFRS_ACCOUNTS
 from sector_data import (PRETAX, PRETAX_BEFORE_INVESTMENTS, PROVISION, LOAN_PROVISION,
                          AFTER_PROVISION, BANK_SUM)
@@ -144,12 +144,26 @@ def verify_sources(cik, rows, facts, filings, as_of, *, statement_index=None, ac
             counts["verified_quarter_sequences"] += 1
         checked_quarters.add((acc, target, sequence))
 
-    def verify_annual_block(acc, close, year, declared, evidence, fourth=False):
-        if (acc, year, declared, evidence) in checked_years:
+    def verify_annual_block(acc, close, year, declared, evidence, fourth=False, original=None):
+        identity = acc, year, declared, evidence, close, original
+        if identity in checked_years:
             return
         # Re-read submission order and original balance sheets without
         # consulting the corrected calendar or the selected account.
-        order = sorted((d, family, a, f) for (a, family, f), d in reports.items() if family.startswith("10-"))
+        if original:
+            require(not fourth and original != close and declared == str(year))
+            require(not any(a != acc and d in (original, close)
+                            for (a, family, _), d in reports.items() if family.startswith("10-")))
+            require(f"Submissions {original}. Cierre XBRL {close}." in evidence)
+            # Neither side of the balance sheet may attest to the original
+            # Submissions date. The immediate next 10-Q must repeat the
+            # proposed balance and its income statement must open the next day.
+            for tag in ("Assets", "LiabilitiesAndStockholdersEquity"):
+                dates = {d for (a, form, _, start, d) in inputs(tag)[0]
+                         if a == acc and form == "10-K" and start is None}
+                require(dates and max(dates) == close and original not in dates)
+        order = sorted((close if original and a == acc else d, family, a, f)
+                       for (a, family, f), d in reports.items() if family.startswith("10-"))
         i = next(n for n, item in enumerate(order) if item[2] == acc)
         stop = i + (1 if fourth else 2)
         require(i >= 4 and stop <= len(order))
@@ -188,19 +202,29 @@ def verify_sources(cik, rows, facts, filings, as_of, *, statement_index=None, ac
             return (None not in (q1, q2, q3, half, nine, full) and (q1 or q2)
                     and (half or q3) and q1+q2 == half and half+q3 == nine)
         require(any(reconciles(tag) for tag in FLOW_TAGS))
-        if fourth:
+        if fourth or original:
             sequence_starts[acc, "FY"] = (date.fromisoformat(before) + timedelta(days=1)).isoformat()
             sequence_starts[acc, "Q4"] = (date.fromisoformat(block[3][0]) + timedelta(days=1)).isoformat()
-        else:
+        if not fourth:
             require(any(amount(tag, 5, 4) is not None for tag in FLOW_TAGS))
-        checked_years.add((acc, year, declared, evidence))
-        counts["verified_annual_q4" if fourth else "verified_repeated_years"] += 1
+        checked_years.add(identity)
+        counter = "verified_annual_q4" if fourth else "verified_repeated_years"
+        counts["verified_annual_dates" if original else counter] += 1
 
     def validate_close(context, original):
         a, form, filed, _, close = context
         require(reports.get((a, form, filed)) == (original or close))
         if original:
-            require(form == "10-Q" and original != close and tax == "us-gaap")
+            require(original != close and tax == "us-gaap")
+            if form == "10-K":
+                require(context == direct and period in ("FY", "Q4") and row["reported_fp"] == "FY"
+                        and (row.get("period_evidence") or "").startswith(f"{ANNUAL_CLOSE} para {a}."))
+                verify_annual_block(a, close, row["fiscal_year"], row["reported_fy"],
+                                    row["period_evidence"], original=original)
+                if context[3]:
+                    require(context[3] == sequence_starts[a, period])
+            else:
+                require(form == "10-Q")
             key = a, form, filed, None, close
             assets = inputs("Assets")[0].get(key, set())
             require(len(assets) == 1 and inputs("LiabilitiesAndStockholdersEquity")[0].get(key) == assets)
