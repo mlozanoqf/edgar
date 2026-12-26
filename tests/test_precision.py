@@ -145,6 +145,31 @@ class IndexTests(unittest.TestCase):
             self.assertEqual(summary["archives"], reused["archives"])
             self.assertTrue(pq.read_table(root / "new.parquet").equals(table))
 
+    def test_reissued_file_replaces_the_old_proof_even_when_the_new_download_fails(self):
+        newer = "2024q3_notes_1.zip"
+        retained = "2024q2_notes.zip"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with ZipFile(BytesIO(make_archive())) as bundle:
+                original, meta = read_archive(bundle, ARCH)
+                keep, other = read_archive(bundle, retained)
+            prior = save_index(root / FILE, [original, keep], {ARCH: meta, retained: other})
+            previous = root, {"precision": prior, "as_of": "2024-12-10"}
+            listing = Response(f'href="{BASE}{retained}" href="{BASE}{newer}"')
+            target = root / "fresh.parquet"
+            with patch("precision_index.request", return_value=listing):
+                with patch("precision_index.tables", side_effect=ValueError("inválido")) as fetch:
+                    result = prepare_precision(target, date(2025, 1, 1), None, previous)
+                    fetch.assert_called_once_with(newer, None, root)
+                    self.assertEqual(result["archives"], {retained: other})
+                    self.assertTrue(pq.read_table(target).equals(keep))
+                with patch("precision_index.tables", return_value=ZipFile(BytesIO(make_archive()))):
+                    result = prepare_precision(target, date(2025, 1, 1), None, previous)
+                    self.assertEqual(set(result["archives"]), {newer, retained})
+                    self.assertCountEqual(pq.read_table(target).column(ARCHIVE).to_pylist(), [newer, retained])
+            with patch("precision_index.request", return_value=Response("unavailable")):
+                self.assertIsNone(prepare_precision(root / "older.parquet", date(2023, 1, 1), None, previous))
+
     def test_duration_requires_exact_encoding_including_retail_closes(self):
         self.assertEqual(context_dates("20240131", "4", "-0.054793835", "-3.0"),
                          ("2023-01-29", "2024-02-03"))

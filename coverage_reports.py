@@ -10,7 +10,8 @@ import pandas as pd
 from annual_data import ACCOUNTS, BASIC, PERIODS, QUARTERS
 from annual_sources import current_snapshot, snapshot_database, snapshot_pages
 from financial_query import apply_policy, export_periods, reconciliations, status_label, validate_grid
-from historical_coverage import LABELS, PER_ACCOUNT, STATES, historical_changes, historical_table, history_page
+from historical_coverage import (LABELS, PER_ACCOUNT, STATES, continuous_benchmark, historical_changes,
+                                 historical_table, history_page)
 from snapshot_release import BUNDLE, install
 
 
@@ -48,6 +49,7 @@ def basic_quality(folder, info, years, *, history=None):
             totals["esperados"] = len(BASIC) * cells
             totals["sin_alertas"] = totals.reportados + totals.calculados
             totals["disponibles"] = totals.sin_alertas + totals.revisar
+            totals["serie_continua_sin_alertas"] = continuous_benchmark(data, frequency, info, totals, cells)
             if (not (totals.disponibles + totals.faltantes).eq(totals.esperados).all()
                     or not totals.disponibles.eq(observed).all()
                     or not totals.sin_alertas.eq(per_account.sum(axis=1)).all()):
@@ -63,7 +65,7 @@ def basic_quality(folder, info, years, *, history=None):
         table[field] = table[field].astype("string").str.replace(r"^(?=\s*[=+@-])", "'", regex=True)
     columns = ["ticker", "cik", "company", "sic", "frecuencia", "desde", "hasta", "corte",
                "periodos_por_cuenta", "esperados", "disponibles", "sin_alertas",
-               *STATES.values(), "redondeo_compatible", *PER_ACCOUNT]
+               *STATES.values(), "redondeo_compatible", *PER_ACCOUNT, "serie_continua_sin_alertas"]
     return table[columns].sort_values(["ticker", "frecuencia"], ignore_index=True)
 
 

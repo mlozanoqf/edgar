@@ -25,13 +25,14 @@ def longest_span(rows, pending):
     start = left = right = None
     previous = None
     for row in rows:
-        if row.sin_alertas != len(BASIC) or not row.inicio or not row.cierre:
+        if (row.sin_alertas != len(BASIC) or not row.inicio or not row.cierre
+                or row.inicio > row.cierre or row.inicio < row.control <= row.cierre
+                or any(row.inicio <= day <= row.cierre for _, day in pending)):
             length = 0
             previous = None
             continue
         if (not previous or previous.control != row.control
-                or date.fromisoformat(previous.cierre) + timedelta(days=1) != date.fromisoformat(row.inicio)
-                or any(previous.cierre < d <= row.cierre for _, d in pending)):
+                or date.fromisoformat(previous.cierre) + timedelta(days=1) != date.fromisoformat(row.inicio)):
             length = 0
             start = row.etiqueta
         length += 1
@@ -106,6 +107,19 @@ def history_page(data, frequency, info):
                    **span, historial_continuo_sin_alertas=complete if "unassigned_xbrl" in info else None,
                    cierres_xbrl_sin_asignar=len(unmatched) if "unassigned_xbrl" in info else None,
                    informes_sin_asignar=" | ".join(f"{kind} {d}" for kind, d in unmatched))
+
+
+def continuous_benchmark(data, frequency, info, totals, cells):
+    """Check continuity only inside the fixed window. Preserve the per-cell counts."""
+    if "unassigned_xbrl" not in info:
+        return pd.Series(pd.NA, index=totals.index, dtype="boolean")
+    result = pd.Series(False, index=totals.index, dtype="boolean")
+    complete = totals.index[totals.sin_alertas.eq(totals.esperados)]
+    if len(complete):
+        for row in history_page(data.loc[data.cik.isin(complete)], frequency, info):
+            result.at[row["cik"]] = (row["historial"] == "Con informes"
+                                     and row["mayor_serie_sin_alertas"] == cells)
+    return result
 
 
 def historical_table(rows, quality, info):

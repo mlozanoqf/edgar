@@ -10,7 +10,7 @@ import pyarrow.parquet as pq
 from annual_data import BASIC, FIELDS, PERIODS, QUARTERS, missing_rows
 from build_annual_snapshot import SCHEMA
 from coverage_reports import basic_quality, reports
-from historical_coverage import historical_changes, historical_table, history_page
+from historical_coverage import continuous_benchmark, historical_changes, historical_table, history_page
 
 
 class CoverageReportTests(unittest.TestCase):
@@ -51,6 +51,20 @@ class CoverageReportTests(unittest.TestCase):
         self.assertFalse(next(history_page(part, "Trimestral", meta))["historial_continuo_sin_alertas"])
         self.assertTrue(next(history_page(part, "Trimestral", meta | {"unassigned_xbrl": {}}))
                         ["historial_continuo_sin_alertas"])
+        totals = pd.DataFrame([dict(esperados=140, sin_alertas=140)], index=[first])
+        # Pending dates before the benchmark do not invalidate that window.
+        self.assertTrue(continuous_benchmark(part, "Trimestral", meta, totals, 20).at[first])
+        self.assertTrue(continuous_benchmark(part, "Trimestral", {}, totals, 20).isna().all())
+        inside = meta | {"unassigned_xbrl": {first: [["10-K", "2014-01-31"]]}}
+        self.assertFalse(continuous_benchmark(part, "Trimestral", inside, totals, 20).at[first])
+        changed = next(history_page(part, "Trimestral", inside))
+        self.assertEqual((changed["mayor_serie_sin_alertas"], changed["serie_desde"]), (19, "2014 Q2"))
+        # A control change inside the very first period must also split the series.
+        crossed = part.assign(control_report_date="2014-02-04")
+        self.assertEqual(next(history_page(crossed, "Trimestral", meta))["mayor_serie_sin_alertas"], 19)
+        self.assertFalse(continuous_benchmark(crossed, "Trimestral", meta, totals, 20).at[first])
+        starting = part.assign(control_report_date="2014-01-01")
+        self.assertTrue(continuous_benchmark(starting, "Trimestral", meta, totals, 20).at[first])
         # Do not join semesters if the dates are discontinuous even with no missing fiscal label.
         data.loc[data.start.eq("2017-01-01"), "start"] = "2017-01-03"
         changed = next(history_page(data, "Trimestral", meta))

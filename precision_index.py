@@ -165,13 +165,25 @@ def prepare_precision(path, cutoff, contact, previous=None):
     """Reuse the validated immutable index. Unavailable evidence never clears an alert."""
     chunks, sources = [], {}
     old = previous[1].get("precision") if previous else None
-    if old and old["policy"] == POLICY:
-        chunks.append(pq.read_table(previous[0] / FILE))
-        sources.update(old["archives"])
     try:
         with request(LISTING, contact) as response:
             names = archives(response.text, cutoff)
-        for name in reversed(names):
+    except (requests.RequestException, ValueError) as exc:
+        print(f"Lista SEC no disponible ({type(exc).__name__}). Se conserva la precisión ya verificada.", flush=True)
+        names = None
+    if old and old["policy"] == POLICY:
+        # A reissued SEC file can change its name and even remove a fact.
+        # Discard obsolete evidence before trying to download its replacement.
+        prior = old["archives"]
+        if names is not None:
+            sources = {name: prior[name] for name in names if name in prior}
+        elif previous[1].get("as_of", "") <= cutoff.isoformat():
+            sources = dict(prior)
+        if sources:
+            filters = None if len(sources) == len(prior) else [(ARCHIVE, "in", list(sources))]
+            chunks.append(pq.read_table(previous[0] / FILE, filters=filters))
+    try:
+        for name in reversed(names or ()):
             if name in sources:
                 continue
             try:
