@@ -37,21 +37,22 @@ def joint_filings(active, older):
             yield other, shared
 
 
-def build_joint_history(stage, facts, submissions, ciks, years, as_of, index, schema):
-    """Use the very same raw archives, source checks, fiscal rules and cutoff."""
+def submission(submissions, code):
+    key = f"CIK{code}.json"
+    if key not in submissions.NameToInfo:
+        return {}
+    doc = json.loads(submissions.read(key))
+    if int(doc["cik"]) != int(code):
+        raise ValueError("El CIK del informe conjunto difiere del índice de la SEC.")
+    return doc
+
+
+def joint_candidates(facts, submissions, ciks, years, as_of):
+    """Find older registrants before checking the scope of their own earlier reports."""
     active = {str(code).zfill(10) for code in ciks}
 
-    def read(code):
-        key = f"CIK{code}.json"
-        if key not in submissions.NameToInfo:
-            return {}
-        doc = json.loads(submissions.read(key))
-        if int(doc["cik"]) != int(code):
-            raise ValueError("El CIK del informe conjunto difiere del índice de la SEC.")
-        return doc
-
     def reports(code):
-        sub = read(code)
+        sub = submission(submissions, code)
         if not sub:
             return []
         found = history(sub["filings"], min(years), lambda file: json.loads(submissions.read(file)), REGULAR)
@@ -62,6 +63,11 @@ def build_joint_history(stage, facts, submissions, ciks, years, as_of, index, sc
     others = sorted(n[3:13] for n in facts.NameToInfo if re.fullmatch(r"CIK\d{10}\.json", n)
                     and n[3:13] not in active and n in submissions.NameToInfo)
     candidates = ((code, reports(code)) for code in others)
+    yield from joint_filings(listed, candidates)
+
+
+def build_joint_history(stage, facts, submissions, ciks, years, as_of, index, schema, *, registry=None):
+    """Use the very same raw archives, source checks, fiscal rules and cutoff."""
     target = stage / JOINT_FILE
     target.parent.mkdir(exist_ok=True)
     links = defaultdict(list)
@@ -72,16 +78,16 @@ def build_joint_history(stage, facts, submissions, ciks, years, as_of, index, sc
         return json.loads(archive.read(url.rsplit("/", 1)[-1]), parse_float=str)
 
     with pq.ParquetWriter(target, schema, compression="zstd") as writer:
-        for code, matches in joint_filings(listed, candidates):
+        for code, matches in joint_candidates(facts, submissions, ciks, years, as_of):
             rows = live_rows(code, years, ACCOUNTS, as_of, None, load=load, periods=PERIODS,
-                             statement_index=index)
+                             statement_index=index, registrants=(registry or {}).get(code))
             if any(r["status"] in ("respuesta_sec_invalida", "cik_incompatible", "cik_no_verificable")
                    for r in rows):
                 raise ValueError(f"No se pudo validar el historial del declarante {code}.")
             values = [r for r in rows if r["value"] is not None]
             if not values:
                 continue
-            sub = read(code)
+            sub = submission(submissions, code)
             used = False
             for listed_code, (first, (acc, form, day, filed)) in sorted(matches.items()):
                 earlier = sorted({(r["fiscal_year"], r["period"]) for r in values

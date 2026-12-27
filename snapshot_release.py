@@ -10,8 +10,8 @@ import zipfile
 import pyarrow.parquet as pq
 import requests
 
-from annual_data import (ORIGINAL_ACCOUNTS, PRE_SECTOR_FIELDS, PRE_CHECK_FIELDS, ACCOUNTS, BALANCE_FIELDS,
-                         BALANCE_FIELDS_V1, BASE_FIELDS, CATALOG_VERSION, FIELDS, FIELDS_V1, PERIODS, filing_url)
+from annual_data import (ORIGINAL_ACCOUNTS, PRE_SECTOR_FIELDS, PRE_CHECK_FIELDS, ACCOUNTS, ACCOUNTS_V1, BALANCE_FIELDS,
+                         BALANCE_FIELDS_V1, BASE_FIELDS, CATALOG_VERSION, FIELDS, FIELDS_V1, FIELDS_V3, PERIODS, filing_url)
 from annual_sources import current_snapshot, snapshot_database
 from ifrs_data import IFRS_ACCOUNTS
 from statement_evidence import INDEX_FILE, INDEX_POLICY, SCHEMA
@@ -21,6 +21,7 @@ from source_checks import DERIVED, DIRECT, VERIFICATION_POLICY
 from quarter_evidence import PROOF
 from filing_identity import ANNUAL_CLOSE, FOURTH
 from joint_history import JOINT_FILE
+import registrant_index
 from coverage_audit import SEARCH_FILE, coverage_index
 from financial_query import validate_revenue_confirmations
 
@@ -38,7 +39,7 @@ def file_stamp(folder, info):
     """Detect local changes during the remote refresh TTL, without rehashing on each click."""
     names = list(FILES)
     for key, name in (("presentation", INDEX_FILE), ("search_sha256", SEARCH_FILE), ("cofilers", JOINT_FILE),
-                      ("precision", PRECISION_FILE)):
+                      ("precision", PRECISION_FILE), ("registrants", registrant_index.FILE)):
         if info.get(key):
             names.append(name)
     stats = [(folder / name).stat() for name in names]
@@ -46,7 +47,9 @@ def file_stamp(folder, info):
 
 
 def validate(folder, info):
-    accounts = ACCOUNTS if info.get("sector_policy") else ORIGINAL_ACCOUNTS
+    accounts = {0: ORIGINAL_ACCOUNTS, 1: ACCOUNTS_V1, 2: ACCOUNTS}.get(info.get("sector_policy", 0))
+    if not accounts:
+        raise ValueError("Versión del catálogo sectorial desconocida.")
     expected = info["issuers"] * (info["last_year"] - info["first_year"] + 1) * len(PERIODS) * len(accounts)
     if (not info["observed"] or expected != info["expected"] or
             sum(info["statuses"].values()) != expected or tuple(info["periods"]) != PERIODS):
@@ -57,7 +60,7 @@ def validate(folder, info):
     if info.get("history_policy"):
         columns_needed = PRE_CHECK_FIELDS if info.get("sector_policy") else PRE_SECTOR_FIELDS
     if info.get("verification_policy"):
-        if info["verification_policy"] not in (1, 2, VERIFICATION_POLICY):
+        if info["verification_policy"] not in (1, 2, 3, VERIFICATION_POLICY):
             raise ValueError("La versión no tiene controles contables compatibles.")
         if not info.get("file_hashes"):
             raise ValueError("Faltan las huellas de los archivos verificados.")
@@ -65,18 +68,30 @@ def validate(folder, info):
         if (verified["amounts"] != verified["direct"] + verified.get("calculated", 0)
                 or verified["inputs"] < verified["amounts"] or verified["direct"] < info["observed"]):
             raise ValueError("El conteo de importes cotejados con SEC está incompleto.")
-        columns_needed = FIELDS_V1 if info["verification_policy"] == 1 else FIELDS
+        columns_needed = {1: FIELDS_V1, 2: FIELDS_V3, 3: FIELDS_V3}.get(info["verification_policy"], FIELDS)
+    if info.get("registrants"):
+        entry = info["registrants"]
+        path = folder / registrant_index.FILE
+        with pq.ParquetFile(path) as file:
+            if (entry["policy"] != registrant_index.POLICY or file.schema_arrow != registrant_index.SCHEMA
+                    or file.metadata.num_rows != entry["rows"] or digest(path) != entry["sha256"]
+                    or entry["roles"] - entry["secondary"] != entry["rows"]
+                    or entry["participants"] != sorted(set(entry["participants"]))):
+                raise ValueError("El índice de declarantes conjuntos difiere del manifiesto.")
+    elif (folder / registrant_index.FILE).exists():
+        raise ValueError("Falta la información de declarantes conjuntos en el manifiesto.")
     if info.get("presentation"):
         evidence = info["presentation"]
         with pq.ParquetFile(folder / INDEX_FILE) as parquet:
-            if (evidence["policy"] != INDEX_POLICY or parquet.metadata.num_rows != evidence["rows"]
+            if (evidence["policy"] not in ((INDEX_POLICY,) if info.get("verification_policy", 0) >= 4
+                                            else (6, INDEX_POLICY)) or parquet.metadata.num_rows != evidence["rows"]
                     or parquet.schema_arrow != SCHEMA or digest(folder / INDEX_FILE) != evidence["sha256"]):
                 raise ValueError("Índice de estados financieros incompatible.")
     if info.get("precision"):
         precision = info["precision"]
         sources = precision["archives"]
         with pq.ParquetFile(folder / PRECISION_FILE) as parquet:
-            if (precision["policy"] != PRECISION_POLICY or parquet.schema_arrow != PRECISION_SCHEMA
+            if (precision["policy"] not in (1, PRECISION_POLICY) or parquet.schema_arrow != PRECISION_SCHEMA
                     or not sources or parquet.metadata.num_rows != precision["rows"]
                     or precision["rows"] != sum(item["rows"] for item in sources.values())
                     or any(not NOTES_NAME.fullmatch(name) or item["rows"] < 0 or
@@ -180,6 +195,11 @@ def audit_verified(folder, info):
             "withheld_scale")
     if actual != [info["verified"].get(key, 0) for key in keys]:
         raise ValueError("El archivo no conserva todos los importes cotejados.")
+    if info["verification_policy"] >= 4:
+        from recovery_audit import audit_recoveries
+        from registrant_audit import audit_registrants
+        audit_recoveries(folder, info)
+        audit_registrants(folder, info)
 
 
 def audit_statements(folder):
@@ -198,7 +218,9 @@ def audit_statements(folder):
                 OR (form LIKE '10-K%' AND submissions_end IS NOT NULL AND
                     (form <> '10-K' OR reported_fp IS DISTINCT FROM 'FY' OR period NOT IN ('FY','Q4')
                      OR submissions_end = "end" OR period_evidence IS NULL
-                     OR NOT starts_with(period_evidence, '{ANNUAL_CLOSE} para ' || accession || '.')))
+                     OR NOT (starts_with(period_evidence, '{ANNUAL_CLOSE} para ' || accession || '.')
+                             OR (contains(period_evidence, 'Cierre XBRL ' || "end" || ' en ' || accession || '.')
+                                 AND (value IS NULL OR entity_evidence IS NOT NULL)))))
                 OR (form LIKE '10-K%' AND reported_fp = 'Q4' AND
                     (form <> '10-K' OR period NOT IN ('FY', 'Q4') OR period_evidence IS NULL OR
                      NOT starts_with(period_evidence, '{FOURTH} para ' || accession || '.')))
@@ -320,6 +342,8 @@ def package(root, destination):
             archive.write(folder / INDEX_FILE, INDEX_FILE)
         if info.get("precision"):
             archive.write(folder / PRECISION_FILE, PRECISION_FILE)
+        if info.get("registrants"):
+            archive.write(folder / registrant_index.FILE, registrant_index.FILE)
         if (folder / "revision.csv").is_file():
             archive.write(folder / "revision.csv", "revision.csv", compress_type=zipfile.ZIP_DEFLATED)
     pointer = {"version": info["version"], "catalog_version": CATALOG_VERSION,
@@ -342,7 +366,7 @@ def install(root, bundle, pointer):
         with zipfile.ZipFile(bundle) as archive:
             for name in FILES:
                 archive.extract(name, incoming)
-            for name in (INDEX_FILE, SEARCH_FILE, JOINT_FILE, PRECISION_FILE):
+            for name in (INDEX_FILE, SEARCH_FILE, JOINT_FILE, PRECISION_FILE, registrant_index.FILE):
                 if name in archive.namelist():
                     archive.extract(name, incoming)
         folder, info = current_snapshot(stage)

@@ -14,7 +14,11 @@ import requests
 
 from ifrs_data import IFRS_FORMS, extract_ifrs, include_foreign_us_annual
 from annual_data import CATALOG_VERSION, CONFIRMATION_FIELDS, FORMS, extract_statements, missing_rows, statement_filings, filing_url
-from source_checks import verify_sources
+from source_checks import flag_num_conflicts, verify_sources
+from filing_recovery import recover_originals
+import registrant_scope
+import registrant_live
+import filing_consistency
 from sector_data import BANK_DIFFERENCE
 
 TICKERS = "https://www.sec.gov/files/company_tickers.json"
@@ -101,11 +105,19 @@ def issuer_history(sub, as_of):
     return {"first_sec_filing": first, "foreign_forms": ", ".join(sorted(foreign)) or None}
 
 
-def history(filing_data, first_year, load_page, forms=FORMS, *, controls=None, accepted_at=None, structured=None):
+def history(filing_data, first_year, load_page, forms=FORMS, *, controls=None, accepted_at=None, structured=None,
+            documents=None):
     # Use the same historical window for a one-year panel and a full series.
     # An old 8-K control change or 10-K year label can still affect a later row.
     history_start = min(first_year, 2009) - 2
     def collect(block):
+        if documents is not None and "isXBRL" in block and "primaryDocument" in block:
+            for key in zip(*(block[k] for k in ("accessionNumber", "form", "reportDate", "filingDate",
+                                                "isXBRL", "primaryDocument")), strict=True):
+                acc, form, end, filed, xml, name = key
+                if (form in registrant_live.FORMS and xml in (1, "1") and acc and end and filed
+                        and "2008-01-01" <= end <= filed and documents.setdefault(key[:4], name) != name):
+                    raise ValueError(f"Documento principal incompatible en {acc}.")
         if structured is not None and "isXBRL" in block:
             for form, end, filed, acc, xbrl in zip(*(block[k] for k in
                     ("form", "reportDate", "filingDate", "accessionNumber", "isXBRL")), strict=True):
@@ -178,10 +190,11 @@ def add_issuer_history(rows, sub, controls, as_of):
             continue
         if (row["status"] in ("calculado_q4", "calculado_acumulados") and row["control_report_date"]
                 and row["ytd_end"] < row["control_report_date"] <= end):
-            row.update(status="cambio_control_t4" if row["period"] == "Q4" else "cambio_control_trimestre", value=None, tag=None, unit=None)
+            row.update(status="cambio_control_t4" if row["period"] == "Q4" else "cambio_control_trimestre",
+                       value=None, tag=None, unit=None, sales_proof=None, prior_sales_proof=None)
 
 
-def issuer_source_hash(facts, filings, controls, sub, statement_index, accepted, as_of):
+def issuer_source_hash(facts, filings, controls, sub, statement_index, accepted, as_of, *, registrants=None):
     """Same inputs for the SEC API and monthly files, independent of other issuers.
 
     Company Facts identifies the source response. The effective filing list,
@@ -194,11 +207,14 @@ def issuer_source_hash(facts, filings, controls, sub, statement_index, accepted,
     times = {a: accepted[a] for a in accessions if a in accepted}
     events = sorted(r for r in controls if r[1] <= as_of)
     evidence = [facts, eligible, events, sub.get("name"), sub.get("formerNames", []), presentation, times]
+    if registrants:
+        evidence.append(registrants)
     return hashlib.sha256(json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def live_rows(cik, years, accounts, as_of, contact, load=get_json, periods=("FY",), *,
-              include_ifrs=False, statement_index=None):
+              include_ifrs=False, statement_index=None, registrants=None, certificate=None, check_report=None,
+              num_reviews=None, num_evidence=None):
     try:
         try:
             sub = load(f"{SUBMISSIONS}CIK{cik}.json", contact)
@@ -209,10 +225,14 @@ def live_rows(cik, years, accounts, as_of, contact, load=get_json, periods=("FY"
         if int(sub["cik"]) != int(cik):
             raise ValueError("CIK inconsistente en Submissions")
         metadata = issuer_history(sub, as_of)
-        metadata.update(sic=str(sub["sic"]) if sub.get("sic") else None, sicDescription=sub.get("sicDescription"))
-        controls, accepted = [], {}
+        # Match issuer_catalog's numeric SIC key ("0100" and "100" are one industry).
+        sic = str(sub.get("sic")).strip()
+        metadata.update(sic=str(int(sic)) if re.fullmatch(r"[0-9]{1,4}", sic) else None,
+                        sicDescription=sub.get("sicDescription"))
+        controls, accepted, documents = [], {}, {}
         filings = history(sub["filings"], min(years), lambda name: load(SUBMISSIONS + name, contact),
-                          FORMS | IFRS_FORMS if include_ifrs else FORMS, controls=controls, accepted_at=accepted)
+                          FORMS | IFRS_FORMS if include_ifrs else FORMS, controls=controls, accepted_at=accepted,
+                          documents=documents)
         if include_ifrs:
             metadata["foreign_forms"] = foreign_history(filings, as_of)
             # An entity with only fund notices or registration fees can have
@@ -224,16 +244,37 @@ def live_rows(cik, years, accounts, as_of, contact, load=get_json, periods=("FY"
             facts = load(f"{COMPANYFACTS}CIK{cik}.json", contact)
         except requests.HTTPError as exc:
             if exc.response.status_code == 404:
-                return [row | metadata for row in missing_rows(cik, years, accounts, as_of, "sin_companyfacts", periods)]
-            raise
+                facts = None
+            else:
+                raise
+        if check_report or load is get_json:
+            from instance_inventory import missing_financials
+            identified = facts if facts and facts.get("cik") else {}
+            missing = missing_financials(identified, {a: end for a, _, end, day in documents if day <= as_of})
+            registrants = registrant_live.complete(str(cik).zfill(10), documents, as_of, contact, registrants,
+                                                   certificate, check_report or registrant_live.check_report,
+                                                   missing=missing)
+        facts, roles = registrant_scope.resolve(cik, facts, filings, as_of, registrants)
+        filings = registrant_scope.eligible_filings(filings, roles, str(cik).zfill(10))
+        if facts is None:
+            return [row | metadata for row in missing_rows(cik, years, accounts, as_of, "sin_companyfacts", periods)]
+        statement_index = registrant_scope.index_for(statement_index, roles, str(cik).zfill(10), filings)
         rows = extract_statements(cik, facts, filings, years, accounts, as_of, periods,
                                   statement_index=statement_index, accepted_at=accepted, controls=controls)
         if include_ifrs and metadata["foreign_forms"]:
             include_foreign_us_annual(cik, facts, filings, as_of, rows, statement_index, accepted_at=accepted)
             rows.extend(extract_ifrs(cik, facts, filings, years, as_of, accepted_at=accepted))
         add_issuer_history(rows, sub, controls, as_of)
-        verify_sources(cik, rows, facts, filings, as_of, statement_index=statement_index, accepted_at=accepted)
-        digest = issuer_source_hash(facts, filings, controls, sub, statement_index, accepted, as_of)
+        recover_originals(cik, rows, facts, filings, as_of, statement_index,
+                          accepted_at=accepted, controls=controls)
+        verify_sources(cik, rows, facts, filings, as_of, statement_index=statement_index, accepted_at=accepted,
+                       controls=controls)
+        registrant_scope.annotate(str(cik).zfill(10), rows, roles)
+        code = str(cik).zfill(10)
+        if num_evidence or (num_reviews and code in num_reviews):
+            flag_num_conflicts(rows, num_reviews, confirmed=filing_consistency.accepted(code, num_evidence))
+        digest = issuer_source_hash(facts, filings, controls, sub, statement_index, accepted, as_of,
+                                    registrants=roles)
         for row in rows:
             row.update(metadata)
             row["source_sha256"] = digest
@@ -350,6 +391,7 @@ def snapshot_coverage(folder, ciks, years, periods, allow_calculated=True):
         bank = "bool_or(contains(quality_flag::VARCHAR, ?))" if has_checks else "FALSE"
         return db.execute(f"""
             SELECT account, count(*) AS available, count(DISTINCT cik) AS issuers,
+                   string_agg(DISTINCT cik, ',' ORDER BY cik) AS issuer_ids,
                    count(*) FILTER (WHERE status IN ('calculado_q4', 'calculado_balance', 'calculado_componentes', 'calculado_acumulados')) AS calculated,
                    CASE WHEN count(tag) = count(*) AND min(tag) = max(tag) THEN min(tag) END AS single_tag,
                    coalesce({bank}, false) AS bank_difference

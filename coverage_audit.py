@@ -1,4 +1,5 @@
 """Index availability for all issuers and check monthly coverage by filing family."""
+from collections import Counter
 from io import BytesIO
 from pathlib import Path
 import os
@@ -9,13 +10,14 @@ import zipfile
 
 import pandas as pd
 
-from annual_data import ACCOUNTS, BASIC, CALCULATED, PERIODS, QUARTERS
+from annual_data import ACCOUNTS, BASIC, CALCULATED, PERIODS, QUARTERS, RECOVERY_FIELDS
 from annual_sources import current_snapshot, snapshot_database, snapshot_ifrs, snapshot_pages
 from financial_query import (KEYS, apply_policy, csv_for, export_periods, ifrs_export, ifrs_panel,
                              reconciliations, status_label, suggested_accounts)
 from sector_data import BANK_DIFFERENCE, BANK_SUM, SECTOR_ACCOUNTS, verified_bank_sum
+from sector_profiles import industry, choose_series
 from statement_evidence import INDEX_FILE, BASE_URL
-from balance_evidence import CAPITAL_TAGS, valid_layout
+from balance_evidence import CAPITAL_TAGS, supported_layout
 
 SERIES = {
     "us_years": "US GAAP · anual",
@@ -136,7 +138,7 @@ def verify_downloads(folder, index, ciks, years):
         db.execute("""
             CREATE TEMP TABLE periods AS
             SELECT cik, fiscal_year, period, count(*) AS cells,
-                   bit_or(1::BIGINT << (list_position(?, account) - 1)) AS accounts,
+                   bit_count(bitstring_agg(list_position(?, account), 1, ?)) AS accounts,
                    count(value) AS amounts, min("end") AS closing, min("start") AS opening,
                    min(accession) AS accession, bool_or(form LIKE '10-%') AS domestic,
                    count(value) FILTER (account IN (SELECT unnest(?))) AS basics,
@@ -145,7 +147,7 @@ def verify_downloads(folder, index, ciks, years):
                      OR min("end") IS DISTINCT FROM max("end")
                      OR min("start") IS DISTINCT FROM max("start") AS mixed
             FROM us GROUP BY cik, fiscal_year, period
-        """, [list(ACCOUNTS), list(BASIC)])
+        """, [list(ACCOUNTS), len(ACCOUNTS), list(BASIC)])
         n, invalid, supplementary = db.execute("""
             SELECT count(*), count(*) FILTER (WHERE catalog.cik IS NULL OR mixed
                 OR fiscal_year IS NULL OR fiscal_year NOT BETWEEN ? AND ?
@@ -153,7 +155,7 @@ def verify_downloads(folder, index, ciks, years):
                 OR cells <> ? OR accounts IS DISTINCT FROM ?),
                 count(*) FILTER (WHERE amounts > 0 AND basics = 0 AND period NOT IN ('9M','H1'))
             FROM periods LEFT JOIN catalog USING(cik)
-        """, [years[0], years[-1], list(PERIODS), len(ACCOUNTS), (1 << len(ACCOUNTS)) - 1]).fetchone()
+        """, [years[0], years[-1], list(PERIODS), len(ACCOUNTS), len(ACCOUNTS)]).fetchone()
         if invalid or n != len(ciks) * len(years) * len(PERIODS):
             raise ValueError("Cuadrícula incompleta, duplicada o con informes incompatibles.")
         # One close per fiscal period. Q4 shares the 10-K and is checked separately below.
@@ -308,6 +310,311 @@ def lost_observations(folder, old_folder):
             """, [*db.execute("SELECT min(fiscal_year), max(fiscal_year) FROM new_annual").fetchone(), standard]).fetchall()
 
 
+def equivalent_headline(row, index):
+    """A confirmed fiscal close exposes a statement line previously unavailable.
+
+    For a switch between two standard tags, both series and all inputs
+    must carry exactly the same amounts, dates, units and filing IDs.
+    Compare both the annual and 9M statements for a Q4 subtraction.
+    """
+    from statement_evidence import HEADINGS, INTERVALS, attribution, quarter_id, rounded_end
+    from sales_concepts import SEPARATE_SERIES
+    if row["tag"] not in SEPARATE_SERIES or row["old_value"] != row["value"] or not row["entity_evidence"]:
+        return False
+    if row["status"] == "observado":
+        checks = [("", "", row["period"], row["value"])]
+    elif row["status"] == "calculado_q4" and row["period"] == "Q4":
+        checks = [("", "", "FY", row["cumulative_value"]), ("prior_", "ytd_", "9M", row["ytd_value"])]
+    else:
+        return False
+    witnessed = False
+    evidence = json.loads(row["entity_evidence"])
+    for prefix, src, window, value in checks:
+        acc, end, day = (row[src + k] for k in ("accession", "end", "filed"))
+        line = index.get(acc, {}).get(INTERVALS[window])
+        if (not line or line.accession != acc or line.cik != row["cik"] or line.filed != day
+                or line.form != ("10-Q" if src else row["form"]) or line.archive != quarter_id(day)
+                or line.period != rounded_end(end) or line.quarters != INTERVALS[window]
+                or line.tag != row["tag"] or line.amount is None or value is None
+                or Decimal(line.amount) != Decimal(value)
+                or " ".join(line.label.lower().split()).rstrip(" :;.") not in HEADINGS
+                or any(row[prefix + k] != text for k, text in attribution(line).items()
+                       if not prefix or k != "statement_caption")):
+            return False
+        if row[src + "submissions_end"]:
+            item = evidence.get(acc, {})
+            if (item.get("cik") != row["cik"] or item.get("verified_end") != end
+                    or item.get("submissions_end") != row[src + "submissions_end"] or item.get("member")):
+                return False
+            witnessed = True
+    return witnessed
+
+
+def proven_headline_change(row, index):
+    """Only a disputed direct total can switch to a different standard amount.
+
+    The migration query has already matched both amounts to their raw series.
+    Confirm the primary line with its exact period and either the embedded
+    XBRL cover or an independently verified closing sequence.
+    """
+    from statement_evidence import HEADINGS, INTERVALS, attribution, quarter_id, rounded_end
+    from sales_concepts import SEPARATE_SERIES
+    from sales_focus import supported
+    if (row["status"] != "observado" or row["tag"] not in SEPARATE_SERIES
+            or row["old_tag"] not in SEPARATE_SERIES or row["tag"] == row["old_tag"]
+            or Decimal(row["old_value"]) == Decimal(row["value"])
+            or "Varias bases de ingresos" not in (row["old_flag"] or "")):
+        return False
+    acc = row["accession"]
+    window = INTERVALS[row["period"]]
+    line = index.get(acc, {}).get(window)
+    if (not line or line.accession != acc or line.cik != row["cik"] or line.filed != row["filed"]
+            or line.form != row["form"] or line.archive != quarter_id(row["filed"])
+            or line.period != rounded_end(row["end"]) or line.quarters != window
+            or line.tag != row["tag"] or line.amount is None or Decimal(line.amount) != Decimal(row["value"])
+            or line.focus != (row["reported_fy"], row["reported_fp"])
+            or " ".join(line.label.lower().split()).rstrip(" :;.") not in HEADINGS
+            or any(row[k] != v for k, v in attribution(line).items())):
+        return False
+    if line.layout and '"filing_focus"' in line.layout:
+        proof = json.loads(line.layout)["filing_focus"]
+        return (supported(line, row["start"], row["end"]) and proof["rival"] == row["old_tag"]
+                and Decimal(proof["api_values"][row["old_tag"]]) == Decimal(row["old_value"]))
+    original = row["submissions_end"]
+    return bool(original and original != row["end"] and row["form"] == "10-Q"
+                and (row["period_evidence"] or "").startswith(
+                    f"Cierre de Submissions {original}. Cierre XBRL {row['end']} verificado por balance, 10-K ")
+                and f"de {acc} y " in row["period_evidence"])
+
+
+def retained_sales(db, folder, info, args, fields):
+    """A reclassified headline must have both the original series and a proven face.
+
+    Keep the exact old amount in its own raw series, including the operands
+    of a prior residual. Independently replay each new statement citation.
+    """
+    from recovery_audit import sales
+    from sales_concepts import SEPARATE_SERIES, SALES
+    from statement_evidence import read_index
+    if not (folder / INDEX_FILE).is_file():
+        return 0, 0
+    unchanged = (*fields, "value", "cumulative_value", "ytd_accession", "ytd_start", "ytd_end",
+                 "ytd_filed", "ytd_value", "original_ytd_accession", "original_ytd_value")
+    match = " AND ".join(f'a."{k}" IS NOT DISTINCT FROM e."{k}"' for k in unchanged)
+    same = " AND ".join(f'a."{k}" IS NOT DISTINCT FROM b."{k}"' for k in fields if k not in ("status", "tag"))
+    mapping = " OR ".join(f"(a.tag='{tag}' AND e.account='{key}')" for tag, key in SEPARATE_SERIES.items())
+    replacement = mapping.replace("a.tag=", "b.tag=").replace("e.account=", "n.account=")
+    new_match = match.replace('a."', 'b."').replace('e."', 'n."')
+    equivalent = " AND ".join(f'a."{k}" IS NOT DISTINCT FROM b."{k}"' for k in unchanged if k != "tag")
+    # Limit each input before joining. A correlated subquery on a 100-column
+    # period row can materialize the entire catalogue in DuckDB's spill file.
+    base = "SELECT * FROM read_parquet(?) WHERE value IS NOT NULL AND cik BETWEEN ? AND ?"
+    sql = base + " AND account='revenue'"
+    raw = base + f" AND account IN {tuple(SEPARATE_SERIES.values())}"
+    records = db.execute(f"""
+        SELECT b.*, a.value AS old_value, a.tag AS old_tag, a.quality_flag AS old_flag FROM ({sql}) a
+        JOIN ({sql}) b USING (cik, fiscal_year, period, account)
+        JOIN ({raw}) e ON e.cik=a.cik AND e.fiscal_year=a.fiscal_year AND e.period=a.period AND ({mapping})
+        LEFT JOIN ({raw}) n ON n.cik=b.cik AND n.fiscal_year=b.fiscal_year AND n.period=b.period
+              AND ({replacement}) AND {new_match}
+        WHERE a.account='revenue' AND a.unit='USD' AND a.taxonomy='us-gaap' AND {same} AND {match}
+          AND ((b.tag IN {tuple(SALES)} AND (b.sales_proof IS NOT NULL OR b.quarter_sale IS NOT NULL))
+               OR (a.tag<>b.tag AND b.tag IN {tuple(SEPARATE_SERIES)} AND b.statement_tag=b.tag
+                   AND (({equivalent} AND b.entity_evidence IS NOT NULL)
+                        OR (a.status='observado' AND b.status='observado' AND a.value<>b.value
+                            AND n.cik IS NOT NULL))))
+    """, [*args, *args[3:], *args[3:]]).to_arrow_table().to_pylist()
+    # The prior Q4 calculation may itself have been confirmed under two
+    # different labels. It has no single, separately downloadable tag.
+    # Require both individual operands unchanged in their own series and
+    # BOTH primary statements to corroborate the same new tag and amount.
+    if "ytd_tag" in {c[0] for c in db.execute("DESCRIBE SELECT * FROM read_parquet(?)", [args[0]]).fetchall()}:
+        prior = mapping.replace("a.tag=", "a.ytd_tag=").replace("e.account=", "p.account=")
+        keys = " AND ".join(f'a."{k}" IS NOT DISTINCT FROM b."{k}"' for k in unchanged if k != "tag")
+        records.extend(db.execute(f"""
+            SELECT b.*, a.value AS old_value FROM ({sql}) a
+            JOIN ({sql}) b USING (cik, fiscal_year, period, account)
+            JOIN ({raw}) e ON e.cik=a.cik AND e.fiscal_year=a.fiscal_year AND e.period='FY' AND ({mapping})
+            JOIN ({raw}) p ON p.cik=a.cik AND p.fiscal_year=a.fiscal_year AND p.period='9M' AND ({prior})
+            WHERE a.account='revenue' AND a.unit='USD' AND a.taxonomy='us-gaap'
+              AND a.status='calculado_q4' AND a.period='Q4' AND a.ytd_tag<>a.tag
+              AND a.confirmation_tag IN (a.tag,a.ytd_tag) AND a.original_ytd_value IS NULL
+              AND b.tag IN {tuple(SALES)} AND b.sales_proof IS NOT NULL AND b.prior_sales_proof IS NOT NULL
+              AND {keys}
+              AND (e.accession,e.filed,e.form,e.unit,e.taxonomy,e.status,e.tag,e."start",e."end",e.value)
+                = (a.accession,a.filed,'10-K','USD','us-gaap','observado',a.tag,a.ytd_start,a."end",a.cumulative_value)
+              AND (p.accession,p.filed,p.form,p.unit,p.taxonomy,p.status,p.tag,p."start",p."end",p.value)
+                = (a.ytd_accession,a.ytd_filed,'10-Q','USD','us-gaap','observado',a.ytd_tag,a.ytd_start,a.ytd_end,a.ytd_value)
+        """, [*args, *args[3:], *args[3:]]).to_arrow_table().to_pylist())
+    if not records:
+        return 0, 0
+    accessions = {r[key] for r in records for key in ("accession", "ytd_accession", "original_ytd_accession")
+                  if r.get(key)}
+    accessions.update(json.loads(r["quarter_sale"])["accession"] for r in records if r.get("quarter_sale"))
+    index = read_index(folder / INDEX_FILE, accessions=accessions)
+    hashes = (info.get("presentation") or {}).get("calculations", {})
+    for r in records:
+        if r["tag"] in SEPARATE_SERIES:
+            if not (equivalent_headline(r, index) or proven_headline_change(r, index)):
+                raise ValueError(f"Falta el mismo ingreso en el estado verificado de {r['accession']}.")
+            continue
+        if (not r.get("quarter_sale") and json.loads(r["sales_proof"]).get("no_other_total") is not True
+                or not sales(r, index, hashes, Counter())):
+            raise ValueError(f"Cambio de etiqueta sin evidencia de ventas en {r['accession']}.")
+    return len(records), sum(Decimal(r["value"]) != Decimal(r["old_value"]) for r in records)
+
+
+def retained_residuals(db, folder, args):
+    """Recheck changed Q4 amounts against the two filings and both raw series."""
+    from sales_concepts import SEPARATE_SERIES
+    from sales_focus import confirmed_residual
+    from statement_evidence import read_index
+    if not (folder / INDEX_FILE).is_file():
+        return 0, 0
+    old = db.execute(f"""
+        SELECT a.* FROM read_parquet(?) a
+        JOIN read_parquet(?) b USING(cik,fiscal_year,period,account)
+        WHERE a.cik BETWEEN ? AND ? AND a.account='revenue' AND a.period='Q4'
+          AND a.status='calculado_q4' AND a.tag IN {tuple(SEPARATE_SERIES)}
+          AND contains(a.quality_flag,'Varias bases de ingresos') AND a.value IS NOT NULL
+          AND a.accession=b.accession AND a.ytd_accession=b.ytd_accession
+          AND a.tag IS DISTINCT FROM b.tag
+          AND (b.status='ingreso_t4_no_verificado' OR
+               (b.status='calculado_q4' AND b.tag IN {tuple(SEPARATE_SERIES)}))
+    """, [args[0], *args[3:]]).to_arrow_table().to_pylist()
+    if not old:
+        return 0, 0
+    ids = {r[k] for r in old for k in ("accession", "ytd_accession")}
+    index = read_index(folder / INDEX_FILE, accessions=ids)
+    rows = db.execute("""
+        SELECT * FROM read_parquet(?) WHERE cik IN (SELECT unnest(?))
+          AND account IN (SELECT unnest(?)) AND period IN ('FY','9M','Q4')
+    """, [args[3], [r["cik"] for r in old], ["revenue", *SEPARATE_SERIES.values()]]).to_arrow_table().to_pylist()
+    panels = {}
+    for r in rows:
+        panels.setdefault(r["cik"], {})[r["fiscal_year"], r["period"], r["account"]] = r
+    changed = withheld = 0
+    for prior in old:
+        panel = panels[prior["cik"]]
+        current = panel[prior["fiscal_year"], "Q4", "revenue"]
+        if not confirmed_residual(prior, current, panel, index):
+            raise ValueError(f"Resta anual de ingresos sin respaldo en {prior['accession']}.")
+        changed += current["value"] is not None
+        withheld += current["value"] is None
+    return changed, withheld
+
+
+def audit_supplements(info, old_info):
+    """A failed API cross-check must not silently withdraw a previously verified filing.
+
+    Once the bulk ZIP includes the report it will leave the request queue.
+    Only an accession still needing reconciliation requires the prior proof.
+    """
+    current = info.get("feed_alignment") or {}
+    for cik, services in (old_info.get("feed_alignment") or {}).items():
+        for source, previous in services.items():
+            record = current.get(cik, {}).get(source, {})
+            pending = set(record.get("requested", ())) - set(record.get("confirmed", ()))
+            lost = set(previous.get("confirmed", ())) & pending
+            if lost:
+                raise ValueError(f"No se reconfirmó {min(lost)} en {source} para CIK {cik}. "
+                                 "Se conserva la carga anterior.")
+
+
+def audit_migration(folder, info, old_folder, old_info, *, counts=None):
+    """Same feeds and date, wider catalog. Newly verified cells may only add coverage.
+
+    Include half-year and nine-month inputs and the IFRS file. A matching
+    grand total is insufficient to detect a shift in fiscal year or source.
+    A change in fiscal numbering must preserve the original 10-Q and all
+    amounts, raw labels, dates and other identifiers. Recheck the evidence
+    for the move separately from gains and losses.
+    """
+    audit_supplements(info, old_info)
+    if (info.get("sector_policy") != 2 or old_info.get("sector_policy") != 1
+            or not info.get("sources_sha256") or any(info.get(k) != old_info.get(k) for k in (
+                "sources_sha256", "as_of", "first_year", "last_year", "fiscal_policy"))):
+        return 0
+    if (info.get("feed_alignment") or {}) != (old_info.get("feed_alignment") or {}):
+        raise ValueError("La migración requiere las mismas comprobaciones de Company Facts y Submissions.")
+    fields = ("unit", "form", "filed", "accession", "tag", "start", "end", "taxonomy", "status",
+              "reported_fy", "reported_fp")
+    changed = " OR ".join(f'a."{k}" IS DISTINCT FROM b."{k}"' for k in fields)
+    changed += " OR a.value IS DISTINCT FROM b.value"
+    checked = reassigned = reclassified = new_amounts = 0
+    from registrant_audit import amended_amounts, corrected_entities, validated_records
+    records = validated_records(folder, info) if info.get("registrants") else {}
+    replaced = withdrawn = 0
+    amended = restated = blocked = 0
+    redirected = withheld = 0
+    with snapshot_database("768MB", threads=1) as db:
+        codes = [r[0] for r in db.execute("SELECT cik FROM read_parquet(?) ORDER BY cik",
+                                         [str(old_folder / "issuers.parquet")]).fetchall()]
+        for file in ("annual.parquet", "ifrs.parquet"):
+            for pos in range(0, len(codes), 256):
+                batch = codes[pos:pos + 256]
+                query = "SELECT * FROM read_parquet(?) WHERE value IS NOT NULL AND cik BETWEEN ? AND ?"
+                args = [str(old_folder / file), batch[0], batch[-1], str(folder / file), batch[0], batch[-1]]
+                result = db.execute(f"""
+                    SELECT count(*), count(*) FILTER (WHERE {changed})
+                    FROM ({query}) a LEFT JOIN ({query}) b USING(cik, fiscal_year, period, account)
+                """, args).fetchone()
+                moved = 0
+                if result[1] and file == "annual.parquet":
+                    # Only a previously occupied cell that is now empty is
+                    # eligible. A different value in its place remains an error.
+                    moved = db.execute(f"""
+                        WITH old_rows AS ({query}), new_rows AS ({query})
+                        SELECT count(*) FROM old_rows a
+                        JOIN new_rows b ON a.cik=b.cik AND a.account=b.account AND a.period=b.period
+                          AND b.fiscal_year=a.fiscal_year+1
+                        WHERE a.form='10-Q' AND a.period IN ('Q1','Q2','Q3','H1','9M')
+                          AND a.reported_fy=CAST(a.fiscal_year AS VARCHAR)
+                          AND starts_with(b.period_evidence, 'Secuencia fiscal verificada para ' || a.accession || '.')
+                          AND contains(b.period_evidence, 'Cambio de numeración fiscal.')
+                          AND NOT ({changed})
+                          AND NOT EXISTS (SELECT 1 FROM new_rows c WHERE c.cik=a.cik AND c.account=a.account
+                              AND c.period=a.period AND c.fiscal_year=a.fiscal_year)
+                          AND NOT EXISTS (SELECT 1 FROM old_rows d WHERE d.cik=b.cik AND d.account=b.account
+                              AND d.period=b.period AND d.fiscal_year=b.fiscal_year)
+                    """, args).fetchone()[0]
+                repointed = 0
+                if result[1] > moved and file == "annual.parquet":
+                    repointed, differences = retained_sales(db, folder, info, args, fields)
+                    reclassified += repointed
+                    new_amounts += differences
+                scoped = 0
+                if result[1] > moved + repointed and records:
+                    corrected, removed = corrected_entities(db, records, args, changed)
+                    replaced += corrected
+                    withdrawn += removed
+                    scoped = corrected + removed
+                    if result[1] > moved + repointed + scoped:
+                        selected, revisions, invalidated = amended_amounts(db, records, args)
+                        amended += selected
+                        restated += revisions
+                        blocked += invalidated
+                        scoped += selected + invalidated
+                if result[1] > moved + repointed + scoped and file == "annual.parquet":
+                    changed_q4, missing_q4 = retained_residuals(db, folder, args)
+                    redirected += changed_q4
+                    withheld += missing_q4
+                    scoped += changed_q4 + missing_q4
+                if result[1] != moved + repointed + scoped:
+                    raise ValueError(f"Cambió un importe o su origen en {file} al ampliar el catálogo. "
+                                     f"Revisar los CIK entre {batch[0]} y {batch[-1]}.")
+                checked += result[0]
+                reassigned += moved
+    if counts is not None:
+        counts.update(same_position=(checked - reassigned - reclassified - replaced - withdrawn
+                                     - amended - blocked - redirected - withheld),
+                      fiscal_renumbering=reassigned, new_headlines=reclassified, different_headlines=new_amounts,
+                      redirected_q4=redirected, withheld_q4=withheld,
+                      corrected_entity=replaced, withdrawn_entity=withdrawn,
+                      amendments=amended, revised_amounts=restated, blocked_residuals=blocked)
+    return checked
+
+
 def audit_unchanged_issuers(folder, info, old_folder, old_info):
     """A new filing for another CIK must not mask a value or provenance change."""
     if not old_info.get("issuer_hash_policy"):
@@ -323,6 +630,10 @@ def audit_unchanged_issuers(folder, info, old_folder, old_info):
     fields = ("value", "unit", "form", "filed", "accession", "tag", "start", "end", "status",
               "cumulative_value", "ytd_value", "ytd_accession", "ytd_tag", "original_ytd_accession",
               "confirmation_accession", "confirmation_ytd_accession", "confirmation_tag", "quality_flag")
+    if info.get("verification_policy", 0) >= 4:
+        fields += RECOVERY_FIELDS
+    if info.get("registrants") and old_info.get("registrants"):
+        fields += ("entity_evidence",)
     mismatch = " OR ".join(f'a."{k}" IS DISTINCT FROM b."{k}"' for k in fields)
     with snapshot_database("768MB", threads=1) as db:
         db.read_parquet(str(old_folder / "issuers.parquet")).create_view("before_catalog")
@@ -343,8 +654,9 @@ def audit_unchanged_issuers(folder, info, old_folder, old_info):
                 limits = [batch[0], batch[-1], first, last]
                 query = """
                     SELECT * FROM read_parquet(?) SEMI JOIN stable USING (cik)
-                    WHERE value IS NOT NULL AND cik BETWEEN ? AND ? AND fiscal_year BETWEEN ? AND ?
+                    WHERE (value IS NOT NULL {include_later}) AND cik BETWEEN ? AND ? AND fiscal_year BETWEEN ? AND ?
                 """
+                query = query.format(include_later="OR posterior_value IS NOT NULL" if "posterior_value" in fields else "")
                 changed = db.execute(f"""
                     SELECT cik, fiscal_year, period, account FROM ({query}) a
                     FULL JOIN ({query}) b USING (cik, fiscal_year, period, account)
@@ -376,18 +688,19 @@ def audit_liabilities(folder):
             redeemable = "balance_check_redeemable" if "balance_check_redeemable" in columns else "NULL"
             evidence = ("balance_layout, balance_capitalization, balance_file, balance_report"
                         if "balance_layout" in columns else "NULL, NULL, NULL, NULL")
+            corroboration = "balance_corroboration" if "balance_corroboration" in columns else "NULL"
             rows = db.execute(f"""
                 SELECT cik, accession, account, period, value, unit, status, taxonomy, tag,
                        balance_inputs, balance_formula, current_value, noncurrent_value, balance_check_assets,
                        balance_check_equity, balance_check_tag, balance_control, "start", "end", filed, as_of,
-                       {redeemable}, {evidence}
+                       {redeemable}, {evidence}, {corroboration}
                 FROM balances WHERE status = 'calculado_balance' OR balance_inputs IS NOT NULL
             """).fetchall()
             seen, covered = set(), set()
             exact = different = derived = 0
             for (cik, acc, key, period, val, unit, status, tax, tag, inputs, formula, current, long_term,
                  assets, equity, equity_tag, control, start, end, filed, cutoff, redeemable_value,
-                 layout, capital, source_file, report) in rows:
+                 layout, capital, source_file, report, controls) in rows:
                 source = (cik, acc)
                 if (not all((acc, val, unit, inputs, current, long_term, assets, equity, end, filed, cutoff))
                         or key != account or tax != taxonomy or start is not None or not end <= filed <= cutoff):
@@ -411,7 +724,7 @@ def audit_liabilities(folder):
                     if layout:
                         plan = json.loads(layout)
                         valid = (bool(source_file and report and source_file.startswith(BASE_URL))
-                                 and valid_layout(plan, components, equity_tag, redeemable_value))
+                                 and supported_layout(plan, parts, equity_tag, equity, redeemable_value, controls))
                         if plan["capital"]:
                             valid = valid and Decimal(capital) == (
                                 Decimal(parts[components[1]]) + Decimal(equity) + Decimal(redeemable_value or 0))
@@ -629,6 +942,13 @@ def audit_headlines(folder):
             from statement_evidence import PRESENTED_TOTALS
             other = f"""h.status='observado' AND (e.value IS NOT NULL OR h.tag IN {tuple(PRESENTED_TOTALS)})
                         AND f.tag IS NOT NULL AND h.statement_file='{BASE_URL}' || f.archive || '.zip'"""
+            if "sales_proof" in {row[0] for row in db.execute("DESCRIBE us").fetchall()}:
+                from sales_concepts import SALES
+                # The raw fact must still be in its own series. A component
+                # or an unverified nonzero in another note never qualifies.
+                other = f"""({other}) OR (h.status='observado' AND h.tag IN {tuple(SALES)}
+                        AND h.sales_proof=f.layout AND json_extract_string(f.layout,'$.no_other_total')='true'
+                        AND h.statement_file='{BASE_URL}' || f.archive || '.zip')"""
         repeated = "false"
         if "reported_value" in {row[0] for row in db.execute("DESCRIBE us").fetchall()}:
             repeated = """h.status='calculado_q4' AND h.period='Q4' AND h.reported_tag='Revenues'
@@ -754,6 +1074,10 @@ def check_csv(source, payload):
                      "end", "form", "filed", "accession", "filing_url", "source_check", "source_version"]
     if "source_sha256" in source:
         fields.append("source_sha256")
+    if "original_proof" in source and source.account.isin(ACCOUNTS).all():
+        fields.extend(k for k in RECOVERY_FIELDS if k in source)
+    if "entity_evidence" in source:
+        fields.append("entity_evidence")
     precision = "decimales_xbrl" in source
     if precision:
         fields.extend(["decimales_xbrl", "archivo_precision_sec"])
@@ -791,13 +1115,15 @@ def audit_suggestions(folder, first, last):
         groups = db.execute("""
             WITH amounts AS (
                 SELECT cik, nullif(sic::VARCHAR, '') AS industry, period='FY' AS annual, account,
-                       contains(quality_flag::VARCHAR, ?) AS differs
+                       bool_or(contains(quality_flag::VARCHAR, ?)) AS differs, count(*) AS observations
                 FROM us JOIN firms USING(cik)
                 WHERE fiscal_year BETWEEN ? AND ? AND period IN ('FY','Q1','Q2','Q3','Q4')
                   AND value IS NOT NULL
+                GROUP BY 1, 2, 3, 4
             )
             SELECT grouping(cik) AS by_sic, coalesce(cik, industry) AS identifier, annual, account,
-                   count(*) AS available, coalesce(bool_or(differs), false) AS bank_difference
+                   min(industry) AS sector, count(*) AS issuers, string_agg(cik, ',') AS members,
+                   sum(observations)::BIGINT AS available, coalesce(bool_or(differs), false) AS bank_difference
             FROM amounts
             GROUP BY GROUPING SETS ((cik, annual, account), (industry, annual, account))
             HAVING coalesce(cik, industry) IS NOT NULL
@@ -805,10 +1131,20 @@ def audit_suggestions(folder, first, last):
     totals = [0, 0]
     for (by_sic, code, annual), accounts in groups.groupby(["by_sic", "identifier", "annual"], sort=False):
         available = set(accounts.account)
-        counts = accounts.set_index("account")[["available", "bank_difference"]].reindex(ACCOUNTS)
+        counts = accounts.set_index("account")[["available", "issuers", "bank_difference"]].reindex(ACCOUNTS)
         counts["available"] = counts.available.fillna(0).astype(int)
+        counts["issuers"] = counts.issuers.fillna(0).astype(int)
         counts["bank_difference"] = counts.bank_difference.eq(True)
         chosen = suggested_accounts(counts)
+        amounts, firms = counts.available.to_dict(), counts.issuers.to_dict()
+        coverage = {k: set(s.split(",")) for k, s in zip(accounts.account, accounts.members)} if by_sic else {}
+        profile = choose_series(industry(accounts.sector.iloc[0]), amounts, firms, coverage=coverage)
+        if (not profile.chosen or len(set(profile.slots)) != len(BASIC) or len(profile.slots) != len(BASIC)
+                or not available.issuperset(profile.chosen) or len(set(profile.chosen)) != len(profile.chosen)
+                or any(coverage.get(b, set()) - coverage.get(a, set()) for a, b in zip(profile.slots, BASIC))
+                or any(amounts[a] < amounts[b] or firms[a] < firms[b] or ACCOUNTS[a][1] != ACCOUNTS[b][1]
+                       for a, b in zip(profile.slots, BASIC, strict=True))):
+            raise ValueError(f"Selección sectorial incompatible con el historial de {code}.")
         required = available.intersection(BASIC)
         if counts.at["revenue", "bank_difference"] and "bank_income" in available:
             required.add("bank_income")
@@ -864,7 +1200,8 @@ def audit_exports(folder, info, index, issuers):
         raise ValueError("Hay importes IFRS de emisores sin un informe extranjero identificado.")
     if foreign:
         raw = snapshot_ifrs(folder, foreign, [year])
-        data = prepare(ifrs_panel(raw, foreign_issuers, [year], info["as_of"]))
+        data = prepare(ifrs_panel(raw, foreign_issuers, [year], info["as_of"],
+                                  legacy=info.get("sector_policy", 1) < 2))
         intl = check_csv(data, ifrs_export(data).to_csv(index=False).encode("utf-8-sig"))
     return year, active.sic.nunique(), len(selected | set(foreign)), us, intl
 
@@ -957,6 +1294,17 @@ def summary(folder, info, previous=None):
     if info.get("verification_policy"):
         checks = info["verified"]
         year, industries, sampled, us, intl = audit_exports(folder, info, current, issuers)
+        if info.get("verification_policy", 0) >= 4:
+            from profile_audit import all_exports
+            domestic, foreign = all_exports(folder, info, issuers, check_csv)
+            lines.extend(["", "### Descargas de todo el historial",
+                          f"Emisores verificados en ambas frecuencias · {len(issuers):,}",
+                          f"Filas de CSV releídas · {domestic:,} US GAAP y {foreign:,} IFRS",
+                          f"Referencias de ventas conciliadas · {checks.get('verified_sales', 0):,}",
+                          f"Referencias de ventas con otras etiquetas conservadas · {checks.get('off_face_checks', 0):,}",
+                          f"Ceros con otra partida de ingresos por revisar · {checks.get('zero_revenue_alerts', 0):,}",
+                          f"Observaciones del XBRL original · {checks.get('original_facts', 0):,}",
+                          f"Comparativos posteriores separados · {checks.get('posterior_facts', 0):,}"])
         # Include businesses only active outside the six-year benchmark.
         # Also test earlier years on their own so later concepts cannot hide omissions.
         start = max(years[0], year - 5)
@@ -979,7 +1327,11 @@ def summary(folder, info, previous=None):
                       f"Filas del CSV verificadas contra la base · {us:,} US GAAP y {intl:,} IFRS"])
         lines.extend(["", "### Comprobación de las fuentes antes de publicar",
                       f"Importes cotejados, incluidos los acumulados · {checks['amounts']:,}",
-                      f"Insumos verificados en Company Facts · {checks['inputs']:,}",
+                      f"Insumos verificados en las fuentes de la SEC · {checks['inputs']:,}",
+                      f"Importes con contexto de entidad cotejado en XBRL · {checks.get('scoped_values', 0):,}",
+                      f"Importes de otros declarantes con miembro propio · {checks.get('member_values', 0):,}",
+                      f"Informes con moneda comparativa IFRS verificada · {checks.get('verified_currency_reports', 0):,}",
+                      f"Importes en esa moneda IFRS · {checks.get('comparative_currency_values', 0):,}",
                       f"Faltantes contrastados con conceptos individuales · {info.get('checked_direct_gaps', 0):,}",
                       f"Ingresos cotejados con el estado de resultados · {checks.get('presentation_inputs', 0):,}",
                       f"Desgloses cotejados con los renglones del balance · {checks.get('balance_presentations', 0):,}",
@@ -1043,6 +1395,19 @@ def summary(folder, info, previous=None):
             level = "warning" if missing else "notice"
             print(f"::{level}::Casillas vacías nuevas · {reassigned:,} cifras reasignadas "
                   f"y {missing:,} sin la misma cifra y fuente en otra posición fiscal.")
+        migration = {}
+        retained = audit_migration(folder, info, old_folder, old_info, counts=migration)
+        if retained:
+            lines.extend(["", f"Importes anteriores comprobados uno por uno · {retained:,}",
+                          f"En la misma posición fiscal · {migration['same_position']:,}",
+                          f"Con cambio de numeración fiscal verificado · {migration['fiscal_renumbering']:,}",
+                          f"Conservados en su serie específica tras verificar el ingreso principal · {migration['new_headlines']:,}",
+                          f"De ellos, con importe distinto en la serie de ingresos · {migration['different_headlines']:,}",
+                          f"Importes de otro declarante sustituidos con prueba propia · {migration['corrected_entity']:,}",
+                          f"Importes de otro declarante retirados por falta de prueba propia · {migration['withdrawn_entity']:,}",
+                          f"Enmiendas verificadas en el XML · {migration['amendments']:,} importes",
+                          f"De ellos, con cambios de valor · {migration['revised_amounts']:,}",
+                          f"Cuartos trimestres sin base comparable tras la enmienda · {migration['blocked_residuals']:,}"])
         stable = audit_unchanged_issuers(folder, info, old_folder, old_info)
         if stable:
             lines.extend(["", f"Emisores con idénticas fuentes y reglas · {stable:,}. "

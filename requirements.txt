@@ -1,6 +1,5 @@
 # Streamlit Cloud and GitHub Actions share this tested environment.
-# This deployment loads fiscal policy 7 and XBRL precision policy 1 together.
-# The previous annual_data module did not expose the shared flow tags.
+# Load sector catalog 2, statement index 7 and verification policy 4 together.
 streamlit==1.68.0
 requests==2.34.2
 pandas==3.1.2

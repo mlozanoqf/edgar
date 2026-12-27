@@ -109,6 +109,30 @@ class ForeignReports(unittest.TestCase):
     def extract(self, reports=FILINGS, cutoff=AS_OF):
         return {r["account"]: r for r in extract_ifrs(CIK, self.facts, reports, [2025], cutoff)}
 
+    def test_repeated_year_focus_cannot_erase_a_confirmed_full_year(self):
+        previous = ("0001558370-23-001234", FORM, "2023-03-31", "2023-05-30")
+        a, _, close, day = FILINGS[0]
+        for tag in ("Revenue", "Assets"):
+            annual = {"start": "2023-04-01"} if tag == "Revenue" else {}
+            self.tags[tag]["units"]["EUR"].append(fact(90, accn=a, end=close, filed=day, fy=2024, **annual))
+        for end in ("2025-09-30", "2026-03-31"):
+            with self.subTest(end=end):
+                other = ("0001558370-26-000199", FORM, end, "2026-05-31")
+                for tag in ("Revenue", "Assets"):
+                    annual = {"start": "2025-04-01"} if tag == "Revenue" else {}
+                    self.tags[tag]["units"]["EUR"].append(
+                        fact(12, accn=other[0], end=end, filed=other[3], registrant_context="new", **annual))
+                # Without a verifiable prior annual, neither candidate may win.
+                ambiguous = self.extract(FILINGS + [other], other[3])
+                self.assertEqual(ambiguous["Assets"]["status"], "filing_ambiguo")
+                reports = [previous, *FILINGS, other]
+                result = self.extract(reports, other[3])
+                for tag in ("Revenue", "Assets"):
+                    self.assertEqual(result[tag]["accession"], ACC)
+                    self.assertIn(other[0], result[tag]["period_evidence"])
+                    self.tags[tag]["units"]["EUR"].pop()
+                self.assertEqual(result["Revenue"]["value"], "13948500000")
+
     def test_exact_period_and_currency(self):
         self.tags["Revenue"]["units"]["EUR"].extend([
             fact(50, start="2025-01-01"), fact(22, start=START, segment="Other"),
@@ -130,6 +154,77 @@ class ForeignReports(unittest.TestCase):
         self.assertEqual(self.extract()["Assets"]["status"], "moneda_ifrs_incompatible")
         self.assertFalse(any(r["value"] for r in self.extract().values()))
 
+    def test_dual_currency_requires_two_consecutive_statements_in_the_same_report(self):
+        from copy import deepcopy
+        from source_checks import verify_sources
+
+        opening, earlier = "2024-03-31", "2023-04-01"
+        self.tags["Revenue"]["units"]["USD"] = [fact(15340000000, start=START)]
+        for tag in ("Assets", "EquityAndLiabilities"):
+            self.tags[tag] = {"units": {"EUR": [fact(17507000000), fact(16100000000, end=opening)],
+                                        "USD": [fact(19121000000)]}}
+        self.tags["ProfitLoss"] = {"units": {"EUR": [fact(0, start=START),
+                                                      fact(-220, start=earlier, end=opening)],
+                                              "USD": [fact(0, start=START)]}}
+        original = deepcopy(self.facts)
+        for reports in (FILINGS, FILINGS[1:]):
+            annual = self.extract(reports)
+            self.assertEqual(annual["Assets"]["value"], "17507000000")
+            self.assertEqual(annual["ProfitLoss"]["value"], "0")
+            self.assertEqual(annual["ProfitLoss"]["unit"], "EUR")
+            self.assertIn("Moneda comparativa IFRS EUR", annual["Assets"]["period_evidence"])
+            stats = verify_sources(CIK, list(annual.values()), self.facts, reports, AS_OF)
+            self.assertEqual(stats["verified_currency_reports"], 1)
+            self.assertEqual(stats["comparative_currency_values"], 4)
+            for change in (dict(period_evidence=None), dict(unit="USD", value="19121000000")):
+                with self.assertRaises(ValueError):
+                    verify_sources(CIK, [annual["Assets"] | change], self.facts, reports, AS_OF)
+        alterations = (
+            ("Assets", dict(accn="other")), ("Assets", dict(segment="one product")),
+            ("EquityAndLiabilities", dict(val=16100000001)), ("ProfitLoss", dict(end="2024-03-30")),
+            ("ProfitLoss", dict(start="2023-07-01")), ("ProfitLoss", dict(filed="2025-05-13")),
+        )
+        for tag, change in alterations:
+            self.facts = deepcopy(original)
+            self.facts["facts"]["ifrs-full"][tag]["units"]["EUR"][-1].update(change)
+            with self.subTest(tag=tag, change=change):
+                self.assertIsNone(self.extract()["Assets"]["value"])
+        self.facts = original
+        self.facts["facts"]["ifrs-full"]["Assets"]["units"]["USD"].append(fact(100, end=opening))
+        self.assertIsNone(self.extract()["Assets"]["value"])
+
+    def test_dual_currency_with_two_complete_balance_equations(self):
+        from copy import deepcopy
+        from source_checks import verify_sources
+
+        opening, earlier = "2024-03-31", "2023-04-01"
+        self.tags["Revenue"]["units"]["USD"] = [fact(15340000000, start=START)]
+        self.tags["Assets"] = {"units": {
+            "EUR": [fact(17507000000), fact(16100000000, end=opening)], "USD": [fact(19121000000)]}}
+        self.tags["ProfitLoss"] = {"units": {
+            "EUR": [fact(0, start=START), fact(-220, start=earlier, end=opening)], "USD": [fact(0, start=START)]}}
+        self.tags["Liabilities"] = {"units": {"EUR": [fact(10000000000), fact(9000000000, end=opening)]}}
+        self.tags["Equity"] = {"units": {"EUR": [fact(7507000000), fact(7100000000, end=opening)]}}
+        self.tags["Equity"]["units"]["USD"] = [fact(7200000000, end=opening)]
+        self.tags.pop("EquityAndLiabilities", None)
+        for reports in (FILINGS, FILINGS[1:]):
+            rows = self.extract(reports)
+            self.assertEqual(rows["Assets"]["unit"], "EUR")
+            self.assertIn("más patrimonio", rows["Assets"]["period_evidence"])
+            proof = verify_sources(CIK, list(rows.values()), self.facts, reports, AS_OF)
+            self.assertEqual(proof["verified_currency_reports"], 1)
+        good = deepcopy(self.facts)
+        for change in (dict(val=7100000001), dict(accn="other"), dict(segment="member"), dict(end="2024-03-29")):
+            self.facts = deepcopy(good)
+            self.facts["facts"]["ifrs-full"]["Equity"]["units"]["EUR"][-1].update(change)
+            self.assertIsNone(self.extract()["Assets"]["value"])
+        self.facts = deepcopy(good)
+        self.facts["facts"]["ifrs-full"]["Liabilities"]["units"]["USD"] = [fact(9100000000, end=opening)]
+        self.assertIsNone(self.extract()["Assets"]["value"])
+        self.facts = good
+        self.facts["facts"]["ifrs-full"]["EquityAndLiabilities"] = {"units": {"EUR": [fact(50)]}}
+        self.assertIsNone(self.extract()["Assets"]["value"])
+
     def test_form_does_not_imply_taxonomy_or_currency(self):
         sub, _ = fixture()
         us = {"Assets": {"units": {"USD": [fact(200)], "CAD": [fact(275)]}},
@@ -148,6 +243,58 @@ class ForeignReports(unittest.TestCase):
         us["Revenues"]["units"]["USD"].append(fact(8, start=START))
         self.assertEqual(next(r for r in fetch() if r["account"] == "revenue" and r["period"] == "FY")["status"],
                          "valor_ambiguo")
+
+    def test_only_an_isolated_first_ifrs_exhibit_can_omit_the_amendment_suffix(self):
+        from copy import deepcopy
+        from source_checks import verify_sources
+        from ifrs_data import IFRS_EXHIBIT
+
+        for tag in ("Assets", "EquityAndLiabilities"):
+            self.tags[tag] = {"units": {"EUR": [fact(17507000000), fact(16100000000, end=FILINGS[0][2])]}}
+        self.tags["ProfitLoss"] = {"units": {"EUR": [fact(-45, start=START)]}}
+        untouched = deepcopy(self.facts)
+        for form in ("20-F", "40-F"):
+            self.facts = deepcopy(untouched)
+            tags = self.facts["facts"]["ifrs-full"]
+            for concept in tags.values():
+                for row in concept["units"]["EUR"]:
+                    row["form"] = form
+            reports = [(FILINGS[0][0], form, *FILINGS[0][2:]),
+                       ("original", form, CLOSE, "2025-05-12"), (ACC, form + "/A", CLOSE, AS_OF)]
+            before = deepcopy(self.facts)
+            for group in (reports, reports[1:]):
+                output = self.extract(group)
+                self.assertEqual(output["ProfitLoss"]["value"], "-45")
+                for key in ("Revenue", "Assets", "ProfitLoss"):
+                    item = output[key]
+                    self.assertEqual((item["form"], item["accession"]), (form + "/A", ACC))
+                    self.assertIn("Original original", item["period_evidence"])
+                    self.assertIn(IFRS_EXHIBIT, item["period_evidence"])
+                stats = verify_sources(CIK, list(output.values()), self.facts, group, AS_OF)
+                self.assertEqual(stats["verified_ifrs_exhibits"], 1)
+                for change in (dict(period_evidence=None), dict(start="2024-04-02"),
+                               dict(form=form), dict(accession="original")):
+                    with self.assertRaises(ValueError):
+                        verify_sources(CIK, [output["Revenue"] | change], self.facts, group, AS_OF)
+            self.assertEqual(self.facts, before)
+            for bad in (reports[2:], reports + [("third", form + "/A", CLOSE, AS_OF)],
+                        [("prior", form, "2024-04-01", "2024-05-21"), *reports[1:]],
+                        [("original", form, CLOSE, AS_OF), reports[2]]):
+                self.assertIsNone(self.extract(bad)["Assets"]["value"])
+            for key, change in (("EquityAndLiabilities", dict(val=16100000001)),
+                                ("ProfitLoss", dict(start="2024-05-01")), ("ProfitLoss", dict(segment="part")),
+                                ("ProfitLoss", dict(fp="Q4")), ("Revenue", dict(form=form + "/A")),
+                                ("Revenue", dict(filed="2025-05-18"))):
+                self.facts = deepcopy(before)
+                self.facts["facts"]["ifrs-full"][key]["units"]["EUR"][-1].update(change)
+                with self.subTest(form=form, key=key, change=change):
+                    self.assertIsNone(self.extract(reports)["Assets"]["value"])
+                    with self.assertRaises(ValueError):
+                        verify_sources(CIK, [output["Assets"]], self.facts, reports, AS_OF)
+            self.facts = deepcopy(before)
+            self.facts["facts"]["ifrs-full"]["Revenue"]["units"]["EUR"].append(
+                fact(18, start=START, accn="original", form=form, filed="2025-05-12"))
+            self.assertNotEqual(self.extract(reports)["Assets"]["accession"], ACC)
 
     def test_same_closing_amendment_and_40f(self):
         for tag in self.tags.values():

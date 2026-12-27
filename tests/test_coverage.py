@@ -44,6 +44,34 @@ def query(symbol):
 
 
 class CoverageTests(unittest.TestCase):
+    def test_same_revenue_requires_a_verified_statement_and_each_operand_of_q4(self):
+        from coverage_audit import equivalent_headline
+        from statement_evidence import Line, attribution
+
+        fy = Line(CIK, "0000000001-22-000001", "10-K", "2022-02-01", "20211231", "2021", "FY",
+                  "2", "1", "SalesRevenueNet", "Net sales", "4", "1000", "2022q1")
+        q3 = fy._replace(accession="0000000001-21-000010", form="10-Q", filed="2021-11-01",
+                         period="20210930", fp="Q3", quarters="3", amount="600", archive="2021q4")
+        identities = {fy.accession: dict(cik=CIK, submissions_end="2021-12-31", verified_end="2021-12-30",
+                                         member="")}
+        index = {fy.accession: {"4": fy}, q3.accession: {"3": q3}}
+        row = dict(cik=CIK, tag=fy.tag, status="observado", form=fy.form, period="FY", value="1000",
+                   old_value="1000", entity_evidence=json.dumps(identities), accession=fy.accession,
+                   end="2021-12-30", submissions_end="2021-12-31", filed=fy.filed, **attribution(fy))
+        self.assertTrue(equivalent_headline(row, index))
+        for bad in (dict(old_value="999"), dict(end="2021-12-29"), dict(submissions_end=None),
+                    dict(tag="Revenues"), dict(statement_caption="Other"), dict(entity_evidence="{}")):
+            self.assertFalse(equivalent_headline(row | bad, index))
+        row.update(period="Q4", status="calculado_q4", cumulative_value="1000", value="400", old_value="400",
+                   ytd_value="600", ytd_accession=q3.accession, ytd_filed=q3.filed, ytd_end="2021-09-30",
+                   ytd_submissions_end=None, **{"prior_" + k: v for k, v in attribution(q3).items()})
+        self.assertTrue(equivalent_headline(row, index))
+        self.assertFalse(equivalent_headline(row, {fy.accession: {"4": fy}}))
+        for bad in (dict(quarters="1"), dict(archive="2022q1"), dict(tag="Revenues"), dict(cik="9999999999"),
+                    dict(amount=None), dict(amount="601"), dict(period="20210831"), dict(label="Other sales")):
+            broken = {**index, q3.accession: {"3": q3._replace(**bad)}}
+            self.assertFalse(equivalent_headline(row, broken))
+
     def test_vacated_slots_only_count_as_moves_with_matching_source_dates_and_amount(self):
         with tempfile.TemporaryDirectory() as tmp:
             before, after = Path(tmp) / "before", Path(tmp) / "after"
@@ -69,7 +97,7 @@ class CoverageTests(unittest.TestCase):
             rows = snapshot_ifrs(folder, [CIK], years)
             cutoff = info["as_of"]
             panel = financial_query.ifrs_panel
-            self.assertEqual(len(panel(rows, firms, years, cutoff)), 20)
+            self.assertEqual(len(panel(rows, firms, years, cutoff)), len(years) * len(financial_query.IFRS_ACCOUNTS))
             for invalid in (rows.iloc[:-1], rows.iloc[0:0], pd.concat([rows.iloc[1:], rows.iloc[[1]]]),
                             rows.assign(as_of="2020-01-01"), rows.assign(taxonomy="us-gaap")):
                 with self.assertRaises(ValueError):
@@ -97,7 +125,8 @@ class CoverageTests(unittest.TestCase):
                   2024, 2025, "2026-02-01")
             folder, info = current_snapshot(root)
             firms = pd.read_parquet(folder / "issuers.parquet")
-            self.assertEqual(audit_exports(folder, info, coverage_index(folder), firms)[-1], 30)
+            self.assertEqual(audit_exports(folder, info, coverage_index(folder), firms)[-1],
+                             3 * len(financial_query.IFRS_ACCOUNTS))
             outputs = []
             export = financial_query.ifrs_export
 
@@ -112,7 +141,8 @@ class CoverageTests(unittest.TestCase):
                 self.assertFalse(app.exception or app.error)
                 self.assertEqual(len(app.get("download_button")), 2)
             data = outputs[-1]
-            self.assertEqual(data.groupby("ticker").size().to_dict(), {"RYAAY": 20, "NOFACTS": 20, "NOID": 20})
+            self.assertEqual(data.groupby("ticker").size().to_dict(),
+                             dict.fromkeys(("RYAAY", "NOFACTS", "NOID"), 2 * len(financial_query.IFRS_ACCOUNTS)))
             missing = data.loc[data.cik.ne(CIK)]
             self.assertTrue(missing.estado_dato.eq("Faltante").all())
             self.assertTrue(missing[["value", "unit", "tag", "filing_url", "accession"]].isna().all().all())
@@ -193,7 +223,8 @@ class CoverageTests(unittest.TestCase):
             firms = pd.read_parquet(folder / "issuers.parquet")
             args = folder, info, coverage_index(folder), firms
             year, _, filers, us, intl = audit_exports(*args)
-            self.assertEqual((year, filers, us, intl), (2025, 2, 275, 10))
+            self.assertEqual((year, filers, us, intl),
+                             (2025, 2, 5 * len(financial_query.ACCOUNTS), len(financial_query.IFRS_ACCOUNTS)))
 
             def drop_leading_zeros(data):
                 return financial_query.csv_for(data).replace(b"0000320193", b"320193", 1)

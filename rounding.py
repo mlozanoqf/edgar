@@ -10,7 +10,7 @@ import re
 import pandas as pd
 
 from annual_data import PERIODS, REPORT_PERIOD
-from precision_index import ARCHIVE, DECIMALS
+from precision_index import ARCHIVE, DECIMALS, joint_precision
 from source_checks import DIRECT, DERIVED
 from sec_notes import NAME
 
@@ -102,8 +102,10 @@ def corroborate(rows):
                 return None
             proof.append("Q4=FY−9M")
             continue
-        if (r.status != "observado" or r.source_check != DIRECT
-                or not NAME.fullmatch(r.archivo_precision_sec or "")):
+        joint = getattr(r, "entity_evidence", None)
+        certified = (joint_precision(r) == (r.decimales_xbrl, r.archivo_precision_sec)
+                     if joint else NAME.fullmatch(r.archivo_precision_sec or ""))
+        if r.status != "observado" or r.source_check != DIRECT or not certified:
             return None
         bounds[p] = interval(r.value, r.decimales_xbrl)
         if bounds[p] is None:
@@ -123,7 +125,8 @@ def classify(frame, checks):
     if not mismatch.any():
         return checks
     keys = checks.loc[mismatch, GROUP].drop_duplicates()
-    selected = frame[GROUP + FIELDS].merge(keys, on=GROUP, validate="many_to_one")
+    additional = ["entity_evidence"] if "entity_evidence" in frame else []
+    selected = frame[GROUP + FIELDS + additional].merge(keys, on=GROUP, validate="many_to_one")
     # Preserve the original Decimal strings. Convert missing fields to None for
     # deterministic comparisons across Arrow-backed and ordinary data frames.
     selected = selected.astype(object).where(selected.notna(), None)

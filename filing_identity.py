@@ -6,11 +6,13 @@ no amounts, alternate dates, or inferred fiscal years.
 """
 from collections import defaultdict
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import NamedTuple
+import json
 
 from period_evidence import latest_submission, possible_length
-from statement_evidence import rounded_end
+from statement_evidence import quarter_id, rounded_end
+from face_review import LEADS
 
 
 AMENDMENT = "Enmienda verificada"
@@ -75,10 +77,48 @@ def annual_dates(facts, empty, index):
             continue
         expected = str(facts.get("cik", "")).zfill(10), a, form, filed, rounded_end(end), year, fp
         if any((v.cik, v.accession, v.form, v.filed, v.period, v.fy, v.fp) != expected
-               for v in (index or {}).get(a, {}).values()):
+               for v in (index or {}).get(a, {}).values() if v.quarters.isdigit()):
             continue
         result[a] = int(year), end
     return result
+
+
+def independent_exhibit(lines, expected, values, support):
+    """A balance *layout* need not supply the year of an already reported 10-K/A.
+
+    The amendment must have its own complete balance equation and a
+    matching annual result in both feeds. Only the secondary FY label
+    may disagree. No line from the disagreeing layout supplies an amount.
+    verify_supplement_dates still requires the predecessor and three 10-Qs.
+    """
+    code, acc, form, filed, close, year, fp = expected
+    if (form != "10-K/A" or fp != "FY" or set(lines) != {"0", LEADS}
+            or {x.quarters for x in lines.values()} != {"0", LEADS}):
+        return False
+    sheet, face = lines["0"], lines[LEADS]
+    if (sheet.tag != "LiabilitiesCurrent" or not sheet.layout or not face.layout
+            or not year.isdigit() or not sheet.fy.isdigit() or int(sheet.fy) + 1 != int(year)
+            or any((v.cik, v.accession, v.form, v.filed, v.period, v.fp, v.fy, v.archive) !=
+                   (code, acc, form, filed, close, fp, sheet.fy, quarter_id(filed)) for v in (sheet, face))):
+        return False
+    totals = ("Assets", "Liabilities", "StockholdersEquity")
+    if any(len(values.get((tag, None), ())) != 1 for tag in totals):
+        return False
+    assets, liabilities, equity = (next(iter(values[tag, None])) for tag in totals)
+    if not all(n.is_finite() for n in (assets, liabilities, equity)) or liabilities < 0 or assets != liabilities + equity:
+        return False
+    points = defaultdict(list)
+    try:
+        for span, tag, amount, statement, position in json.loads(face.layout):
+            if not statement or not isinstance(position, int) or position <= 0:
+                return False
+            points[span, tag].append((Decimal(amount), statement))
+    except (ValueError, TypeError, InvalidOperation):
+        return False
+    if any(points["0", tag] != [(next(iter(values[tag, None])), sheet.report)] for tag in totals):
+        return False
+    return any(len(points["4", tag]) == 1 and points["4", tag][0][0] == amount
+               for tag, amount in support.items() if tag in ("NetIncomeLoss", "OperatingIncomeLoss"))
 
 
 def filing_identities(facts, submissions, accepted_at, anchors, index):
@@ -145,13 +185,13 @@ def filing_identities(facts, submissions, accepted_at, anchors, index):
         if ((raw, published) != (form[:4], filed) or fp not in allowed or not year.isdigit()
                 or abs(int(year) - int(end[:4])) > 1):
             continue
-        # A secondary presentation, if available, must agree with the
-        # filing identity. Its rounded month end is never used as the date.
+        # A presentation cannot assign the actual close. The exceptional
+        # case below checks two independent, complete statements.
         target = "FY" if annual else fp
         expected = str(facts.get("cik", "")).zfill(10), acc, form, filed, rounded_end(end), year, target
-        if any((v.cik, v.accession, v.form, v.filed, v.period, v.fy, v.fp) != expected
-               for v in (index or {}).get(acc, {}).values()):
-            continue
+        lines = (index or {}).get(acc, {})
+        conflict = any((v.cik, v.accession, v.form, v.filed, v.period, v.fy, v.fp) != expected
+                       for v in lines.values() if v.quarters.isdigit())
         values = amounts[acc]
         assets = values["Assets", None]
         if (len(assets) != 1 or assets != values["LiabilitiesAndStockholdersEquity", None]
@@ -170,10 +210,33 @@ def filing_identities(facts, submissions, accepted_at, anchors, index):
         if not support:
             continue
         proof = ""
+        if conflict:
+            if form != "10-K/A":
+                continue
+            totals = {tag: next(iter(lengths[tag]["FY"]))[1] for tag in support}
+            if not independent_exhibit(lines, expected, values, totals):
+                continue
+            # Confirm that the disputed year actually belongs to the immediately
+            # preceding 10-K. A difference of one year alone proves nothing.
+            previous = max(((e, a, d) for a, (f, e, d) in submissions.items()
+                            if f == "10-K" and e < end), default=None)
+            if not previous:
+                continue
+            closed, previous_acc, previous_day = previous
+            years = {(item.get("form"), item.get("filed"), str(item.get("fy")), item.get("fp"))
+                     for item in taxonomy["Assets"]["units"]["USD"]
+                     if item.get("accn") == previous_acc and item.get("end") == closed
+                     and not item.get("start") and item.get("val") is not None
+                     and not item.get("segment") and not item.get("scenario")}
+            if years != {("10-K", previous_day, lines["0"].fy, "FY")}:
+                continue
         if not annual:
             proof = (f"{AMENDMENT} para {acc}. Submissions {form}, Company Facts {raw}. "
                      f"Original {original} ({day}) sin cifras XBRL en Company Facts. "
                      f"Balance y periodos de {support[0]} en USD al {end}.")
+            if conflict:
+                proof += (f" La tabla SEC indica {lines['0'].fy}. Se conservan el ejercicio {year} y los"
+                          " importes directos de Company Facts, conciliados con el balance y el resultado anual.")
             if timing[acc]:
                 proof += " " + timing[acc]
         result[acc] = Identity(raw, int(year), fp, day, proof)

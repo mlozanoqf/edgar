@@ -5,17 +5,20 @@ from datetime import date, timedelta
 from decimal import Decimal
 import json
 
-from sector_data import (BANK_TOTAL, BANK_DIFFERENCE, COMPONENT_FIELDS, COMPONENT_TAGS, SECTOR_ACCOUNTS,
+from sector_data import (ADDITIONAL, BANK_TOTAL, BANK_DIFFERENCE, COMPONENT_FIELDS, COMPONENT_TAGS, SECTOR_ACCOUNTS,
                          component_value, verified_bank_sum)
-from period_evidence import (allowed_lengths, amended_focus, comparative_boundary, confirm_annual_sequence,
+from period_evidence import (SHARED_START, allowed_lengths, amended_focus, comparative_boundary, confirm_annual_sequence,
                              confirm_quarter_sequence, corroborate_periods, different_scale,
                              index_represented_periods, latest_submission, missing_annual_context, one_year,
                              possible_length, reconcile_annual_labels)
 from statement_evidence import attach_headlines, attribution, PRESENTED_TOTALS
+from sales_concepts import SALES, SEPARATE_SERIES
+from sales_alignment import match_disclosure
 from filing_identity import annual_dates, filing_identities
 from quarter_evidence import recover_annual_dates, recover_quarters, recover_supplements
-from balance_evidence import (CAPITALIZATION, CONSOLIDATED_PARTNERS, CURRENT, EQUITY,
-                              SEPARATE_EQUITY, SOURCE_TAGS, TOTAL, capital_tag, stock_class_total, valid_layout)
+from balance_evidence import (CAPITALIZATION, CONSOLIDATED, CONSOLIDATED_PARTNERS, CURRENT, EQUITY,
+                              SOURCE_TAGS, TEMPORARY_EQUITY, TOTAL, capital_tag, corroborated_subtotal,
+                              independent_equity, stock_class_total, valid_layout)
 
 CATALOG_VERSION = "statements-8"
 TAX_INCLUSIVE = "RevenueFromContractWithCustomerIncludingAssessedTax"
@@ -29,6 +32,7 @@ REVENUE_BASES = {
     BANK_TOTAL: "Ingresos después de gastos por intereses",
     **PRESENTED_TOTALS,
 }
+REVENUE_LABELS = REVENUE_BASES | SALES
 # No fallback to broader totals (e.g. cash including restricted cash or debt plus leases).
 ACCOUNTS = {
     "assets": ("Activos totales", "instant", ("Assets",)),
@@ -69,6 +73,7 @@ ORIGINAL_ACCOUNTS = tuple(ACCOUNTS)
 CALENDAR_FACTS = ("net_income", "operating_income", "revenue", "contract_revenue",
                   "net_sales", "net_interest", "profit_loss", "pretax")
 ACCOUNTS.update(SECTOR_ACCOUNTS)
+ACCOUNTS_V1 = {key: spec for key, spec in ACCOUNTS.items() if key not in ADDITIONAL}
 BASIC = ("assets", "liabilities", "equity", "cash", "revenue", "operating_income", "net_income")
 # Exact XBRL inputs for independent checks. They are not extra choices in the UI.
 SUPPORT = {
@@ -104,7 +109,7 @@ CUMULATIVE = ("Q1", "H1", "9M", "FY")
 PERIODS = ("FY", *QUARTERS, "H1", "9M")
 REPORT_PERIOD = {"FY": "FY", "Q1": "Q1", "Q2": "Q2", "Q3": "Q3", "Q4": "FY", "H1": "Q2", "9M": "Q3"}
 FORMS = {"10-K", "10-K/A", "10-Q", "10-Q/A", "10-KT", "10-KT/A", "10-QT", "10-QT/A"}
-FLOW_TAGS = frozenset(t for _, kind, tags in ACCOUNTS.values() if kind == "duration" for t in tags)
+FLOW_TAGS = frozenset(t for _, kind, tags in ACCOUNTS_V1.values() if kind == "duration" for t in tags)
 BASE_FIELDS = ("cik", "fiscal_year", "period", "account", "value", "unit", "status", "start", "end",
           "form", "filed", "accession", "filing_url", "taxonomy", "tag", "context_ref",
           "as_of", "catalog_version", "reported_units", "annual_value", "ytd_value", "ytd_start",
@@ -128,9 +133,15 @@ CHECK_FIELDS_V1 = ("reported_fy", "submissions_end", "ytd_submissions_end",
                 "balance_file", "balance_report", "balance_layout", "balance_capitalization")
 CONFIRMATION_FIELDS = ("ytd_tag", "confirmation_tag", "confirmation_accession", "confirmation_filed",
                        "confirmation_ytd_accession", "confirmation_ytd_filed")
-CHECK_FIELDS = CHECK_FIELDS_V1 + CONFIRMATION_FIELDS
+POSTERIOR_FIELDS = ("posterior_value", "posterior_unit", "posterior_tag", "posterior_form",
+                    "posterior_accession", "posterior_filed", "posterior_url", "posterior_reports")
+RECOVERY_FIELDS = ("sales_proof", "prior_sales_proof", "sales_basis_start", "sales_basis_value",
+                   "original_proof", "balance_corroboration", "quarter_sale") + POSTERIOR_FIELDS
+CHECK_FIELDS = CHECK_FIELDS_V1 + CONFIRMATION_FIELDS + RECOVERY_FIELDS
 FIELDS_V1 = PRE_CHECK_FIELDS + CHECK_FIELDS_V1
-FIELDS = FIELDS_V1 + CONFIRMATION_FIELDS
+FIELDS_V3 = FIELDS_V1 + CONFIRMATION_FIELDS
+ENTITY_FIELDS = ("entity_evidence",)
+FIELDS = FIELDS_V3 + RECOVERY_FIELDS + ENTITY_FIELDS
 CALCULATED = ("calculado_q4", "calculado_acumulados", "calculado_balance", "calculado_componentes")
 
 
@@ -590,7 +601,9 @@ def fiscal_reports(facts, filings, as_of, statement_index=None, *, accepted_at=N
                         report.entries[account].append((tag, unit, fact.get("start"), fact["val"]))
         recover_annual_dates(calendar, errors, rejected, sequence, focus, taxonomy, anchors,
                              events, conflicting_closes, proposed)
-    corroborate_periods(calendar, errors, facts, ACCOUNTS, CALENDAR_FACTS, QUARTERS, period_start)
+    transitions_at = {r.end for r in (*transitions, *quarterly_transitions)}
+    corroborate_periods(calendar, errors, facts, ACCOUNTS, CALENDAR_FACTS, QUARTERS, period_start,
+                        events=events | transitions_at)
     # Earlier versions can veto a residual. They never supply a missing
     # fact to the selected filing. Check every submission at this close.
     for key, report in calendar.items():
@@ -609,7 +622,7 @@ def fiscal_reports(facts, filings, as_of, statement_index=None, *, accepted_at=N
                       for period, which in REPORT_PERIOD.items() if which == fp}
             for version in (report, *report.earlier_versions):
                 attach_headlines(version, starts, statement_index, facts["cik"], focus[version.accession],
-                                 resolved=(year, fp))
+                                 resolved=(year, fp), facts=facts)
     return calendar, errors, rejected
 
 
@@ -705,6 +718,11 @@ def restore_quarter_closes(facts, reports, calendar, errors, focus, rejected):
     for key, group in candidates.items():
         if len(group) == 1 and sum(r.accession == group[0].accession for g in candidates.values() for r in g) == 1:
             calendar[key] = group[0]
+            # The label above was checked against every mapped fact on the
+            # restored close. Do not lose it just because the *old* date in
+            # Submissions had no facts. The presentation still has to agree
+            # with this issuer, accession, duration and exact USD amounts.
+            focus[group[0].accession].add(key)
     for key, group in unconfirmed.items():
         if len(group) != 1 or key in candidates:
             continue
@@ -805,10 +823,34 @@ def select_value(report, account, start):
         if not totals and not bank and financial:
             return {"status": "solo_componente_bancario", "reported_units": units}
         line = report.headlines.get(start)
-        if line and (line.tag in ("Revenues", BANK_TOTAL) or not (bank or financial)):
+        verified_total = (line and line.layout and '"filing_focus"' in line.layout
+                          and not financial and line.tag in SEPARATE_SERIES
+                          and all(Decimal(str(x[3])) == Decimal(line.amount) for x in bank))
+        if line and (line.tag in ("Revenues", BANK_TOTAL) or not (bank or financial) or verified_total):
             evidence = attribution(line)
-            if line.quarters == "1" and line.fp == "FY":
+            if line.tag in SALES:
+                evidence.update(sales_proof=line.layout,
+                                value_evidence=("Única partida de ingresos en el cálculo del emisor. Se cotejaron "
+                                                "la línea de resultados, las deducciones y la utilidad neta."
+                                                if "sole_source" in json.loads(line.layout) else
+                                                "Ingreso principal conciliado con la relación de cálculo del emisor."
+                                                if "calculation" in json.loads(line.layout) else
+                                                "Ingreso principal conciliado con gastos y utilidad operativa."
+                                                if "operating" in json.loads(line.layout) else
+                                                "Ventas del estado principal conciliadas con costo y utilidad bruta."))
+            if line.quarters == "1" and line.focus[1] == "FY":
                 evidence["value_evidence"] = "Concepto del estado anual con un importe etiquetado para T4."
+            if line.layout and '"filing_focus"' in line.layout:
+                note = (evidence.get("value_evidence") or "Renglón del estado principal cotejado con el XBRL del emisor.")
+                source = json.loads(line.layout)["filing_focus"]
+                if source["rival"]:
+                    note += f" Se conserva {source['rival']} en su serie propia."
+                if line.focus != (line.fy, line.fp):
+                    note += (f" La portada XBRL y Company Facts confirman {' '.join(line.focus)}."
+                             f" El índice de presentación indicaba {line.fy} {line.fp}.")
+                evidence["value_evidence"] = note
+            if line.tag in SALES and (others := sorted({x[0] for x in usd if x[0] in SEPARATE_SERIES})):
+                evidence["value_evidence"] += " Se conservan en series separadas " + ", ".join(others) + "."
             usd = [x for x in usd if x[0] == line.tag]
         else:
             # A regulated service can disclose both customer revenue and
@@ -820,7 +862,7 @@ def select_value(report, account, start):
             usd = totals or bank or primary or usd
     if len({Decimal(str(x[3])) for x in usd}) > 1:
         return {"status": "valor_ambiguo", "reported_units": units}
-    tags = CONCEPTS[account][2]
+    tags = tuple(REVENUE_LABELS) if account == "revenue" else CONCEPTS[account][2]
     tag, unit, _, value = min(usd, key=lambda x: tags.index(x[0]))
     if tag in ("Revenues", BANK_TOTAL) and account in ("revenue", "revenues_total", "bank_total"):
         # Some banks put a partial amount in a note under the general
@@ -933,17 +975,32 @@ def face_liabilities(row, report):
             return
     else:
         separate = None
-    expected = {redeemable} if redeemable and not classes else set()
     if (not valid_layout(plan, tags, equity, separate if classes else redeemable) or
             not all(len(entries.get(k, ())) == 1 for k in required)
-            or capital_tag(entries) != equity
             or (equity not in (EQUITY, CONSOLIDATED_PARTNERS) and any(entries.get("MinorityInterest", ())))
-            or SEPARATE_EQUITY.intersection(entries) != expected):
+            or not independent_equity(entries, redeemable, separate)):
         return
 
     def source(key):
         return key, next(iter(entries[key]))
 
+    checks = {t: str(source(t)[1]) for t in sorted(TEMPORARY_EQUITY.intersection(entries) - {redeemable})}
+    other = capital_tag(entries)
+    if other != equity:
+        # Keep the equity line actually presented. A supplemental consolidated
+        # total must agree exactly and there must be no separate minority line.
+        if not other or other != CONSOLIDATED.get(equity) or entries[other] != entries[equity]:
+            return
+        checks[other] = str(source(other)[1])
+    if subtotal := corroborated_subtotal(plan, {k: source(k)[1] for k in tags}):
+        # Equality of the detail and a final line alone is insufficient.
+        # A true separate amount must remain an addend even if it happens
+        # to equal the sum of the other lines.
+        outside = separate if classes else (source(redeemable)[1] if redeemable else Decimal(0))
+        check_total = sum(source(t)[1] for t in tags[:-1]) + source(equity)[1] + outside
+        if check_total == source(TOTAL)[1] == source("Assets")[1]:
+            checks[subtotal] = str(source(subtotal)[1])
+            tags.pop()
     amounts = {"assets": source("Assets"), "total": source(TOTAL), "current": source(CURRENT),
                "noncurrent": [source(k) for k in tags[1:]], "equity": source(equity)}
     if redeemable:
@@ -956,16 +1013,25 @@ def face_liabilities(row, report):
     liability_total(row, amounts, "us-gaap", "USD")
     if row.get("balance_inputs"):
         row.update(balance_file=attribution(line)["statement_file"], balance_report=line.report,
-                   balance_layout=line.layout, balance_capitalization=str(capital) if plan["capital"] else None)
+                   balance_layout=line.layout, balance_capitalization=str(capital) if plan["capital"] else None,
+                   balance_corroboration=json.dumps(checks, separators=(",", ":")) if checks else None)
 
 
 def us_liabilities(row, report):
     if row["status"] not in ("cuenta_ausente", "observado") or "current_liabilities" not in report.entries:
         return
     if report.balance_line:
-        face_liabilities(row, report)
-        if row.get("balance_inputs"):
-            return
+        if '"filing_focus"' in report.balance_line.layout:
+            from balance_focus import EXPLANATION, supported
+            candidate = row.copy()
+            face_liabilities(candidate, report)
+            if candidate.get("balance_inputs") and supported(report.balance_line, candidate, report.face_values):
+                row.update(candidate, value_evidence=EXPLANATION)
+                return
+        else:
+            face_liabilities(row, report)
+            if row.get("balance_inputs"):
+                return
     entries = report.entries
     if "_noncurrent_liabilities" in entries:
         noncurrent = ["_noncurrent_liabilities"]
@@ -1143,6 +1209,40 @@ def confirm_revenue_basis(row, first, total, ytd, calendar, facts, filings):
                 quality_flag="Cambio de etiqueta verificado en dos comparativos posteriores")
 
 
+def declared_sale(row, current, first, total, facts):
+    """A separate quarter can use the *same* headline as its own filing's YTD.
+
+    The entire arithmetic proof is for the cumulative amount. The individual
+    quarter is a distinct, directly reported fact. Never overwrite it with
+    the residual if the two disagree.
+    """
+    tag = total["tag"]
+    units = (facts or {}).get("facts", {}).get("us-gaap", {}).get(tag, {}).get("units", {})
+    direct = [(unit, f) for unit, items in units.items() for f in items
+              if f.get("accn") == current.accession and f.get("start") == row.get("start")
+              and f.get("end") == current.end and f.get("val") is not None
+              and not f.get("segment") and not f.get("scenario")]
+    if not direct:
+        return False
+    line = current.headlines.get(first)
+    if line and line.layout and '"sole_source"' in line.layout:
+        from statement_evidence import exclusive_controls
+        if not exclusive_controls(line, row["start"], current.end, facts["facts"]["us-gaap"]):
+            row["status"] = "ventas_individuales_sin_confirmar"
+            return True
+    values = {Decimal(str(i["val"])) for unit, i in direct}
+    if (not line or line.tag != tag or first >= row["start"] or len(values) != 1
+            or any((unit, i.get("form"), i.get("filed"), str(i.get("fy")), i.get("fp"))
+                   != ("USD", line.form, line.filed, *line.focus) for unit, i in direct)
+            or any(not v.is_finite() or v < 0 or v == Decimal(total["value"]) != 0 for v in values)):
+        row["status"] = "ventas_individuales_sin_confirmar"
+        return True
+    row.update(total)
+    row.update(value=str(values.pop()), sales_basis_start=first, sales_basis_value=total["value"],
+               value_evidence="Trimestre reportado con la misma etiqueta del ingreso acumulado verificado en este informe.")
+    return True
+
+
 def derive_quarter(row, current, previous, first, *, calendar=None, facts=None, filings=()):
     """Residual only for additive monetary concepts with matching annual and YTD facts."""
     fourth = row["period"] == "Q4"
@@ -1159,11 +1259,18 @@ def derive_quarter(row, current, previous, first, *, calendar=None, facts=None, 
     total = select_value(current, account, first)
     ytd = select_value(previous, account, first)
     required = "calculado_componentes" if account == "bank_income" else "observado"
+    if account == "revenue" and total.get("tag") in SALES:
+        # A direct disclosure takes priority. Any residual across amendments
+        # still needs identical facts in every version of both reports.
+        if declared_sale(row, current, first, total, facts):
+            return
     if total["status"] != required:
         if fourth:
             row.update(total)
         return
     if not amended and account == "revenue" and ytd["status"] == "observado" and total["tag"] != ytd["tag"]:
+        if match_disclosure(row, current, previous, first, total, ytd, facts, filings):
+            return
         # A duplicate tag can bridge the two reports only when it represents
         # exactly the selected headline amount at BOTH dates.
         for key in ("revenues_total", "bank_total", "contract_revenue", "net_sales", "contract_revenue_incl_tax"):
@@ -1171,8 +1278,15 @@ def derive_quarter(row, current, previous, first, *, calendar=None, facts=None, 
             if (a["status"] == b["status"] == "observado"
                     and Decimal(a["value"]) == Decimal(total["value"])
                     and Decimal(b["value"]) == Decimal(ytd["value"])):
-                total.update(a)
-                ytd.update(b)
+                # A bridge must use one and the same raw concept. Do not
+                # carry another concept's statement proof into the result.
+                if total["tag"] in SALES or ytd["tag"] in SALES:
+                    total = {**a, "value_evidence": (
+                        f"{a['tag']} coincide con el ingreso principal en ambos acumulados.")}
+                    ytd = b
+                else:
+                    total.update(a)
+                    ytd.update(b)
                 break
     confirmation = None
     if (calendar and fourth and account == "revenue" and not amended and ytd["status"] == "observado"
@@ -1206,17 +1320,19 @@ def derive_quarter(row, current, previous, first, *, calendar=None, facts=None, 
                    ytd_filing_url=filing_url(row["cik"], current.accession),
                    value_evidence="Se restó el acumulado anterior presentado en el mismo informe.")
     difference = Decimal(total["value"]) - Decimal(chosen["value"])
-    if (account in ("revenue", "revenues_total", "contract_revenue", "net_sales",
+    if (account in ("revenue", "revenues_total", "contract_revenue", "net_sales", "goods_sales", "service_sales",
                     "contract_revenue_incl_tax", "bank_total", "bank_income") and difference < 0):
         row["status"] = "ingreso_t4_no_verificado" if fourth else "ingreso_trimestral_no_verificado"
         return
     row.update(total)
+    if amended and proof not in (row.get("value_evidence") or ""):
+        row["value_evidence"] = " ".join(filter(None, (proof, row.get("value_evidence"))))
     if confirmation:
         row.update(confirmation)
     if account == "bank_income":
         row["ytd_component_inputs"] = chosen["component_inputs"]
     if account == "revenue":
-        for field in ("statement_tag", "statement_file", "statement_row"):
+        for field in ("statement_tag", "statement_file", "statement_row", "sales_proof"):
             row[f"prior_{field}"] = ytd.get(field)
         if ytd.get("quality_flag"):
             row["quality_flag"] = " · ".join(dict.fromkeys(filter(
@@ -1292,7 +1408,8 @@ def check_quarter_scales(rows, facts, filings, calendar, as_of):
     def discard(row, detail):
         row.update(dict.fromkeys(CONFIRMATION_FIELDS))
         row.update(status="escala_acumulados_incompatible", value=None, tag=None, unit=None,
-                   quality_flag=None, value_evidence=f"Cálculo descartado. {detail}")
+                   sales_proof=None, prior_sales_proof=None, quality_flag=None,
+                   value_evidence=f"Cálculo descartado. {detail}")
 
     for (tag, start, end), uses in targets.items():
         for row, report, amount in uses:
@@ -1384,6 +1501,13 @@ def extract_statements(cik, facts, filings, years, accounts, as_of, periods=PERI
                             else:
                                 derive_quarter(row, report, previous, first, calendar=calendar, facts=facts,
                                                filings=filings)
+                                if row.get("ytd_start") and row["value"] is not None:
+                                    for part, i in ((report, position), (previous, position - 1)):
+                                        source = part.starts.get(CUMULATIVE[i])
+                                        if (source and source[1].startswith(SHARED_START)
+                                                and source[1] not in (row["period_evidence"] or "")):
+                                            row["period_evidence"] = " ".join(filter(None, (
+                                                row["period_evidence"], source[1])))
                 rows.append(row)
     check_quarter_scales(rows, facts, filings, calendar, as_of)
     return rows

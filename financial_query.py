@@ -7,9 +7,9 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import pandas as pd
 
 from annual_data import (ACCOUNTS, BASIC, BALANCE_FIELDS, CALCULATED, CHECK_FIELDS, CONFIRMATION_FIELDS,
-                         HISTORY_FIELDS, REPORT_PERIOD, REVENUE_BASES, REVENUE_COMPARISONS, filing_url,
+                         HISTORY_FIELDS, REPORT_PERIOD, REVENUE_LABELS, REVENUE_COMPARISONS, filing_url,
                          missing_rows)
-from ifrs_data import IFRS_ACCOUNTS
+from ifrs_data import IFRS_ACCOUNTS, IFRS_CORE
 from sector_data import BANK_DIFFERENCE, COMPONENT_FIELDS
 from rounding import COMPATIBLE, PROOF as PRECISION_PROOF, classify
 from precision_index import ARCHIVE as PRECISION_ARCHIVE, DECIMALS
@@ -38,6 +38,7 @@ REASONS = {
     "sin_10q_identificado": "Sin 10-Q identificable para ese trimestre al corte",
     "cuenta_ausente": "Existe el informe. Falta la etiqueta de esta cuenta en Company Facts",
     "periodo_incompatible": "La etiqueta existe con otra duración o fecha de inicio",
+    "ventas_individuales_sin_confirmar": "El importe trimestral de ventas requiere confirmar su periodo o su unidad",
     "cierre_sin_confirmar": "El cierre del informe difiere del índice y no se pudo confirmar con los acumulados",
     "unidad_incompatible": "La cuenta está en otra unidad o moneda",
     "valor_ambiguo": "Hay importes distintos para el mismo concepto y periodo",
@@ -77,7 +78,8 @@ def apply_policy(frame, allow_calculated=True):
         mask = frame.status.isin(CALCULATED)
         values = ["value", "unit", "tag", "taxonomy", "annual_value", "ytd_value",
                   "ytd_start", "ytd_end", "ytd_accession", "ytd_filed", "ytd_filing_url"]
-        frame.loc[mask, values + [c for c in (*BALANCE_FIELDS, *COMPONENT_FIELDS, *CHECK_FIELDS, "cumulative_value") if c in frame]] = None
+        extra = (*BALANCE_FIELDS, *COMPONENT_FIELDS, *CHECK_FIELDS, "cumulative_value", "entity_evidence")
+        frame.loc[mask, values + [c for c in extra if c in frame]] = None
         frame.loc[mask, "status"] = "solo_reportados"
     if "first_sec_filing" in frame:
         first = pd.to_numeric(frame.first_sec_filing.astype("string").str[:4], errors="coerce")
@@ -94,6 +96,7 @@ def live_coverage(frame, periods):
         BANK_DIFFERENCE, regex=False, na=False) if "quality_flag" in available else False)
     grouped = available.groupby("account")
     result = grouped.agg(available=("cik", "size"), issuers=("cik", "nunique"),
+                         issuer_ids=("cik", lambda ids: ",".join(sorted(set(ids.astype(str))))),
                          calculated=("calculated", "sum"), single_tag=("tag", "first"),
                          bank_difference=("bank_difference", "any"))
     result.loc[grouped.tag.nunique(dropna=False).ne(1), "single_tag"] = None
@@ -113,7 +116,9 @@ def account_coverage(coverage, total):
     tag = counts.at["revenue", "single_tag"]
     alias = None
     if total and pd.notna(tag) and counts.at["revenue", "available"] == total:
-        for key in ("contract_revenue", "revenues_total", "net_sales", "contract_revenue_incl_tax", "bank_total"):
+        for key in ("contract_revenue", "revenues_total", "net_sales", "contract_revenue_incl_tax", "bank_total",
+                    "goods_sales", "service_sales", "real_estate_revenue", "operating_leases", "regulated_revenue",
+                    "utility_revenue"):
             if (ACCOUNTS[key][2] == (tag,) and counts.at[key, "available"] == total
                     and pd.notna(counts.at[key, "single_tag"]) and counts.at[key, "single_tag"] == tag
                     and counts.at[key, "calculated"] == counts.at["revenue", "calculated"]):
@@ -133,7 +138,7 @@ RELATED = {
 
 
 def suggested_accounts(counts):
-    """Keep partially available originals. Never splice alternatives into the same series."""
+    """Rank related series in the expanded list, keeping partial originals accessible."""
     n = counts.available.to_dict()
     selected = {key for key in BASIC if n[key]}
     for main, choices in RELATED.items():
@@ -221,7 +226,7 @@ def csv_for(frame, header=True):
     if "joint_cik" in export:
         export.loc[export.joint_cik.notna(), "ticker"] = ""
     export["cuenta"] = export.account.map({a: spec[0] for a, spec in ACCOUNTS.items()})
-    export["definicion_ingresos"] = export.tag.map(REVENUE_BASES)
+    export["definicion_ingresos"] = export.tag.map(REVENUE_LABELS)
     export["motivo"] = export.status.map(status_label)
     export["etiquetas_buscadas"] = export.account.map({a: " | ".join(spec[2]) for a, spec in ACCOUNTS.items()})
     first = ["ticker", "cik", "company", "fiscal_year", "period", "cuenta", "value", "unit", "motivo"]
@@ -246,13 +251,14 @@ def validate_grid(rows, ciks, years, periods, accounts):
         raise ValueError("El panel no contiene exactamente las empresas, periodos y cuentas solicitados.")
 
 
-def ifrs_panel(rows, issuers, years, cutoff):
+def ifrs_panel(rows, issuers, years, cutoff, *, legacy=False):
     """Preserve every selected foreign filer, including known source gaps.
 
     Company Facts can be absent even when Submissions lists a 20-F or 40-F.
     Only a documented issuer-wide gap may explain a missing CIK. A truncated
     series, a failed request or a missing period in an existing grid is an error.
     """
+    definitions = IFRS_CORE if legacy else IFRS_ACCOUNTS
     codes = issuers.cik.tolist()
     if len(codes) != len(set(codes)) or issuers.foreign_forms.isna().any():
         raise ValueError("El catálogo de declarantes extranjeros es inconsistente.")
@@ -265,11 +271,11 @@ def ifrs_panel(rows, issuers, years, cutoff):
                 raise ValueError("Falta un declarante en el panel IFRS sin una causa verificada.")
             fields = {k: getattr(issuer, k, None) for k in
                       ("first_sec_filing", "foreign_forms", "sic", "sicDescription", "source_sha256")}
-            for row in missing_rows(issuer.cik, years, IFRS_ACCOUNTS, cutoff, status):
+            for row in missing_rows(issuer.cik, years, definitions, cutoff, status):
                 gaps.append(row | fields | {"taxonomy": "ifrs-full"})
         missing = pd.DataFrame.from_records(gaps, columns=rows.columns).astype(rows.dtypes.to_dict())
         rows = pd.concat([rows, missing], ignore_index=True)
-    validate_grid(rows, codes, years, ("FY",), IFRS_ACCOUNTS)
+    validate_grid(rows, codes, years, ("FY",), definitions)
     if not (rows.taxonomy.eq("ifrs-full") & rows.as_of.eq(cutoff)).fillna(False).all():
         raise ValueError("La norma o el corte del panel IFRS es incompatible.")
     return rows
@@ -693,8 +699,29 @@ def ifrs_export(frame):
             "accession", "filing_url", "as_of", "source", "source_version", "source_sha256", "queried_at",
             "catalog_version", "sic", "sicDescription", *HISTORY_FIELDS, *BALANCE_FIELDS,
             "source_check", "reported_fy", "reported_fp", "period_evidence", "comparative_value",
-            "comparative_accession", "comparative_filed", "comparative_url"]
+            "comparative_accession", "comparative_filed", "comparative_url", "entity_evidence"]
     return data[[c for c in cols if c in data]]
+
+
+def ifrs_choices(data):
+    """One annual list for the whole IFRS panel. Keep every issuer of the original series."""
+    counts = data.groupby("account", observed=True).value.count().to_dict()
+    options = [k for k in IFRS_ACCOUNTS if k in counts and (counts[k] or k in IFRS_CORE)]
+    selected = ["Assets", "Liabilities", "Equity", "CashAndCashEquivalents",
+                "Revenue", "ProfitLossFromOperatingActivities", "ProfitLoss"]
+    issuers = data.loc[data.value.notna()].groupby("account", observed=True).cik.agg(set).to_dict()
+    operating, pretax = selected[5], "ProfitLossBeforeTax"
+    if (counts.get(pretax, 0) > counts.get(operating, 0)
+            and issuers.get(operating, set()) <= issuers.get(pretax, set())):
+        selected[5] = pretax
+    if not counts.get("Revenue"):
+        sources = ("RevenueFromContractsWithCustomers", "InsuranceRevenue",
+                   "InterestRevenueCalculatedUsingEffectiveInterestMethod")
+        nonempty = [k for k in sources if counts.get(k)]
+        if nonempty:
+            selected[4] = max(nonempty, key=lambda k: (len(issuers[k]), counts[k]))
+    default = [k for k in selected if counts.get(k)] or [k for k in options if counts[k]][:7]
+    return counts, options, default
 
 
 def ifrs_table(data):
@@ -706,7 +733,7 @@ def ifrs_table(data):
     display.loc[display.status.isin(CALCULATED), "importe"] += " *"
     display.loc[scale_warnings(data), "importe"] += " ⚠"
     wide = display.pivot(index=index, columns="account", values="importe")
-    wide = wide.reindex(columns=IFRS_ACCOUNTS)
+    wide = wide.reindex(columns=[k for k in IFRS_ACCOUNTS if k in wide.columns])
     wide.insert(0, "Moneda", groups.unit.first().fillna("—"))
     if "revision" in data and data.revision.notna().any():
         review = data.loc[data.revision.notna(), index + ["account"]].copy()

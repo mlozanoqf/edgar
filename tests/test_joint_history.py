@@ -86,6 +86,12 @@ class SeparateRegistrants(unittest.TestCase):
                 self.assertEqual({r["value"] for r in files[-1] if r["value"]}, {"200"})
                 app.toggle[0].set_value(False).run()
                 self.assertEqual({r["value"] for r in files[-1] if r["value"]}, {"100"})
+                old = AppTest.from_file(str(Path(__file__).parents[1] / "app.py"), default_timeout=30)
+                old.query_params.update(desde="2024", hasta="2024")
+                old.run()
+                self.assertFalse(old.exception)
+                self.assertTrue(any("Historial separado de otro CIK" in label for label in old.multiselect[0].options))
+                self.assertIn("0 con datos", " ".join(item.value for item in old.markdown))
             meta["cofilers"]["links"][current][0]["joint_cik"] = "0000000002"
             with self.assertRaises(ValueError):
                 audit_cofilers(folder, meta)

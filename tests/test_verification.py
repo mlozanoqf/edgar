@@ -420,6 +420,96 @@ class Cases(unittest.TestCase):
         amounts[2]["val"] = 17
         self.assertIsNone(self.rows(["assets"], ["Q2"])[0]["value"])
 
+    def test_lower_cumulative_sales_warn_on_a_different_account_even_without_selecting_sales(self):
+        self.add(self.year, "Revenues", 110, YEAR)
+        self.add(self.three, "Revenues", 140, YEAR)
+        self.add(self.year, "OperatingIncomeLoss", -23, YEAR)
+        self.add(self.three, "OperatingIncomeLoss", -18, YEAR)
+        for periods in (["Q4"], PERIODS):
+            rows = self.rows(["operating_income"], periods)
+            counts = self.verify(rows)
+            self.assertEqual(counts["declining_sales_residuals"], 1)
+            last, = [row for row in rows if row["period"] == "Q4"]
+            self.assertEqual((last["value"], last["status"]), ("-5", "calculado_q4"))
+            self.assertIn("Revenues, de 140 a 110 USD", last["quality_flag"])
+            self.assertEqual(annotate(pd.DataFrame([last])).iloc[0].estado_dato, "Revisar")
+            self.assertFalse(any(row["quality_flag"] for row in rows if row["period"] != "Q4"))
+        self.add(self.year, "OperatingIncomeLoss", -5, "2024-10-01")
+        rows = self.rows(["operating_income"], ["Q4"])
+        self.assertFalse(self.verify(rows)["declining_sales_residuals"])
+        self.assertEqual(rows[0]["status"], "observado")
+
+    def test_decline_warning_needs_a_common_concept_and_both_exact_intervals(self):
+        self.add(self.year, "OperatingIncomeLoss", 10, YEAR)
+        self.add(self.three, "OperatingIncomeLoss", 9, YEAR)
+        self.add(self.three, NET, 280, YEAR)
+        self.add(self.year, "Revenues", 200, YEAR)
+        self.add(self.year, NET, 200, YEAR, unit="EUR")
+        self.add(self.year, NET, 200, "2024-01-02")
+        self.add(self.year, NET, 200, YEAR, segment="product")
+
+        def check():
+            return self.verify(self.rows(["operating_income"], ["Q4"]))["declining_sales_residuals"]
+
+        self.assertFalse(check())
+        self.add(self.year, NET, 200, YEAR)
+        self.assertEqual(check(), 1)
+        self.add(self.three, "Revenues", 100, YEAR)
+        self.assertFalse(check())
+
+    def test_decline_warning_skips_a_prior_period_represented_in_the_same_report(self):
+        self.add(self.year, NET, 120, YEAR)
+        self.add(self.three, NET, 180, YEAR)
+        self.add(self.year, "OperatingIncomeLoss", 29, YEAR)
+        self.add(self.three, "OperatingIncomeLoss", 16, YEAR)
+        self.add(self.year, "OperatingIncomeLoss", 13, YEAR, end=self.three["end"])
+        rows = self.rows(["operating_income"], ["Q4"])
+        self.assertFalse(self.verify(rows)["declining_sales_residuals"])
+        self.assertEqual((rows[0]["value"], rows[0]["ytd_accession"]), ("16", self.year["accn"]))
+        self.assertEqual(rows[0]["original_ytd_value"], "16")
+
+    def test_amendment_interval_is_not_confirmed_by_an_equal_amount(self):
+        self.add(self.year, NET, 110, YEAR)
+        original = self.add(self.year, NET, 40, "2024-10-02")
+        revised = self.report(2024, "FY", self.year["end"], "2025-03-02", "10-K/A")
+        self.add(revised, NET, 110, YEAR)
+        self.add(revised, NET, 40, "2024-10-01")
+        rows = self.rows(periods=["FY", "Q4"])
+        checks = self.verify(rows)
+        self.assertEqual(checks["amendment_interval_alerts"], 1)
+        annual, last = rows
+        self.assertIsNone(annual["quality_flag"])
+        self.assertEqual((last["value"], last["start"], last["status"]), ("40", "2024-10-01", "observado"))
+        for text in (self.year["accn"], revised["accn"], original["start"], last["start"]):
+            self.assertIn(text, last["quality_flag"])
+        result = annotate(pd.DataFrame(rows))
+        self.assertEqual(result.estado_dato.tolist(), ["Reportado", "Revisar"])
+        self.assertIn("Company Facts", result.revision.iloc[-1])
+        # An earlier cutoff cannot inherit a warning from an amendment.
+        day = "2025-02-20"
+        past = self.rows(periods=["FY"], cutoff=day)
+        self.assertFalse(self.verify(past, day=day)["amendment_interval_alerts"])
+        self.assertEqual(past[0]["accession"], self.year["accn"])
+
+    def test_amendment_compares_one_issuer_tag_currency_and_duration(self):
+        amended = self.report(2024, "Q2", self.two["end"], "2024-09-10", "10-Q/A")
+        self.add(amended, NET, 70, YEAR)
+        self.add(amended, NET, 38, "2024-04-01")
+        self.add(self.two, NET, 75, YEAR)  # two quarters, no date conflict
+        self.add(self.two, NET, 38, "2024-04-02", unit="EUR")
+        self.add(self.two, NET, 38, "2024-04-02", segment="product")
+        self.add(self.two, "NetIncomeLoss", 38, "2024-04-02")
+        self.add(self.year, NET, 38, "2024-04-02", end=self.two["end"])
+        pair = self.rows(periods=["H1", "Q2"])
+        self.assertEqual([r["value"] for r in pair], ["70", "38"])
+        self.assertFalse(self.verify(pair)["amendment_interval_alerts"])
+        self.add(self.two, NET, 39, "2024-04-02")
+        pair = self.rows(periods=["H1", "Q2"])
+        self.assertEqual(self.verify(pair)["amendment_interval_alerts"], 1)
+        self.assertIn("2024-04-02", pair[1]["quality_flag"])
+        self.add(self.two, NET, 39, "2024-04-01")
+        self.assertFalse(self.verify(self.rows(periods=["Q2"]))["amendment_interval_alerts"])
+
     def test_verify_each_unchanged_amended_operand_and_keep_all_evidence(self):
         original_nine = self.add(self.three, NET, 70, YEAR)
         original_total = self.add(self.year, NET, 110, YEAR)

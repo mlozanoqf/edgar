@@ -12,6 +12,7 @@ from period_evidence import amounts_at, matching_balances, one_year, possible_le
 
 
 PROOF = "Secuencia fiscal verificada"
+ADJACENT = "Año contiguo confirmado por"
 ANNUAL_PROOF = "Ejercicio repetido verificado"
 QUARTERS = ("Q1", "Q2", "Q3")
 YTD = ("Q1", "H1", "9M")
@@ -256,6 +257,37 @@ def recover_annual_blocks(calendar, errors, rejected, reports, focus, taxonomy, 
         calendar.update(proposed)
 
 
+def adjacent_proof(group, year, original, targets, labels, previous, focus, taxonomy, anchors):
+    """Check a stray prior-year label without ever displacing a quarter.
+
+    Both annual labels must already be settled. All four subsequent
+    disclosures must repeat the opening balance and one main income item
+    must reconcile at every interim close in the same currency.
+    """
+    before, q1, q2, q3, annual = group
+    if (previous is not before or focus[before.accession] != {(year - 1, "FY")}
+            or before.reported_fy != year - 1 or annual.reported_fy != year
+            or any(r.original_end or r.transition_end for r in group)
+            or not any(original) or any(old and old != target for old, target in zip(original, targets))
+            or not all(label and label[0] in (year - 1, year) for label in labels)
+            or not any(label[0] == year - 1 and not old for label, old in zip(labels, original))):
+        return
+    initial = matching_balances(taxonomy, before.accession, before.form, before.filed, "USD",
+                                "LiabilitiesAndStockholdersEquity", (before.end,), (str(year - 1), "FY"))
+    if (not initial or not initial[before.end]
+            or any(paired_balances(item, before, taxonomy, focus).get(before.end) != initial[before.end]
+                   for item in group[1:])):
+        return
+    start = next_day(before.end)
+    first, half, nine, total = [amounts_at(r, start) for r in group[1:]]
+    second = amounts_at(q2, next_day(q1.end))
+    third = amounts_at(q3, next_day(q2.end))
+    for tag in sorted(anchors & first.keys() & second.keys() & third.keys() & total.keys()):
+        if (first[tag] and second[tag] and third[tag] and first[tag] + second[tag] == half.get(tag)
+                and half[tag] + third[tag] == nine.get(tag)):
+            return f"{ADJACENT} {tag} en USD y los cinco balances."
+
+
 def recover_quarters(calendar, errors, rejected, reports, focus, taxonomy, anchors, duration_tags,
                      control_dates, conflicting_closes):
     """Reconcile the physical sequence with labels after the normal calendar has been built.
@@ -302,10 +334,14 @@ def recover_quarters(calendar, errors, rejected, reports, focus, taxonomy, ancho
             switch = confirm_numbering(year, before, annual, calendar, reports, focus, taxonomy, anchors)
             if not switch or any(k and k[0] not in (year-1, year) for k in original):
                 continue
-        chain = None
-        if (all(supported) and all(k and k[0] in ((year-1, year) if switch else (year,)) for k in labels)
-                and not any(before.end < d <= annual.end for d in control_dates)):
-            chain = quarter_chain(before, quarters, annual, anchors)
+        chain = adjacent = None
+        if all(supported) and not any(before.end < d <= annual.end for d in control_dates):
+            if all(k and k[0] in ((year-1, year) if switch else (year,)) for k in labels):
+                chain = quarter_chain(before, quarters, annual, anchors)
+            elif not switch and not any(k in errors for k in targets):
+                adjacent = adjacent_proof(group, year, original, targets, labels, previous, focus, taxonomy, anchors)
+                if adjacent:
+                    chain = quarter_chain(before, quarters, annual, anchors)
         if changed_year and not chain:
             continue
         actions = {}
@@ -321,7 +357,7 @@ def recover_quarters(calendar, errors, rejected, reports, focus, taxonomy, ancho
             sequence = ", ".join(f"{v.end} ({v.accession})" for v in group)
             note = (f"{PROOF} para {r.accession}. Declarado {label[0]} {label[1]}, asignado {year} {key[1]}. "
                     f"Balances comparativos en USD. {sequence}. {proof}")
-            actions[key] = r, label, " ".join(filter(None, (note, switch)))
+            actions[key] = r, label, " ".join(filter(None, (note, switch, adjacent if chain else None)))
         if not actions or any(old and old != k and k not in actions for k, old in zip(targets, original)):
             continue
         if any(old and old[0] != year and old[1] != k[1] for k, old in zip(targets, original)):

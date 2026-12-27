@@ -51,6 +51,43 @@ SECTOR_ACCOUNTS["bank_income"] = (
     "Ingresos bancarios (margen + otros)", "duration", ("InterestIncomeExpenseNet", "NoninterestIncome")
 )
 
+# One definition, one series. These are independent of the filing calendar
+# and remain available for any SIC with actual facts, including mixed panels.
+ADDITIONAL = {
+    "net_assets": ("Activos netos", "instant", ("AssetsNet",)),
+    "partners_consolidated": ("Capital de socios con participación no controladora", "instant",
+                              ("PartnersCapitalIncludingPortionAttributableToNoncontrollingInterest",)),
+    "cash_investments": ("Efectivo, equivalentes e inversiones a corto plazo", "instant",
+                         ("CashCashEquivalentsAndShortTermInvestments",)),
+    "cash_federal_funds": ("Efectivo, equivalentes y fondos federales vendidos", "instant",
+                           ("CashCashEquivalentsAndFederalFundsSold",)),
+    "cash_equivalents": ("Equivalentes de efectivo", "instant", ("CashEquivalentsAtCarryingValue",)),
+    "noncurrent_liabilities": ("Pasivos no circulantes", "instant", ("LiabilitiesNoncurrent",)),
+    "goods_sales": ("Ventas netas de bienes", "duration", ("SalesRevenueGoodsNet",)),
+    "service_sales": ("Ventas netas de servicios", "duration", ("SalesRevenueServicesNet",)),
+    "goods_cost": ("Costo de bienes vendidos", "duration", ("CostOfGoodsSold",)),
+    "goods_services_cost": ("Costo de bienes y servicios vendidos", "duration", ("CostOfGoodsAndServicesSold",)),
+    "total_costs": ("Costos y gastos", "duration", ("CostsAndExpenses",)),
+    "operating_costs": ("Costos y gastos operativos", "duration", ("OperatingCostsAndExpenses",)),
+    "real_estate_revenue": ("Ingresos inmobiliarios netos", "duration", ("RealEstateRevenueNet",)),
+    "operating_leases": ("Ingresos por arrendamientos operativos", "duration",
+                         ("OperatingLeasesIncomeStatementLeaseRevenue",)),
+    "regulated_revenue": ("Ingresos operativos regulados", "duration", ("RegulatedOperatingRevenue",)),
+    "utility_revenue": ("Ingresos operativos regulados y no regulados", "duration",
+                        ("RegulatedAndUnregulatedOperatingRevenue",)),
+    "interest_revenue": ("Ingresos por intereses operativos", "duration", ("InterestIncomeOperating",)),
+    "interest_dividends": ("Intereses y dividendos operativos", "duration", ("InterestAndDividendIncomeOperating",)),
+    "investment_interest": ("Intereses de inversiones", "duration", ("InvestmentIncomeInterest",)),
+    "fund_income": ("Resultado neto de inversiones", "duration", ("NetInvestmentIncome",)),
+    "brokerage": ("Comisiones de intermediación", "duration", ("BrokerageCommissionsRevenue",)),
+    "limited_partner_income": ("Resultado asignado a socios limitados", "duration",
+                               ("NetIncomeLossAllocatedToLimitedPartners",)),
+    "pretax_before_investments": ("Resultado antes de impuestos e inversiones por método de participación",
+                                  "duration", (PRETAX_BEFORE_INVESTMENTS,)),
+    "continuing_income": ("Resultado de operaciones continuas", "duration", ("IncomeLossFromContinuingOperations",)),
+}
+SECTOR_ACCOUNTS.update(ADDITIONAL)
+
 
 def verified_bank_sum(inputs):
     """An explicitly labelled subtotal, not a substitute for an issuer's reported total."""

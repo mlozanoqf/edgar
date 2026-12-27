@@ -8,28 +8,33 @@ from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 import hashlib
+import json
 from io import BufferedReader
 import re
 from struct import pack, unpack
 from zipfile import BadZipFile
 
 import pandas as pd
+
+import num_review
 import pyarrow as pa
 import pyarrow.parquet as pq
 import requests
 
-from annual_data import FLOW_TAGS
+from annual_data import ACCOUNTS
 from period_evidence import possible_length
 from sec_notes import LISTING, MEMBERS, archives, request, tables
 from statement_evidence import rounded_end
 
 FILE = "precision.parquet"
-POLICY = 1
+POLICY = 2
 KEY = ["cik", "form", "filed", "accession", "tag", "start", "end"]
 DECIMALS = "decimales_xbrl"
 ARCHIVE = "archivo_precision_sec"
 COLUMNS = [*KEY, "amount", DECIMALS, ARCHIVE]
 SCHEMA = pa.schema([(col, pa.string()) for col in COLUMNS])
+# Cover all displayed flows without changing the inputs to fiscal date recovery.
+FLOW_TAGS = frozenset(t for _, kind, tags in ACCOUNTS.values() if kind == "duration" for t in tags)
 TAGS = {k.encode("ascii") for k in FLOW_TAGS}
 NUM_FIELDS = "adsh tag version ddate qtrs uom dimh iprx value footnote footlen dimn coreg durp datp dcml".split()
 
@@ -119,39 +124,41 @@ def read_archive(bundle, name):
         if len(row) != len(header):
             continue
         acc, code, form, filed, period = (row[i] for i in columns)
-        if form not in (b"10-K", b"10-Q") or not re.fullmatch(rb"[0-9]{1,10}", code):
+        if form not in (b"10-K", b"10-Q", b"10-K/A", b"10-Q/A") or not re.fullmatch(rb"[0-9]{1,10}", code):
             continue
         if acc in submissions:
             raise ValueError("Presentación repetida en SUB.")
         submissions[acc] = (code.decode().zfill(10), form.decode(), date.fromisoformat(filed.decode()).isoformat(),
                             period, acc.decode())
 
+    contexts = num_review.Contexts()
+
     def observations():
         source = lines(MEMBERS[1])
         if next(source).decode("utf-8-sig").strip().split("\t") != NUM_FIELDS:
             raise ValueError("La estructura de NUM cambió.")
         for raw in source:
-            # Most of NUM covers notes, dimensions and unrelated forms.
-            # Check accession and tag before splitting or decoding those rows.
-            if raw[:20] not in submissions or raw[21:raw.find(b"\t", 21)] not in TAGS:
+            if raw[:20] not in submissions:
                 continue
             fields = raw.rstrip(b"\r\n").split(b"\t")
-            if (len(fields) != len(NUM_FIELDS) or fields[0] != raw[:20] or fields[1] not in TAGS
+            if (len(fields) != len(NUM_FIELDS) or fields[0] != raw[:20]
                     or not fields[2].startswith(b"us-gaap/") or fields[5] != b"USD"
                     or fields[6] != b"0x00000000" or fields[11] != b"0" or fields[12]):
                 continue
             cik, form, filed, period, acc = submissions[fields[0]]
-            if fields[3] == period:
+            contexts.add(fields)
+            if fields[1] in TAGS and fields[3] == period and form in ("10-K", "10-Q"):
                 yield (cik, form, filed, acc, *(fields[i].decode("ascii") for i in (1, 3, 4, 8, 13, 14, 15)))
 
     table = compile_precision(observations(), name)
+    table = table.replace_schema_metadata(contexts.metadata(submissions, name))
     return table, {"rows": len(table), **digests}
 
 
 def save_index(path, chunks, sources):
     if not chunks:
         return None
-    data = pa.concat_tables(chunks)
+    data = pa.concat_tables(chunks).replace_schema_metadata(num_review.merged(chunks, sources))
     if len(data) != sum(s["rows"] for s in sources.values()):
         raise ValueError("El índice de precisión no coincide con las tablas SEC.")
     data = data.sort_by([("cik", "ascending"), ("accession", "ascending"), ("tag", "ascending")])
@@ -209,17 +216,51 @@ def prepare_precision(path, cutoff, contact, previous=None):
     return save_index(path, chunks, sources)
 
 
+def joint_precision(row):
+    """Match a numeric precision to its own XML context, never by amount alone."""
+    from registrant_index import ACCESSION, CIK, DATA, XML
+    try:
+        role = json.loads(row.entity_evidence)[row.accession]
+        witness = role["precision"]
+        prefix = DATA + "/"
+        path, folder, name = role["xml"].removeprefix(prefix).split("/")
+        if (role["cik"] == row.cik and CIK.fullmatch(row.cik) and ACCESSION.fullmatch(row.accession)
+                and role["xml"].startswith(prefix) and path.isdigit() and folder == row.accession.replace("-", "")
+                and (XML.fullmatch(name) or (name == row.accession + "-xbrl.zip" and role.get("inline_document")))
+                and re.fullmatch(r"[0-9a-f]{64}", role["sha256"])
+                and witness["context"] in role["contexts"] and row.unit == "USD" and row.taxonomy == "us-gaap"
+                and all(witness[k] == getattr(row, k) for k in ("tag", "unit", "start", "end", "form", "filed"))
+                and row.value == witness["amount"]
+                and re.fullmatch(r"INF|0|-(?:[1-9]|1[0-2])", witness["decimals"])):
+            return witness["decimals"], role["xml"]
+    except (ValueError, TypeError, AttributeError, KeyError):
+        pass
+    return None
+
+
 def attach_precision(frame, folder):
     """Join a bounded page of already selected facts. No amounts are taken from the index."""
     path = folder / FILE if folder else None
-    if not path or not path.is_file():
+    ready = path and path.is_file()
+    if not ready and ("entity_evidence" not in frame or not frame.entity_evidence.notna().any()):
         return frame
     for field in (DECIMALS, ARCHIVE):
         frame[field] = pd.Series(pd.NA, index=frame.index, dtype="string")
     mask = (frame.status.eq("observado") & frame.value.notna() & frame.start.notna()
             & frame.form.isin(("10-K", "10-Q")) & frame.taxonomy.eq("us-gaap")
             & frame.unit.eq("USD") & frame.tag.isin(FLOW_TAGS))
-    if not mask.any():
+    if "entity_evidence" in frame:
+        # NUM's unsegmented precision cannot identify the owner of a
+        # shared filing, even if two registrants report the same amount.
+        potential = mask & frame.entity_evidence.notna()
+        if potential.any():
+            positions = potential.fillna(False).to_numpy(dtype=bool).nonzero()[0]
+            selected = frame.loc[potential, KEY + ["unit", "taxonomy", "value", "entity_evidence"]]
+            checks = [joint_precision(row) or (None, None) for row in selected.itertuples(index=False)]
+            for i, field in enumerate((DECIMALS, ARCHIVE)):
+                frame.iloc[positions, frame.columns.get_loc(field)] = [item[i] for item in checks]
+        mask &= frame.entity_evidence.isna()
+    if not ready or not mask.any():
         return frame
     selected = frame.loc[mask, KEY + ["value"]].copy()
     selected["position"] = mask.fillna(False).to_numpy(dtype=bool).nonzero()[0]

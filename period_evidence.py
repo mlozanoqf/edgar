@@ -520,7 +520,68 @@ def comparative_boundary(groups, year, errors, prior, current, reports, taxonomy
     return day, proof
 
 
-def corroborate_periods(calendar, errors, facts, concepts, anchors, periods, opening):
+SHARED_START = "Inicio declarado en ambos informes"
+OPENING_LABEL = {"Q1": "Q1", "H1": "Q2", "9M": "Q3", "FY": "FY"}
+
+
+def corroborating_contexts(taxonomy, year, start, report, witness, duration_tags, anchors):
+    """A second filing can certify a stated opening date, never supply a value.
+
+    Recheck the actual focus, dates, units and unsegmented concepts of both
+    SEC reports. A contradicting balance or second plausible start is a veto.
+    """
+    before = (date.fromisoformat(start) - timedelta(days=1)).isoformat()
+    if report[0] == witness[0] or report[-1] == witness[-1]:
+        return None
+    ordered = sorted((report, witness), key=lambda x: list(OPENING_LABEL).index(x[-1]))
+    if not (ordered[0][2] < ordered[1][2] and ordered[0][3] < ordered[1][3]):
+        return None
+    total = "LiabilitiesAndStockholdersEquity"
+    acc, form, end, filed, window = witness
+    balances = matching_balances(taxonomy, acc, form, filed, "USD", total, (before, end),
+                                 (str(year), OPENING_LABEL[window]))
+    if not balances or min(balances.values()) <= 0:
+        return None
+    shared = []
+    for acc, form, end, filed, window in (report, witness):
+        finish = date.fromisoformat(end)
+        if (form != ("10-K" if window == "FY" else "10-Q") or end > filed
+                or (finish - date.fromisoformat(start)).days + 1 not in allowed_lengths(window)):
+            return None
+        values, sides = defaultdict(set), defaultdict(set)
+        for tag in duration_tags | {"Assets", total}:
+            for unit, items in taxonomy.get(tag, {}).get("units", {}).items():
+                for f in items:
+                    if (f.get("accn") != acc or f.get("segment") or f.get("scenario")
+                            or f.get("val") is None or f.get("end") not in (end, before)):
+                        continue
+                    if tag in ("Assets", total):
+                        if f.get("start"):
+                            return None
+                        sides[f["end"]].add(Decimal(str(f["val"])))
+                    elif (f["end"] != end or not f.get("start") or not possible_length(
+                            window, (finish - date.fromisoformat(f["start"])).days + 1)):
+                        continue
+                    elif f["start"] != start:
+                        return None
+                    else:
+                        values[tag].add(Decimal(str(f["val"])))
+                    if (unit != "USD" or (f.get("form"), f.get("filed"), str(f.get("fy")), f.get("fp")) != (
+                            form, filed, str(year), OPENING_LABEL[window])):
+                        return None
+        if (any(len(v) != 1 or not next(iter(v)).is_finite() for v in (*values.values(), *sides.values()))
+                or (before in sides and sides[before] != {balances[before]})
+                or (end in sides and next(iter(sides[end])) <= 0)):
+            return None
+        shared.append({k: next(iter(v)) for k, v in values.items() if next(iter(v)) != 0})
+    terms = shared[0].keys() & shared[1].keys()
+    if (not terms.intersection(anchors) or any(len({v[t] for t in terms}) < 2 for v in shared)):
+        return None
+    return (f"{SHARED_START} {start}. {report[0]} ({report[-1]}) y {witness[0]} ({witness[-1]}). "
+            f"Balance comparativo del {before} en {witness[0]}. Conceptos USD comunes " + ", ".join(sorted(terms)) + ".")
+
+
+def corroborate_periods(calendar, errors, facts, concepts, anchors, periods, opening, *, events=()):
     """Supplement the calendar only with direct, mutually consistent XBRL evidence.
 
     Never manufacture a date by subtracting an average quarter length. For a
@@ -533,7 +594,7 @@ def corroborate_periods(calendar, errors, facts, concepts, anchors, periods, ope
     taxonomy = facts["facts"].get("us-gaap", {})
     firsts = defaultdict(set)
     cumulative = {"FY": "FY", "Q1": "Q1", "Q2": "H1", "Q3": "9M"}
-    needs = []
+    needs, incomplete = [], []
     for (year, fp), report in calendar.items():
         window = cumulative[fp]
         if opening(calendar, year, window, report.end):
@@ -564,10 +625,11 @@ def corroborate_periods(calendar, errors, facts, concepts, anchors, periods, ope
             evidence = annual.period_evidence if boundary else f"Cierre fiscal previo {prior.end} en {prior.accession}"
         else:
             if (report.reported_fp or report.period_evidence
-                    or any(k < year and r.end > before for (k, _), r in calendar.items())
-                    or not matching_balances(taxonomy, report.accession, report.form, report.filed, "USD",
-                                             "LiabilitiesAndStockholdersEquity", (before, report.end),
-                                             (str(year), fp))):
+                    or any(k < year and r.end > before for (k, _), r in calendar.items())):
+                continue
+            if not matching_balances(taxonomy, report.accession, report.form, report.filed, "USD",
+                                     "LiabilitiesAndStockholdersEquity", (before, report.end), (str(year), fp)):
+                incomplete.append((year, window, report, start))
                 continue
             evidence = f"Balances comparativos conciliados del {before} y {report.end} en {report.accession}"
         firsts[year].add(start)
@@ -576,6 +638,29 @@ def corroborate_periods(calendar, errors, facts, concepts, anchors, periods, ope
     for year, window, report, start, evidence, tags in needs:
         if len(firsts[year]) == 1:
             report.starts[window] = (start, f"{evidence}. Inicio {start} ({window}) en {', '.join(sorted(tags))}.")
+
+    # During the first tagged year a filing can lack its comparative balance.
+    # Its start MUST still be present in its own durations, and independently
+    # confirmed by an original filing with both balanced comparative closes.
+    # Do not chain a recovery into the proof for another one.
+    if incomplete:
+        duration_tags = {t for k in duration_keys for t in concepts[k][2]}
+        for year, window, report, start in incomplete:
+            group = [r for (y, _), r in calendar.items() if y == year]
+            if (firsts[year] != {start} or any(y == year for y, _ in errors)
+                    or any(start <= d <= max(r.end for r in group) for d in events)
+                    or any(r.form.endswith("/A") or r.original_end or r.transition_end or r.period_evidence
+                           or r.reported_fp or r.reported_fy not in (None, year) for r in group)):
+                continue
+            for y, span, peer, since, _, _ in sorted(needs, key=lambda item: item[2].filed):
+                if y != year or since != start or span == window or span not in peer.starts:
+                    continue
+                proof = corroborating_contexts(
+                    taxonomy, year, start, (report.accession, report.form, report.end, report.filed, window),
+                    (peer.accession, peer.form, peer.end, peer.filed, span), duration_tags, anchor_tags)
+                if proof:
+                    report.starts[window] = (start, proof)
+                    break
 
     for (year, fp), report in calendar.items():
         if fp == "Q1":
@@ -616,8 +701,14 @@ def corroborate_periods(calendar, errors, facts, concepts, anchors, periods, ope
                 or not possible_length(cumulative[prior_key[1]], (date.fromisoformat(start) - date.fromisoformat(first)).days)
                 or any(first <= r.end < report.end and r.end >= start for r in calendar.values())):
             continue
-        report.starts[p] = (start, f"Trimestre desde {start} y acumulado desde {first} en {report.accession}. "
-                                    + ", ".join(sorted(overlap)) + ".")
+        proof = (f"Trimestre desde {start} y acumulado desde {first} en {report.accession}. "
+                 + ", ".join(sorted(overlap)) + ".")
+        # The amount is a standalone disclosure. Its fiscal anchor may still
+        # depend on a second filing when there is no previous quarter on file.
+        source = report.starts.get(window)
+        if source and source[1].startswith(SHARED_START):
+            proof += " " + source[1]
+        report.starts[p] = (start, proof)
 
 
 def confirm_annual_sequence(groups, errors, anchor_tags, transitions=()):

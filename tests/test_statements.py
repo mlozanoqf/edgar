@@ -204,6 +204,8 @@ class StatementTests(unittest.TestCase):
                 rows = select_periods(apply_policy(data, allow), QUARTERS).dropna(subset=["value"])
                 self.assertEqual(counts.available.to_dict(), rows.groupby("account").size().to_dict())
                 self.assertEqual(counts.issuers.to_dict(), rows.groupby("account").cik.nunique().to_dict())
+                self.assertEqual(counts.issuer_ids.to_dict(),
+                                 rows.groupby("account").cik.apply(lambda x: ",".join(sorted(set(x)))).to_dict())
                 self.assertEqual(counts.at["revenue", "available"], 8 if allow else 6)
 
     def test_release_install_and_failed_update_preserve_current_version(self):

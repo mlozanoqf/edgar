@@ -25,12 +25,21 @@ from annual_sources import (add_issuer_history, current_snapshot, DEFAULT_ROOT, 
                             get_json, has_statement_filing, issuer_catalog, issuer_history,
                             issuer_source_hash, valid_contact, wait_for_sec)
 from feed_alignment import Index, align
-from source_checks import VERIFICATION_POLICY, verify_sources
+from source_checks import VERIFICATION_POLICY, flag_num_conflicts, verify_sources
+import num_review
+import filing_consistency
 from period_evidence import FISCAL_POLICY
-from statement_evidence import INDEX_FILE, INDEX_POLICY, prepare_index, read_index
+from statement_evidence import INDEX_FILE, INDEX_POLICY, prepare_index, read_index, save_originals
+from filing_recovery import read_original, recover_originals
+import sales_focus
+import balance_focus
 from precision_index import FILE as PRECISION_FILE, prepare_precision
 from filing_identity import AMENDMENT
-from joint_history import JOINT_FILE, build_joint_history
+from joint_history import JOINT_FILE, build_joint_history, joint_candidates
+from instance_inventory import Inventory
+import registrant_index
+import registrant_live
+import registrant_scope
 
 BULK = "https://www.sec.gov/Archives/edgar/daily-index/xbrl/companyfacts.zip"
 SUBS = "https://www.sec.gov/Archives/edgar/daily-index/bulkdata/submissions.zip"
@@ -169,7 +178,7 @@ def unassigned_closes(rows, filings, first, last, as_of):
 
 def build(root, facts_path, subs_path, ticker_path, first, last, as_of, *,
           statement_index_path=None, presentation_archives=None, include_joint=False, precision=None,
-          load_api=None):
+          load_api=None, original_reader=None, calculations=None, registrants=None, check_report=None):
     if first > last or last > int(as_of[:4]) + 1:
         raise ValueError("Intervalo fiscal incompatible")
     root.mkdir(parents=True, exist_ok=True)
@@ -183,6 +192,7 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of, *,
             shutil.copyfile(statement_index_path, path)
             statement_index = read_index(path)
             presentation = {"policy": INDEX_POLICY, "archives": presentation_archives or {},
+                            "calculations": calculations or {},
                             "sha256": content_hash(path), "rows": pq.read_metadata(path).num_rows}
         precision_metadata = None
         if precision:
@@ -190,8 +200,20 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of, *,
             shutil.copyfile(source, stage / PRECISION_FILE)
             if content_hash(stage / PRECISION_FILE) != precision_metadata["sha256"]:
                 raise ValueError("Cambió el índice de precisión de la SEC.")
+        disputes = num_review.reviews(stage / PRECISION_FILE) if precision else {}
+        closes = filing_consistency.fiscal_closes(stage / PRECISION_FILE) if precision and original_reader else {}
         verified = Counter()
+        changed = set()
+        recovery_counts = Counter()
         cofilers = None
+        registry, membership = {}, None
+        if registrants:
+            source, membership = registrants
+            copied = stage / registrant_index.FILE
+            shutil.copyfile(source, copied)
+            if content_hash(copied) != membership["sha256"] or membership["policy"] != registrant_index.POLICY:
+                raise ValueError("Cambió la verificación de declarantes conjuntos.")
+            registry = registrant_index.read(copied)
         tickers = json.loads(ticker_path.read_bytes())
         ciks = sorted({int(item["cik_str"]) for item in tickers.values()})
         years = range(first, last + 1)
@@ -220,11 +242,31 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of, *,
                 facts = (json.loads(facts_zip.read(name), parse_float=str)
                          if name in facts_zip.NameToInfo and (load_api or has_statement_filing(index.reports, as_of))
                          else None)
+                code = str(cik).zfill(10)
                 if load_api:
+                    original = index
                     index, facts = align(cik, index, facts, first, as_of, load_api, alignment)
+                    if registrants and index is not original:
+                        # A submission just added via the API was not in the
+                        # full archive scan. Never assume it is a solo report.
+                        item = alignment[code]["submissions"]
+                        additions = {k: v for k, v in index.documents.items() if k[0] in item["confirmed"]}
+                        try:
+                            if (not check_report or len(additions) != len(item["confirmed"])
+                                    or any(check_report(code, key, doc) is not None
+                                           for key, doc in additions.items())):
+                                raise ValueError("Sin comprobación individual del declarante.")
+                        except (requests.RequestException, ValueError, OSError, KeyError):
+                            index = original
+                            item.update(confirmed=[], error="declarante_no_verificado")
                 sub, filings, controls, accepted = index.issuer, index.reports, index.controls, index.accepted
+                facts, roles = registrant_scope.resolve(code, facts, filings, as_of, registry.get(code))
+                filings = registrant_scope.eligible_filings(filings, roles, code)
+                relevant = registrant_scope.index_for(statement_index, roles, code, filings)
                 metadata.append({"cik_str": cik, "sic": sub.get("sic"), "sicDescription": sub.get("sicDescription"),
                                  **issuer_history(sub, as_of)})
+                if registrants:
+                    metadata[-1]["scope_sha256"] = registrant_live.fingerprint(index.documents, as_of)
                 extra = []
                 if sub:
                     metadata[-1]["foreign_forms"] = foreign_history(filings, as_of)
@@ -235,18 +277,46 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of, *,
                 elif facts is None:
                     rows = missing_rows(cik, years, ACCOUNTS, as_of, "sin_companyfacts", PERIODS)
                 else:
-                    issuer_hashes[f"{cik:010}"] = issuer_source_hash(
-                        facts, filings, controls, sub, statement_index, accepted, as_of)
-                    rows = extract_statements(cik, facts, filings, years, ACCOUNTS, as_of,
-                                              statement_index=statement_index, accepted_at=accepted, controls=controls)
+                    extract = partial(extract_statements, cik, facts, filings, years, ACCOUNTS, as_of,
+                                      accepted_at=accepted, controls=controls)
+                    reader = partial(original_reader, submissions=subs_zip) if original_reader else None
+                    rows, aligned = sales_focus.reconcile(extract(statement_index=relevant), facts, filings, relevant,
+                                                          reader, lambda idx: extract(statement_index=idx),
+                                                          recovery_counts, excluded=roles)
+                    rows, sheets = balance_focus.reconcile(rows, facts, filings, relevant, reader,
+                                                           lambda idx: extract(statement_index=idx),
+                                                           recovery_counts, excluded=roles)
+                    aligned.update(sheets)
                     if metadata[-1]["foreign_forms"]:
-                        include_foreign_us_annual(cik, facts, filings, as_of, rows, statement_index,
+                        include_foreign_us_annual(cik, facts, filings, as_of, rows, relevant,
                                                   accepted_at=accepted)
                         extra = extract_ifrs(cik, facts, filings, years, as_of, accepted_at=accepted)
                         add_issuer_history(extra, sub, controls, as_of)
                     add_issuer_history(rows, sub, controls, as_of)
+                    recovered = aligned | recover_originals(
+                        cik, rows, facts, filings, as_of, relevant, counts=recovery_counts,
+                        accepted_at=accepted, controls=controls,
+                        read=reader)
+                    if relevant is not statement_index:
+                        for acc in recovered:
+                            if acc in roles and roles[acc]["primary"] != code:
+                                raise ValueError("No se puede aplicar el estado principal a un codeclarante.")
+                            statement_index[acc] = relevant[acc]
+                    changed.update(recovered)
+                    issuer_hashes[f"{cik:010}"] = issuer_source_hash(
+                        facts, filings, controls, sub, relevant, accepted, as_of, registrants=roles)
                     verified.update(verify_sources(cik, rows + extra, facts, filings, as_of,
-                                                   statement_index=statement_index, accepted_at=accepted))
+                                                   statement_index=relevant, accepted_at=accepted,
+                                                   controls=controls))
+                    verified.update(registrant_scope.annotate(code, rows + extra, roles))
+                    if code in disputes or code in closes:
+                        check = filing_consistency.original_checks(
+                            code, rows, disputes.get(code, {}), closes.get(code, {}), reader)
+                        if check:
+                            metadata[-1]["num_evidence"] = check
+                        if check or code in disputes:
+                            verified["num_conflict_alerts"] += flag_num_conflicts(
+                                rows, disputes, confirmed=filing_consistency.accepted(code, check), counts=verified)
                     if extra:
                         international.extend(extra)
                         ifrs_count += len(extra)
@@ -257,15 +327,20 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of, *,
                     unassigned[f"{cik:010}"] = pending
                 metadata[-1]["coverage_gap"] = coverage_gap(rows, extra, filings, as_of)
                 statuses.update(row["status"] for row in rows)
-                if i % 1000 == 0:
+                if i % 250 == 0 or i == len(ciks):
                     print(f"{i:,} / {len(ciks):,} emisores procesados", flush=True)
                 batch.extend(rows)
             international.flush(final=True)
             batch.flush(final=True)
             if include_joint:
-                cofilers = build_joint_history(stage, facts_zip, subs_zip, ciks, years, as_of, statement_index, SCHEMA)
+                cofilers = build_joint_history(stage, facts_zip, subs_zip, ciks, years, as_of, statement_index, SCHEMA,
+                                              registry=registry)
                 if cofilers:
                     cofilers["sha256"] = content_hash(stage / JOINT_FILE)
+        if changed:
+            save_originals(stage / INDEX_FILE, statement_index, changed)
+            presentation.update(sha256=content_hash(stage / INDEX_FILE),
+                                rows=pq.read_metadata(stage / INDEX_FILE).num_rows)
         if not statuses["observado"]:
             raise ValueError("Carga sin valores observados. Se conserva la versión anterior.")
         catalog = issuer_catalog(tickers, pd.DataFrame(metadata))
@@ -273,13 +348,15 @@ def build(root, facts_path, subs_path, ticker_path, first, last, as_of, *,
         catalog.to_parquet(stage / "issuers.parquet", index=False)
         manifest = {
             "version": version, "catalog_version": CATALOG_VERSION, "as_of": as_of,
-            "sector_policy": 1, "fiscal_policy": FISCAL_POLICY, "balance_policy": 2, "history_policy": 1,
+            "sector_policy": 2, "fiscal_policy": FISCAL_POLICY, "balance_policy": 2, "history_policy": 1,
             "verification_policy": VERIFICATION_POLICY, "verified": dict(verified), "presentation": presentation,
+            "filing_recovery": dict(recovery_counts),
             "issuer_hash_policy": 1, "issuer_hash_count": len(issuer_hashes),
             "unassigned_xbrl": unassigned,
             "feed_alignment": alignment if load_api else None,
             "precision": precision_metadata,
             "cofilers": cofilers,
+            "registrants": membership,
             "file_hashes": {name: content_hash(stage / name) for name in
                             ("annual.parquet", "ifrs.parquet", "issuers.parquet")},
             "checked_basic_gaps": gap_counts["basic"], "checked_direct_gaps": gaps_checked,
@@ -311,12 +388,15 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         folder = args.archives or Path(tmp)
         path, archives, precision = args.statement_index, None, None
-        load_api = None
+        load_api = original_reader = registrants = previous = check_report = None
+        calculations = {}
         if not args.archives:
             contact = os.getenv("SEC_USER_AGENT") or os.getenv("SEC_CONTACT_EMAIL")
             if not valid_contact(contact):
                 parser.error("Configure SEC_USER_AGENT o SEC_CONTACT_EMAIL.")
             load_api = partial(get_json, contact=contact)
+            check_report = partial(registrant_live.check_report, contact=contact)
+            original_reader = partial(read_original, cache=folder, contact=contact, download=download_file)
             for url, filename in [(BULK, "companyfacts.zip"), (SUBS, "submissions.zip")]:
                 download_file(url, contact, str(folder / filename))
             (folder / "tickers.json").write_text(json.dumps(get_json(TICKERS, contact)))
@@ -333,17 +413,28 @@ def main():
                 except (KeyError, ValueError, OSError, zipfile.BadZipFile):
                     previous = None
                     print("Sin índice previo utilizable. Se consultarán los archivos de la SEC.", flush=True)
-                path = folder / INDEX_FILE
-                archives = prepare_index(path, args.as_of, lambda url, out: download_file(url, contact, out),
-                                         previous=previous)
                 notes = folder / PRECISION_FILE
                 proof = prepare_precision(notes, args.as_of, contact, previous)
                 if proof:
                     precision = notes, proof
+                path = folder / INDEX_FILE
+                archives = prepare_index(path, args.as_of, lambda url, out: download_file(url, contact, out),
+                                         previous=previous, notes=(proof or {}).get("archives", ()),
+                                         contact=contact, calculations=calculations)
+            listed = {item["cik_str"] for item in json.loads((folder / "tickers.json").read_bytes()).values()}
+            joint = folder / registrant_index.FILE
+            with (zipfile.ZipFile(folder / "submissions.zip") as archive,
+                  zipfile.ZipFile(folder / "companyfacts.zip") as facts):
+                related = dict(joint_candidates(facts, archive, listed, [args.first_year], args.as_of.isoformat()))
+                tables = precision[1]["archives"] if precision else {}
+                registrants = joint, registrant_index.prepare(
+                    joint, archive, listed, args.as_of.isoformat(), contact, download_file, previous,
+                    related=related, inventory=Inventory(facts, tables, contact, folder))
         result = build(args.root, folder / "companyfacts.zip", folder / "submissions.zip",
                        folder / "tickers.json", args.first_year, last, args.as_of.isoformat(),
                        statement_index_path=path, presentation_archives=archives, include_joint=True,
-                       precision=precision, load_api=load_api)
+                       precision=precision, load_api=load_api, original_reader=original_reader,
+                       calculations=calculations, registrants=registrants, check_report=check_report)
         print(json.dumps(result, indent=2))
 
 

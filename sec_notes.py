@@ -1,4 +1,4 @@
-"""Read only the SUB and NUM tables of the SEC Financial Statement and Notes Data Sets."""
+"""Read selected tables of the SEC Financial Statement and Notes Data Sets."""
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
@@ -87,7 +87,7 @@ def copy_part(url, contact, output, start=None, stop=None, size=None):
         return total, left == 0 and last + 1 == total
 
 
-def fetch_tables(name, contact, target):
+def fetch_tables(name, contact, target, members=MEMBERS):
     if not NAME.fullmatch(name):
         raise ValueError("Nombre de archivo de la SEC inválido.")
     url = BASE + name
@@ -98,11 +98,11 @@ def fetch_tables(name, contact, target):
         # Temporary sparse ZIP. ZipFile checks compressed data, lengths and
         # CRCs when the two requested members are consumed through EOF.
         with ZipFile(output) as archive:
-            members = sorted(archive.infolist(), key=lambda m: m.header_offset)
+            entries = sorted(archive.infolist(), key=lambda m: m.header_offset)
             ranges = [(entry.header_offset, following.header_offset)
-                      for entry, following in zip(members, members[1:]) if entry.filename in MEMBERS]
-            if members[-1].filename in MEMBERS:
-                ranges.append((members[-1].header_offset, size))
+                      for entry, following in zip(entries, entries[1:]) if entry.filename in members]
+            if entries[-1].filename in members:
+                ranges.append((entries[-1].header_offset, size))
         for start, stop in ranges:
             _, full = copy_part(url, contact, output, start, stop, size)
             if full:
@@ -110,12 +110,12 @@ def fetch_tables(name, contact, target):
 
 
 @contextmanager
-def tables(name, contact, parent):
+def tables(name, contact, parent, members=MEMBERS):
     with TemporaryDirectory(dir=parent) as tmp:
         target = Path(tmp) / "notes.zip"
         for attempt in range(3):
             try:
-                fetch_tables(name, contact, target)
+                fetch_tables(name, contact, target, members)
                 break
             except requests.RequestException as exc:
                 response = exc.response
@@ -123,6 +123,6 @@ def tables(name, contact, parent):
                     raise
                 time.sleep(2 ** (attempt + 1))
         with ZipFile(target) as archive:
-            if any(archive.namelist().count(key) != 1 for key in MEMBERS):
-                raise BadZipFile("El archivo de la SEC no tiene un único SUB y NUM.")
+            if any(archive.namelist().count(key) != 1 for key in members):
+                raise BadZipFile("Faltan tablas únicas en el archivo de la SEC.")
             yield archive

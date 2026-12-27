@@ -42,7 +42,7 @@ def longest_span(rows, pending):
     return dict(mayor_serie_sin_alertas=best, serie_desde=left, serie_hasta=right)
 
 
-def history_page(data, frequency, info):
+def history_page(data, frequency, info, *, by_account=True):
     """Count *slots*, not only nonempty observations. Keep issuers with no assigned periods."""
     annual = frequency == "Anual"
     # Rejected filings keep the accession as a diagnostic. Only an assigned
@@ -62,11 +62,13 @@ def history_page(data, frequency, info):
     mask["sin_alertas"] = clean
     mask["disponibles"] = data.value.notna()
     mask["redondeo_compatible"] = clean & data.get("redondeo_compatible", False)
-    counts = [*STATES.values(), "redondeo_compatible", *PER_ACCOUNT]
+    counts = [*STATES.values(), "redondeo_compatible"]
     for label, field in STATES.items():
         mask[field] = data.estado_dato.eq(label)
-    for key, field in zip(BASIC, PER_ACCOUNT, strict=True):
-        mask[field] = clean & data.account.eq(key)
+    if by_account:
+        counts.extend(PER_ACCOUNT)
+        for key, field in zip(BASIC, PER_ACCOUNT, strict=True):
+            mask[field] = clean & data.account.eq(key)
     periods = mask.groupby(keys, sort=True).agg({
         "asignado": "max", "trimestral": "max", "cierre": "first", "inicio": "first",
         "control": "first", "sin_alertas": "sum", "disponibles": "sum", **dict.fromkeys(counts, "sum")
@@ -86,7 +88,7 @@ def history_page(data, frequency, info):
         if (totals["disponibles"] + totals["faltantes"] != expected
                 or totals["sin_alertas"] + totals["revisar"] != totals["disponibles"]
                 or totals["reportados"] + totals["calculados"] != totals["sin_alertas"]
-                or sum(totals[k] for k in PER_ACCOUNT) != totals["sin_alertas"]):
+                or by_account and sum(totals[k] for k in PER_ACCOUNT) != totals["sin_alertas"]):
             raise ValueError("El historial no coincide con los estados de la descarga.")
         status = "Con informes"
         if not slots:

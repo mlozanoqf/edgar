@@ -1,12 +1,15 @@
 """Test disputed 10-Q placement before selection of companies, accounts or years."""
 from copy import deepcopy
+import json
 import unittest
+
+from statement_evidence import Line
 
 from annual_data import BASIC, PERIODS, extract_statements
 from annual_sources import history
 from build_annual_snapshot import unassigned_closes
 from filing_identity import AMENDMENT, ANNUAL_CLOSE, FOURTH
-from quarter_evidence import ANNUAL_PROOF, PROOF
+from quarter_evidence import ADJACENT, ANNUAL_PROOF, PROOF
 from source_checks import verify_sources
 
 
@@ -178,6 +181,39 @@ class QuarterSequenceTests(unittest.TestCase):
         self.amount(self.q2 | {"accn": "two", "filed": "2024-08-01"}, "Assets", 856)
         self.assertEqual(self.pick("Q2", "assets")["value"], "856")
         self.assertIsNone(self.pick()["value"])
+
+    def test_disputed_secondary_year_cannot_relabel_an_independently_verified_annual_exhibit(self):
+        self.legacy("FY")
+        previous = self.amount(self.before, "Assets", 100)
+        self.amount(self.annual, "Liabilities", 145)
+        self.amount(self.annual, "StockholdersEquity", -41)
+        sheet = Line("0000000001", "exhibit", "10-K/A", "2025-02-20", "20241231", "2023", "FY",
+                     "2", "17", "LiabilitiesCurrent", "Total current liabilities", "0", None, "2025q1", "{}")
+        items = [["0", "Assets", "104", "2", 1], ["0", "Liabilities", "145", "2", 2],
+                 ["0", "StockholdersEquity", "-41", "2", 3], ["4", "NetIncomeLoss", "8", "4", 5]]
+        face = sheet._replace(quarters="face", tag="", layout=json.dumps(items))
+        index = {"exhibit": {"0": sheet, "face": face}}
+
+        def run(lines):
+            return extract_statements(1, self.facts, self.filings, [2024], BASIC, "2026-03-01", ("FY",),
+                                      statement_index=lines)
+
+        rows = run(index)
+        selected = next(r for r in rows if r["account"] == "liabilities")
+        self.assertEqual((selected["value"], selected["status"]), ("145", "observado"))
+        self.assertIn("La tabla SEC indica 2023", selected["period_evidence"])
+        self.assertFalse(selected["balance_layout"])
+        verify_sources(1, rows, self.facts, self.filings, "2026-03-01", statement_index=index)
+        for change in ({"0": sheet._replace(period="20241130")},
+                       {"0": sheet._replace(cik="0000000002")},
+                       {"face": face._replace(layout=json.dumps(items[:-1]))},
+                       {"face": face._replace(layout=json.dumps(items + [items[1]]))},
+                       {"face": face._replace(layout=json.dumps(items).replace('"-41"', '"41"'))}):
+            damaged = {"exhibit": index["exhibit"] | change}
+            with self.subTest(change=change):
+                self.assertFalse(any(r["value"] is not None for r in run(damaged)))
+        previous["fy"] = 2022
+        self.assertFalse(any(r["value"] is not None for r in run(index)))
 
     def test_amended_annual_requires_distinct_published_operands_for_q4(self):
         self.legacy("FY")
@@ -373,6 +409,38 @@ class QuarterSequenceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify_sources(1, [row | {field: change}], self.facts, self.filings, "2026-03-01")
         self.amount(self.q2, "Assets", 1243)
+        with self.assertRaises(ValueError):
+            verify_sources(1, [row], self.facts, self.filings, "2026-03-01")
+
+    def adjacent_year(self):
+        self.q2["fy"] = 2023
+        self.tags.clear()
+        self.add_year()
+        for tag in ("Assets", "LiabilitiesAndStockholdersEquity"):
+            self.amount(self.before, tag, 100)
+
+    def test_stray_prior_year_needs_two_annual_labels_and_exact_quarter_sums(self):
+        self.adjacent_year()
+        self.assertIsNone(self.pick(cutoff="2025-02-13")["value"])
+        row = self.pick()
+        self.assertEqual((row["reported_fy"], row["reported_fp"], row["value"]), ("2023", "FY", "10"))
+        self.assertIn(ADJACENT, row["period_evidence"])
+        self.assertEqual(verify_sources(1, [row], self.facts, self.filings, "2026-03-01")["verified_adjacent_periods"], 1)
+        with self.assertRaises(ValueError):
+            missing = row | {"period_evidence": row["period_evidence"].split(ADJACENT)[0]}
+            verify_sources(1, [missing], self.facts, self.filings, "2026-03-01")
+        self.amount(self.q3, "Revenues", 11, "2024-07-01")
+        self.amount(self.q3, "NetIncomeLoss", 3, "2024-07-01")
+        self.assertIsNone(self.pick()["value"])
+        with self.assertRaises(ValueError):
+            verify_sources(1, [row], self.facts, self.filings, "2026-03-01")
+
+    def test_disputed_opening_or_a_change_of_control_blocks_an_adjacent_year(self):
+        self.adjacent_year()
+        self.assertIsNone(self.pick(controls=[("2024-03-20", "2024-04-10", "change")])["value"])
+        row = self.pick()
+        self.amount(self.before, "Assets", 200)
+        self.assertIsNone(self.pick()["value"])
         with self.assertRaises(ValueError):
             verify_sources(1, [row], self.facts, self.filings, "2026-03-01")
 

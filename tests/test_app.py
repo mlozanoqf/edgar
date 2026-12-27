@@ -126,9 +126,9 @@ class AppTests(unittest.TestCase):
             app.text_area[0].input("RYAAY NOFACTS").run()
             next(b for b in app.button if b.label == "Consultar la SEC").click().run()
             self.assertFalse(app.exception or app.error)
-            self.assertEqual(len(outputs[-1]), 20)
+            self.assertEqual(len(outputs[-1]), 2 * len(financial_query.IFRS_ACCOUNTS))
             blanks = outputs[-1].loc[outputs[-1].cik.eq(missing)]
-            self.assertEqual(len(blanks), 10)
+            self.assertEqual(len(blanks), len(financial_query.IFRS_ACCOUNTS))
             self.assertTrue(blanks.status.eq("sin_companyfacts").all())
             self.assertTrue(blanks.value.isna().all() and blanks.unit.isna().all())
             failure = 503

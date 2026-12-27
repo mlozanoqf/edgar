@@ -23,13 +23,14 @@ class Index:
     controls: list = field(default_factory=list)
     accepted: dict = field(default_factory=dict)
     structured: set = field(default_factory=set)
+    documents: dict = field(default_factory=dict)
 
     @classmethod
     def read(cls, issuer, first, page):
         index = cls(issuer)
         if issuer:
             index.reports = history(issuer["filings"], first, page, STATEMENTS, controls=index.controls,
-                                    accepted_at=index.accepted, structured=index.structured)
+                                    accepted_at=index.accepted, structured=index.structured, documents=index.documents)
         return index
 
 

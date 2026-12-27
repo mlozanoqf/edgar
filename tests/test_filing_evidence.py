@@ -12,6 +12,29 @@ from verify_snapshot_sample import inline_set, original_facts, primary_inputs
 
 
 class FilingEvidenceTests(unittest.TestCase):
+    def test_legacy_instance_names_exclude_linkbases_and_paths(self):
+        from registrant_index import XML
+        acc = "0000000123-09-000001"
+        path = "/Archives/edgar/data/123/" + acc.replace("-", "")
+        payload = b'<xbrl xmlns="http://www.xbrl.org/2003/instance"/>'
+        names = ("issuer_20090630.xml", "issuer-20090630_ins.xml", "issuer-20090630.xml")
+        others = ("issuer-20090630_cal.xml", "issuer_20090630_pre.xml", "issuer-20090630_def.xml",
+                  "issuer-20090630_ins.xml.bak", "issuer-20090630.xsd", "../issuer-20090630.xml")
+
+        def read(index):
+            files = {k: payload for k in names}
+            listing = {"directory": {"name": path, "item": [{"name": n} for n in index]}}
+            files["index.json"] = json.dumps(listing).encode()
+            return original_facts(b"<html>Report</html>", files.__getitem__, "123", acc)
+
+        for name in names:
+            self.assertTrue(XML.fullmatch(name))
+            self.assertEqual(read([name, *others]), payload)
+        self.assertFalse(any(XML.fullmatch(n) for n in others))
+        for files in (others, names, names[:2]):
+            with self.assertRaises(ValueError):
+                read(files)
+
     def test_legacy_filing_index_requires_exact_directory_and_unique_instance(self):
         accession = "0000000123-16-000001"
         path = "/Archives/edgar/data/123/000000012316000001/"

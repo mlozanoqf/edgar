@@ -70,10 +70,11 @@ def basic_quality(folder, info, years, *, history=None):
 
 
 def sector_report(db, years):
-    """Measure all SIC codes, including industries with no eligible reports."""
+    """Measure all SICs over the full release, counting actual filing periods separately."""
     groups = db.execute("""
         WITH counts AS (
-            SELECT coalesce(c.sic, 'Sin SIC') AS sic, c.sicDescription AS industria,
+            SELECT CASE WHEN coalesce(c.sic, '') IN ('', '0', '0000') THEN 'Sin SIC' ELSE c.sic END AS sic,
+                   CASE WHEN coalesce(c.sic, '') NOT IN ('', '0', '0000') THEN c.sicDescription END AS industria,
                    account, period='FY' AS annual, count(DISTINCT u.cik) AS emisores,
                    count(DISTINCT u.cik) FILTER (u.value IS NOT NULL) AS con_datos,
                    count(*) FILTER (u.accession IS NOT NULL) AS periodos_con_informe,
@@ -148,7 +149,7 @@ def reports(previous, current, destination):
         """, cuts).df()
         db.read_parquet(str(folder / "annual.parquet")).create_view("after_full")
         if info.get("sector_policy"):
-            sectors = sector_report(db, (first, last))
+            sectors = sector_report(db, (info["first_year"], info["last_year"]))
         changes = db.execute("""
             SELECT ticker, d.cik, d.fiscal_year AS ejercicio, d.period AS trimestre,
                    d.account AS cuenta, change AS cambio, ? AS corte_anterior, ? AS corte_actual,
@@ -187,11 +188,25 @@ def reports(previous, current, destination):
         full = f'{info["first_year"]}-{info["last_year"]}'
         historical_table(history, quality, info).to_csv(
             destination / f"historial-US-GAAP-{full}.csv", index=False, encoding="utf-8-sig")
+        if info.get("verification_policy", 0) >= 4:
+            from missing_evidence import write_missing
+            from profile_audit import profile_table
+            from coverage_audit import search_index
+            from coverage_overview import company_guide, overview
+            profiles = profile_table(folder, history, info)
+            profiles.to_csv(destination / f"perfiles-US-GAAP-{full}.csv", index=False, encoding="utf-8-sig")
+            overview(profiles, info["as_of"]).to_csv(
+                destination / f"resumen-US-GAAP-{full}.csv", index=False, encoding="utf-8-sig")
+            issuers = pd.read_parquet(folder / "issuers.parquet", columns=["cik", "coverage_gap"])
+            company_guide(profiles, search_index(folder), issuers, info["as_of"]).to_csv(
+                destination / f"catalogo-empresas-{full}.csv", index=False, encoding="utf-8-sig")
+            write_missing(folder, history, destination / f"faltantes-US-GAAP-{full}.csv")
         overlap = f'{max(info["first_year"], prior["first_year"])}-{min(info["last_year"], prior["last_year"])}'
         historical_changes(previous, current).to_csv(
             destination / f"cambios-historicos-US-GAAP-{overlap}.csv", index=False, encoding="utf-8-sig")
     if info.get("sector_policy"):
-        sectors.to_csv(destination / f"sectores-US-GAAP-{first}-{last}.csv", index=False, encoding="utf-8-sig")
+        extent = f'{info["first_year"]}-{info["last_year"]}'
+        sectors.to_csv(destination / f"sectores-US-GAAP-{extent}.csv", index=False, encoding="utf-8-sig")
     for name, table in (("cobertura-trimestral", coverage), ("cambios-trimestrales", changes)):
         # Tickers come from the public SEC directory and may be opened in spreadsheets.
         table["ticker"] = table.ticker.str.replace(r"^(?=\s*[=+@-])", "'", regex=True)

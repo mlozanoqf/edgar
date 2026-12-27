@@ -8,7 +8,7 @@ import pandas as pd
 import requests
 
 from annual_data import ACCOUNTS, annual_filings, extract_annual
-from annual_sources import current_snapshot, issuer_source_hash, live_rows, snapshot_rows
+from annual_sources import current_snapshot, issuer_catalog, issuer_source_hash, live_rows, snapshot_rows
 from build_annual_snapshot import build
 
 
@@ -82,6 +82,22 @@ class AnnualTests(unittest.TestCase):
             del values[1:]
         rows = self.extract(("revenue", "assets"))
         self.assertEqual([r["status"] for r in rows], ["inicio_anual_no_verificado", "observado"])
+
+    def test_live_and_bulk_use_one_industry_key_even_with_leading_zeroes(self):
+        tickers = {"0": dict(cik_str=320193, ticker="TEST", title="Emisor")}
+
+        def load(url, contact):
+            return self.facts if "companyfacts" in url else self.sub
+
+        for value, expected in (("0100", "100"), ("0900", "900"), ("6029", "6029"),
+                                ("0000", "0"), (0, "0"), ("", None), (None, None)):
+            with self.subTest(sic=value):
+                self.sub["sic"] = value
+                index = issuer_catalog(tickers, pd.DataFrame([dict(cik_str=320193, sic=value)]))
+                row, = live_rows("0000320193", [2025], ("revenue",), self.cutoff, "", load)
+                self.assertEqual(row["value"], "416161000000")
+                self.assertEqual(row["sic"], expected)
+                self.assertEqual(index.sic.fillna("").iloc[0], expected or "")
 
     def test_api_failures_preserve_grid(self):
         def offline(url, contact):

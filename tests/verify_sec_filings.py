@@ -1,13 +1,11 @@
 """Optional live validation against the original XBRL. Requires a SEC contact."""
 import os
-import re
-import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 from decimal import Decimal
-from io import BytesIO, StringIO
 
 import requests
 
+from filing_document import annual_exhibit, statement_evidence, transformed_number
 from annual_data import ACCOUNTS, extract_statements, statement_filings
 from annual_sources import COMPANYFACTS, SUBMISSIONS, get_json, valid_contact, wait_for_sec
 
@@ -32,132 +30,6 @@ CASES = {
     1713445: ("FY", "Q2"),
 }
 CUTOFF = "2026-12-10"
-INSTANCE = "{http://www.xbrl.org/2003/instance}xbrl"
-
-
-def annual_exhibit(document):
-    """A split inline report can put all contexts in the attached annual report."""
-    root = ET.fromstring(document)
-    if root.find(".//{*}context") is not None:
-        return None
-    candidates = set()
-    for link in root.findall(".//{*}a"):
-        label = " ".join("".join(link.itertext()).lower().split())
-        name = link.get("href", "").split("#", 1)[0]
-        # Only an unambiguous, local HTML attachment in this exact accession.
-        if (("annual report" in label or "audited consolidated financial statements" in label)
-                and re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\.html?", name, re.I)):
-            candidates.add(name)
-    return next(iter(candidates)) if len(candidates) == 1 else None
-
-
-def parsed_xml(document):
-    """Retain namespace bindings used only in QName text or attributes."""
-    stream = StringIO(document) if isinstance(document, str) else BytesIO(document)
-    reader = ET.iterparse(stream, events=("start-ns",))
-    namespaces = defaultdict(set)
-    for _, (prefix, uri) in reader:
-        namespaces[prefix].add(uri)
-    return reader.root, namespaces
-
-
-def taxonomy_name(uri):
-    if (uri == "http://xbrl.us/us-gaap/2009-01-31"
-            or re.fullmatch(r"https?://fasb\.org/us-gaap/\d{4}(?:-\d\d-\d\d)?", uri)):
-        return "us-gaap"
-    if re.fullmatch(r"https?://xbrl\.ifrs\.org/taxonomy/\d{4}-\d\d-\d\d/ifrs-full", uri):
-        return "ifrs-full"
-    return None
-
-
-def statement_evidence(document, cik=None, currency="USD"):
-    root, namespaces = parsed_xml(document)
-    dates = {}
-
-    def text(element, path):
-        # Legacy instances can indent the contents of date, identifier
-        # and measure elements. Preserve absent fields and internal text.
-        value = element.findtext(path)
-        return value.strip() if value is not None else None
-
-    for ctx in root.findall(".//{*}context"):
-        identifier = text(ctx, ".//{*}identifier") or ""
-        if cik is not None and (not identifier.isdigit() or int(identifier) != int(cik)):
-            continue
-        if ctx.find(".//{*}scenario") is not None:
-            continue
-        segment = ctx.find(".//{*}segment")
-        stock_class = None
-        if segment is not None:
-            member = segment.find("{*}explicitMember")
-            if (len(segment) != 1 or member is None or
-                    member.get("dimension") != "us-gaap:StatementClassOfStockAxis"):
-                continue
-            label = (member.text or "").strip().split(":")[-1]
-            if not label.endswith("Member"):
-                continue
-            stock_class = "ClassOfStock=" + label.removesuffix("Member") + ";"
-        dates[ctx.get("id")] = (text(ctx, ".//{*}startDate"),
-                                text(ctx, ".//{*}endDate") or text(ctx, ".//{*}instant"), stock_class)
-    aliases = {p for p, uris in namespaces.items() if uris == {"http://www.xbrl.org/2003/iso4217"}}
-    if "iso4217" not in namespaces and root.tag != INSTANCE and root.find(".//unit/measure") is not None:
-        # Only a namespace-free fragment can use the literal unit prefix.
-        aliases.add("iso4217")
-    measures = {prefix + ":" + currency for prefix in aliases}
-    units = {u.get("id") for u in root.findall(".//{*}unit")
-             if len(u) == 1 and text(u, "{*}measure") in measures}
-    numbers = []
-    if root.tag != INSTANCE:
-        # A prefix in an inline name is arbitrary. Resolve it to a single
-        # official taxonomy, never an extension with the same local name.
-        for el in root.findall(".//{*}nonFraction"):
-            prefix, _, local = el.get("name", "").partition(":")
-            bindings = namespaces.get(prefix, set())
-            if not bindings and el.tag == "nonFraction":
-                numbers.append(el)
-            elif len(bindings) == 1 and (taxonomy := taxonomy_name(next(iter(bindings)))):
-                el.set("name", f"{taxonomy}:{local}")
-                numbers.append(el)
-        return dates, units, numbers
-    # Standalone XBRL is already in unscaled units. Accept only facts in
-    # the official namespaces, never a similarly named issuer extension.
-    for el in root:
-        uri, _, local = el.tag.lstrip("{").partition("}")
-        taxonomy = taxonomy_name(uri)
-        if not taxonomy:
-            continue
-        if any(k in el.attrib for k in ("scale", "sign", "format")):
-            continue
-        el.set("name", f"{taxonomy}:{local}")
-        numbers.append(el)
-    return dates, units, numbers
-
-
-def transformed_number(raw, transform):
-    """Parse inline punctuation before applying the separate sign and scale."""
-    rule = transform.lower().split(":")[-1]
-    if rule in ("numunitdecimalin", "numunitdecimal", "num-unit-decimal"):
-        # XBRL Transformation Registry 3, sections 4.31–4.32. The fractional
-        # group is in hundredths even for a single digit. In the Indian form
-        # the separator itself may be a comma, so do not strip commas first.
-        if rule == "numunitdecimalin":
-            pattern = (r"([0-9]+|[0-9]{1,2}[, \xa0](?:[0-9]{2}[, \xa0])*[0-9]{3})"
-                       r"[^0-9]+([0-9]{1,2})[^0-9]*")
-        else:
-            raw = raw.translate(str.maketrans("０１２３４５６７８９，", "0123456789,"))
-            pattern = r"([0-9]+|[0-9]{1,3}(?:[.,][0-9]{3})+)[^0-9,.．]+([0-9]{1,2})[^0-9,.．]*"
-        parts = re.fullmatch(pattern, raw)
-        if not parts:
-            raise ValueError(f"Importe incompatible con {rule}")
-        whole = re.sub(r"[,.\s]", "", parts[1])
-        return Decimal(f"{whole}.{parts[2].zfill(2)}")
-    if rule in ("numcommadecimal", "num-comma-decimal", "numdotcomma", "numspacecomma"):
-        return Decimal(re.sub(r"[.\s]", "", raw).replace(",", "."))
-    if rule in ("numdotdecimal", "numdotdecimalin", "num-dot-decimal", "numcommadot", "numspacedot"):
-        return Decimal(re.sub(r"[,\s]", "", raw))
-    if rule:
-        raise ValueError(f"Transformación numérica sin comprobar: {transform}")
-    return Decimal(raw)
 
 
 def verify_document(document, rows):
