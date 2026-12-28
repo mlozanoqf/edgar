@@ -89,6 +89,8 @@ class SeparateRegistrants(unittest.TestCase):
                 old = AppTest.from_file(str(Path(__file__).parents[1] / "app.py"), default_timeout=30)
                 old.query_params.update(desde="2024", hasta="2024")
                 old.run()
+                old.radio(key="selection_mode").set_value("Empresa").run()
+                old.toggle(key="issuer_detail").set_value(True).run()
                 self.assertFalse(old.exception)
                 self.assertTrue(any("Historial separado de otro CIK" in label for label in old.multiselect[0].options))
                 self.assertIn("0 con datos", " ".join(item.value for item in old.markdown))

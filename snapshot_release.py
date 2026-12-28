@@ -23,6 +23,7 @@ from filing_identity import ANNUAL_CLOSE, FOURTH
 from joint_history import JOINT_FILE
 import registrant_index
 import panel_index
+import history_index
 from coverage_audit import SEARCH_FILE, coverage_index
 from financial_query import validate_revenue_confirmations
 
@@ -41,7 +42,7 @@ def file_stamp(folder, info):
     names = list(FILES)
     for key, name in (("presentation", INDEX_FILE), ("search_sha256", SEARCH_FILE), ("cofilers", JOINT_FILE),
                       ("precision", PRECISION_FILE), ("registrants", registrant_index.FILE),
-                      ("series_sha256", panel_index.FILE)):
+                      ("series_sha256", panel_index.FILE), ("history_sha256", history_index.FILE)):
         if info.get(key):
             names.append(name)
     stats = [(folder / name).stat() for name in names]
@@ -103,6 +104,11 @@ def validate(folder, info):
                 raise ValueError("Índice de precisión incompatible.")
     elif (folder / PRECISION_FILE).exists():
         raise ValueError("El índice de precisión no está en el manifiesto.")
+    if "history_sha256" in info:
+        history = folder / history_index.FILE
+        if digest(history) != info["history_sha256"]:
+            raise ValueError("Cambió el archivo del historial.")
+        history_index.check_history(history, info)
     if "series_sha256" in info:
         series = folder / panel_index.FILE
         if digest(series) != info["series_sha256"]:
@@ -342,7 +348,10 @@ def package(root, destination):
         manifest = {**info, "search_sha256": digest(index)}
         if info.get("verification_policy", 0) >= 4 and info.get("sector_policy") == 2:
             series = Path(tmp) / panel_index.FILE
-            panel_index.build_index(folder, info, series)
+            history = Path(tmp) / history_index.FILE
+            panel_index.build_index(folder, info, series, history=history)
+            manifest["history_sha256"] = digest(history)
+            archive.write(history, history_index.FILE)
             manifest["series_sha256"] = digest(series)
             archive.write(series, panel_index.FILE)
         archive.writestr("manifest.json", json.dumps(manifest, indent=2))
@@ -379,7 +388,7 @@ def install(root, bundle, pointer):
         with zipfile.ZipFile(bundle) as archive:
             for name in FILES:
                 archive.extract(name, incoming)
-            for name in (INDEX_FILE, SEARCH_FILE, JOINT_FILE, PRECISION_FILE, registrant_index.FILE, panel_index.FILE):
+            for name in (INDEX_FILE, SEARCH_FILE, JOINT_FILE, PRECISION_FILE, registrant_index.FILE, panel_index.FILE, history_index.FILE):
                 if name in archive.namelist():
                     archive.extract(name, incoming)
         folder, info = current_snapshot(stage)

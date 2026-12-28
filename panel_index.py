@@ -3,6 +3,7 @@
 One row per issuer and fiscal period, one bit per account. No amounts, alternative
 tags or imputations are stored here. Only the verified release supplies amounts.
 """
+from contextlib import nullcontext
 import hashlib
 import json
 
@@ -14,6 +15,7 @@ import pyarrow.parquet as pq
 from annual_data import ACCOUNTS, CALCULATED, CONFIRMATION_FIELDS, PERIODS, QUARTERS
 from financial_query import KEYS, export_periods, reconciliations
 from precision_index import attach_precision
+import history_index
 
 FILE = "series-us-v1.parquet"
 WINDOWS = ("FY", *QUARTERS)
@@ -68,7 +70,7 @@ def eligibility(data):
     return grid.loc[available.index].join(available, validate="one_to_one").reset_index()
 
 
-def build_index(folder, info, destination, *, page_size=48, progress=None):
+def build_index(folder, info, destination, *, history=None, page_size=48, progress=None):
     """Keep complete CIK grids in bounded batches, including YTD and year-end witnesses.
 
     The annual writer emits the full grid per issuer. A row with no amount cannot
@@ -81,9 +83,12 @@ def build_index(folder, info, destination, *, page_size=48, progress=None):
     size = (info["last_year"] - info["first_year"] + 1) * len(PERIODS) * len(ACCOUNTS)
     seen, count, clean = set(), 0, 0
     schema = SCHEMA.with_metadata(metadata(info))
+    target = history_index.schema(info)
+    columns = list(dict.fromkeys(FIELDS + history_index.EXTRA)) if history else FIELDS
     with (pq.ParquetFile(folder / "annual.parquet") as src,
-          pq.ParquetWriter(destination, schema, compression="zstd") as writer):
-        for page in src.iter_batches(batch_size=page_size * size, columns=FIELDS, use_threads=False):
+          pq.ParquetWriter(destination, schema, compression="zstd") as writer,
+          (pq.ParquetWriter(history, target, compression="zstd") if history else nullcontext()) as records):
+        for page in src.iter_batches(batch_size=page_size * size, columns=columns, use_threads=False):
             counts = pc.value_counts(page["cik"]).to_pylist()
             codes = {v["values"] for v in counts}
             if seen & codes or any(v["counts"] != size for v in counts):
@@ -95,6 +100,8 @@ def build_index(folder, info, destination, *, page_size=48, progress=None):
                 frame = attach_precision(actual.to_pandas(types_mapper=pd.ArrowDtype), folder)
                 frame = frame.merge(cat, on="cik", validate="many_to_one")
                 result = export_periods(frame, WINDOWS, reconciliations(frame))
+                if records is not None:
+                    history_index.write_page(records, result, target)
                 index = eligibility(result)
                 count += int(result.value.notna().sum())
                 if index is not None:
@@ -106,4 +113,8 @@ def build_index(folder, info, destination, *, page_size=48, progress=None):
     if seen != set(cat.cik):
         raise ValueError("El índice no cubre todo el catálogo.")
     check_index(destination, info)
+    if history:
+        history_index.check_history(history, info)
+        if pq.read_metadata(history).num_rows != count:
+            raise ValueError("El historial no contiene todos los importes de la carga.")
     return count, clean

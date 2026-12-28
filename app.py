@@ -34,8 +34,6 @@ from financial_query import (
     export_periods, quality_summary, scale_warnings, status_label, suggested_accounts, table_for, validate_grid, zipped_csv,
 )
 
-PANEL_MODE = "Series completas"
-
 cached_json = st.cache_data(ttl=3600, max_entries=20, show_spinner=False)(get_json)
 cached_report = st.cache_data(ttl=86400, max_entries=300, show_spinner=False)(registrant_live.check_report)
 cached_catalog = st.cache_data(ttl=86400, max_entries=4, show_spinner=False)(live_catalog)
@@ -198,6 +196,7 @@ def pick_issuers(issuers, mode, default_sample, notes, eligible=None, separate=(
 
 
 def choose_periods(first, last):
+    first = max(first, 2009)
     frequency = st.radio("Frecuencia", ["Anual", "Trimestral"], horizontal=True,
                          index=int(st.query_params.get("frecuencia") == "trimestral"), key="frequency")
     left, right = st.columns(2)
@@ -427,8 +426,18 @@ def show_results(frame, accounts, periods, years, full_export=None):
         st.caption("⚠ Posible diferencia de escala. Revisa los importes señalados en Fuentes o en «revision» del CSV.")
     elif data.revision.notna().any():
         st.caption("Consulta el motivo de cada alerta en Fuentes o en la columna «revision» del CSV.")
-    mode = st.segmented_control("Revisar", ["Tabla", "Faltantes", "Conciliación", "Fuentes"], default="Tabla",
+    mode = st.segmented_control("Revisar", ["Tabla", "Gráficos", "Faltantes", "Conciliación", "Fuentes"], default="Tabla",
                                 label_visibility="collapsed", key="review")
+    if mode == "Gráficos":
+        from statement_charts import plot
+        visible = data[["ticker", "cik"]].drop_duplicates()
+        if len(visible) > 1:
+            series = st.multiselect("Empresas del gráfico", visible.ticker.tolist(),
+                                    default=visible.ticker.tolist()[:3], max_selections=8, select_all=False)
+            data = data[data.ticker.isin(series)]
+        account = st.selectbox("Cuenta del gráfico", accounts, format_func=lambda a: ACCOUNTS[a][0])
+        plot(data, [account])
+        return
     if mode == "Faltantes":
         if not missing.any():
             st.success("Todos los importes solicitados están disponibles.")
@@ -703,11 +712,20 @@ def render_explorer():
         .stMain [data-testid="stCaptionContainer"] p, .stMain .stCaptionContainer p {color: #425864}
     </style>""")
     st.sidebar.header("EDGAR Explorer")
-    mode = st.sidebar.radio("Seleccionar por", ["Empresa", "Industria SIC", PANEL_MODE],
-                            index=2 if st.query_params.get("modo") == "panel" else 0, key="selection_mode")
-    st.title(PANEL_MODE if mode == PANEL_MODE else "Estados financieros")
+    from explorer_ui import ALL, COMPANY, INDUSTRY, show_panel
+    direct = st.query_params.get("fuente") == "sec"
+    linked = bool(st.query_params.get("ticker")) and st.query_params.get("modo") != "panel"
+    mode = st.sidebar.radio("Seleccionar por", [ALL, COMPANY, INDUSTRY],
+                            index=1 if direct or linked else 0, key="selection_mode")
+    detail = direct and mode == COMPANY
+    if mode == COMPANY and not direct:
+        detail = st.sidebar.toggle("Detalle por empresa e IFRS", value=linked, key="issuer_detail",
+                                   help="Consulta individual, informes de origen y acceso directo a la SEC.")
+    elif mode == INDUSTRY and st.query_params.get("vista") == "detalle":
+        detail = True
+    st.title("Estados financieros")
     contact = configured_contact()
-    use_live = mode == "Empresa" and (st.query_params.get("fuente") == "sec" or bool(contact))
+    use_live = detail and mode == COMPANY and (direct or bool(contact))
     root = Path(os.getenv("EDGAR_SNAPSHOT_ROOT", DEFAULT_ROOT))
     dataset = None
     if not use_live:
@@ -719,17 +737,15 @@ def render_explorer():
             if "EDGAR_SNAPSHOT_ROOT" in os.environ:
                 st.error("No se pudo verificar la versión local de los estados financieros.")
                 return
-            if mode in ("Industria SIC", PANEL_MODE):
+            if mode != COMPANY:
                 st.warning("El catálogo mensual no está disponible. Puedes consultar por empresa.")
                 return
             st.info("La carga mensual no está disponible. La consulta por empresa usará la API de la SEC.")
             use_live = True
 
-    if mode == PANEL_MODE:
-        # Existing company and industry sessions do not need the panel download modules.
-        from panel_ui import show_panel
+    if not detail and not use_live:
         folder, info = dataset
-        show_panel(folder, info, cached_issuers(folder / "issuers.parquet"))
+        show_panel(folder, info, cached_issuers(folder / "issuers.parquet"), mode, pick_issuers)
         return
 
     with st.sidebar:

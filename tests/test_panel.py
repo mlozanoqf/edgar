@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import MagicMock, Mock, patch
 from zipfile import ZipFile
 
+import duckdb
 import pandas as pd
 import streamlit as st
 from streamlit.testing.v1 import AppTest
@@ -19,7 +20,11 @@ from build_annual_snapshot import build
 from panel_export import panel_zip, source_rows
 from panel_index import FILE, eligibility
 from panel_selection import continuous, fiscal_grid, select_panel
-from panel_source import series_file
+from history_export import history_zip
+from history_index import FILE as HISTORY
+from history_query import Query, display_rows, select_companies
+from release_data import history_file, series_file
+from statement_charts import chart_data, chart_spec
 from snapshot_release import BUNDLE, digest, install, package
 
 
@@ -172,7 +177,7 @@ class CompletePanelTests(unittest.TestCase):
         release.json.return_value = {"tag_name": tag, "assets": [entry]}
         download = MagicMock()
         stream = download.__enter__.return_value
-        with tempfile.TemporaryDirectory() as tmp, patch("panel_source.requests.get") as get:
+        with tempfile.TemporaryDirectory() as tmp, patch("release_data.requests.get") as get:
             copy = Path(tmp)
             info = self.info.copy()
             info.pop("series_sha256")
@@ -208,6 +213,7 @@ class CompletePanelTests(unittest.TestCase):
             app.multiselect(key="panel_balance").set_value(["assets"])
             app.multiselect(key="panel_income").set_value([]).run()
             self.assertEqual(set(app.dataframe[0].value.Ticker), set(self.codes))
+            app.radio(key="selection_mode").set_value("Industria SIC").run()
             app.selectbox(key="panel_sic").select("6021").run()
             self.assertEqual(app.dataframe[0].value.Ticker.to_list(), ["JPM"])
             with ZipFile(BytesIO(button.call_args.kwargs["data"]())) as z:
@@ -230,3 +236,83 @@ class CompletePanelTests(unittest.TestCase):
             app.button[0].click().run()
             self.assertEqual(tuple(app.multiselect(key="panel_balance").value), BASIC[:4])
             self.assertFalse(app.get("download_button") or app.exception or app.error)
+
+    def test_history_uses_each_issuers_own_first_and_last_selected_observations(self):
+        history, sha = history_file(self.folder, remote=False)
+        self.assertEqual(sha, self.info["history_sha256"])
+        grid = fiscal_grid(2024, 2025, True)
+        query = Query(("assets", "revenue"), grid, True, False)
+        firms, plan = select_companies(self.info, query, self.issuers, self.index, history)
+        self.assertIsNone(plan)
+        self.assertEqual(set(firms.lo), {3})
+        self.assertEqual(set(firms.hi), {7})
+        self.assertEqual((firms.rows.sum(), firms.observed.sum(), firms.missing.sum(), firms.alerts.sum()),
+                         (15, 23, 7, 4))
+        displayed = display_rows(history, self.info, query, firms)
+        self.assertEqual(displayed.estado_dato.eq("Faltante").sum(), 7)
+        with ZipFile(BytesIO(history_zip(history, self.info, query, firms))) as z:
+            self.assertIsNone(z.testzip())
+            panel, sources = read_csv(z, "panel.csv"), read_csv(z, "fuentes.csv")
+        self.assertEqual(len(panel), 15)
+        self.assertEqual(sum(not row["Ingresos"] for row in panel), 7)
+        self.assertEqual(len(sources), 23)
+        self.assertEqual(sum(bool(r["revision"]) for r in sources), 4)
+        self.assertTrue(all(r["unit"] == "USD" and r["filing_url"] for r in sources))
+        for r in sources:
+            row = next(x for x in panel if (x["cik"], x["fiscal_year"], x["period"]) ==
+                       (r["cik"], r["fiscal_year"], r["period"]))
+            self.assertEqual(row[r["cuenta"]], r["value"])
+        with self.assertRaisesRegex(duckdb.InvalidInputException, "El historial no corresponde"):
+            history_zip(history, self.info, query, firms.assign(alerts=0))
+
+    def test_strict_history_never_shrinks_past_an_alert_or_a_missing_cell(self):
+        grid = fiscal_grid(2024, 2025, True)
+        for accounts, tickers in [(("assets", "revenue"), []), (("revenue",), ["AAPL"]),
+                                  (("assets",), ["AAPL", "JPM", "WMT"])]:
+            query = Query(accounts, grid, True, True)
+            firms, _ = select_companies(self.info, query, self.issuers, self.index, self.folder / HISTORY)
+            self.assertEqual(sorted(firms.ticker), tickers)
+            if accounts == ("revenue",):
+                self.assertEqual((firms.lo.item(), firms.hi.item()), (4, 7))
+        with self.assertRaises(ValueError):
+            Query(("assets",), QUARTERS, True, False).validate(self.info)
+        info = dict(self.info, first_year=1990, last_year=2027)
+        with self.assertRaises(ValueError):
+            Query(("assets",), ((2008, "FY"),), False, True).validate(info)
+        Query(("assets",), fiscal_grid(2026, 2026, True)[:3], False, True).validate(info)
+
+    def test_graph_never_interpolates_gaps_or_control_changes(self):
+        frame = pd.DataFrame(dict(
+            cik=["1"] * 4, ticker=["A"] * 4, account=["assets"] * 4, fiscal_year=[2026] * 4,
+            period=["Q1", "Q2", "Q3", "Q4"], end=["2026-03-31", None, "2026-09-30", "2026-12-31"],
+            value=["0", None, "1250000.25", "2200"], control_report_date=[None, None, None, "2026-10-31"],
+            estado_dato=["Reportado", "Faltante", "Calculado", "Revisar"]))
+        data = chart_data(frame, ["assets"])
+        self.assertEqual(data.tramo.nunique(), 3)
+        self.assertEqual(data.exacto.tolist(), ["0", "1250000.25", "2200"])
+        self.assertEqual(data.millones.tolist(), [0, 1.25000025, .0022])
+        self.assertEqual(chart_spec(data.iloc[:1], ["2026 T1"])["mark"]["type"], "bar")
+        self.assertIn("layer", chart_spec(data, data.periodo.tolist()))
+
+    def test_streamlit_history_and_chart_keep_selection_and_range(self):
+        app = AppTest.from_file(str(Path(__file__).parents[1] / "app.py"), default_timeout=15)
+        app.query_params.update(desde="1990", hasta="2025", frecuencia="trimestral")
+        with patch.dict(os.environ, {"EDGAR_SNAPSHOT_ROOT": str(self.folder.parent)}):
+            app.run()
+            self.assertEqual(app.selectbox(key="panel_from_q").value, "2024 T1")
+            app.selectbox(key="panel_from_q").select("2025 T2").run()
+            app.multiselect(key="panel_balance").set_value(["assets"])
+            app.multiselect(key="panel_income").set_value(["revenue"]).run()
+            app.segmented_control(key="panel_range").set_value("Todo el historial").run()
+            self.assertFalse(app.checkbox(key="clean_history").value)
+            self.assertEqual(len(app.dataframe[0].value), 3)
+            app.segmented_control(key="panel_view").set_value("Tabla").run()
+            self.assertEqual(len(app.dataframe[0].value), 15)
+            app.segmented_control(key="panel_view").set_value("Gráficos").run()
+            self.assertTrue(app.get("vega_lite_chart"))
+            app.multiselect(key="panel_income").set_value([]).run()
+            self.assertEqual(app.selectbox(key="chart_metric").value, "assets")
+            app.segmented_control(key="panel_range").set_value("Rango").run()
+            self.assertEqual(app.selectbox(key="panel_from_q").value, "2025 T2")
+            self.assertTrue(app.checkbox(key="clean_range").value)
+            self.assertFalse(app.error or app.exception)

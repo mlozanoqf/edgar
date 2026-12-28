@@ -189,7 +189,7 @@ class Interface:
 
     def start(self, industry):
         self.app = AppTest.from_file(str(APP), default_timeout=900)
-        self.app.query_params.update(ticker="EMPTYSELECTION", desde=str(self.info["first_year"]),
+        self.app.query_params.update(ticker="EMPTYSELECTION", vista="detalle", desde=str(self.info["first_year"]),
                                      hasta=str(self.info["last_year"]), frecuencia="trimestral")
         self.execute(self.app)
         if industry:
