@@ -19,7 +19,8 @@ from build_annual_snapshot import build
 from panel_export import panel_zip, source_rows
 from panel_index import FILE, eligibility
 from panel_selection import continuous, fiscal_grid, select_panel
-from snapshot_release import BUNDLE, digest, install, package, series_file
+from panel_source import series_file
+from snapshot_release import BUNDLE, digest, install, package
 
 
 QUARTERS = fiscal_grid(2025, 2025, True)
@@ -171,7 +172,7 @@ class CompletePanelTests(unittest.TestCase):
         release.json.return_value = {"tag_name": tag, "assets": [entry]}
         download = MagicMock()
         stream = download.__enter__.return_value
-        with tempfile.TemporaryDirectory() as tmp, patch("snapshot_release.requests.get") as get:
+        with tempfile.TemporaryDirectory() as tmp, patch("panel_source.requests.get") as get:
             copy = Path(tmp)
             info = self.info.copy()
             info.pop("series_sha256")

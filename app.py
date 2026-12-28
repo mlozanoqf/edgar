@@ -22,7 +22,6 @@ from coverage_audit import availability_notes, by_issuer, has_coverage, live_ind
 from joint_history import JOINT_FILE, related_issuers
 import registrant_index
 import registrant_live
-import panel_ui
 from period_evidence import FISCAL_POLICY
 from snapshot_release import BASE as RELEASES, digest, file_stamp, refresh, validate
 from source_checks import VERIFICATION_POLICY
@@ -34,6 +33,8 @@ from financial_query import (
     live_coverage, period_label, reconciliations,
     export_periods, quality_summary, scale_warnings, status_label, suggested_accounts, table_for, validate_grid, zipped_csv,
 )
+
+PANEL_MODE = "Series completas"
 
 cached_json = st.cache_data(ttl=3600, max_entries=20, show_spinner=False)(get_json)
 cached_report = st.cache_data(ttl=86400, max_entries=300, show_spinner=False)(registrant_live.check_report)
@@ -702,9 +703,9 @@ def render_explorer():
         .stMain [data-testid="stCaptionContainer"] p, .stMain .stCaptionContainer p {color: #425864}
     </style>""")
     st.sidebar.header("EDGAR Explorer")
-    mode = st.sidebar.radio("Seleccionar por", ["Empresa", "Industria SIC", panel_ui.MODE],
+    mode = st.sidebar.radio("Seleccionar por", ["Empresa", "Industria SIC", PANEL_MODE],
                             index=2 if st.query_params.get("modo") == "panel" else 0, key="selection_mode")
-    st.title(panel_ui.MODE if mode == panel_ui.MODE else "Estados financieros")
+    st.title(PANEL_MODE if mode == PANEL_MODE else "Estados financieros")
     contact = configured_contact()
     use_live = mode == "Empresa" and (st.query_params.get("fuente") == "sec" or bool(contact))
     root = Path(os.getenv("EDGAR_SNAPSHOT_ROOT", DEFAULT_ROOT))
@@ -718,15 +719,17 @@ def render_explorer():
             if "EDGAR_SNAPSHOT_ROOT" in os.environ:
                 st.error("No se pudo verificar la versión local de los estados financieros.")
                 return
-            if mode in ("Industria SIC", panel_ui.MODE):
+            if mode in ("Industria SIC", PANEL_MODE):
                 st.warning("El catálogo mensual no está disponible. Puedes consultar por empresa.")
                 return
             st.info("La carga mensual no está disponible. La consulta por empresa usará la API de la SEC.")
             use_live = True
 
-    if mode == panel_ui.MODE:
+    if mode == PANEL_MODE:
+        # Existing company and industry sessions do not need the panel download modules.
+        from panel_ui import show_panel
         folder, info = dataset
-        panel_ui.show_panel(folder, info, cached_issuers(folder / "issuers.parquet"))
+        show_panel(folder, info, cached_issuers(folder / "issuers.parquet"))
         return
 
     with st.sidebar:

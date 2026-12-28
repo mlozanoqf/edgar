@@ -9,9 +9,9 @@ import streamlit as st
 from annual_data import ACCOUNTS, BASIC, QUARTERS
 from panel_export import panel_zip
 from panel_selection import fiscal_grid, label, select_panel
-from snapshot_release import BASE, digest, file_stamp, series_file
+from panel_source import series_file
+from snapshot_release import BASE, digest, file_stamp
 
-MODE = "Series completas"
 BALANCE = [a for a in ACCOUNTS if ACCOUNTS[a][1] == "instant"]
 INCOME = [a for a in ACCOUNTS if ACCOUNTS[a][1] == "duration"]
 
