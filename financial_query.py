@@ -319,7 +319,8 @@ def reconciliations(frame):
     index = ["cik", "ticker", "fiscal_year", "account"]
     grouped = frame.set_index(index + ["period"])
     values = grouped.value.unstack()
-    labels = grouped.status.unstack()
+    # The panel index omits empty observations. A missing status is never a calculation.
+    labels = grouped.status.unstack(fill_value="")
     tags = grouped.tag.unstack()
     breaks = {}
     if "control_report_date" in frame and frame.control_report_date.notna().any():

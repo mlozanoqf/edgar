@@ -13,7 +13,7 @@ from streamlit.errors import StreamlitSecretNotFoundError
 from annual_data import ACCOUNTS, BALANCE_FIELDS, BASIC, CALCULATED, CATALOG_VERSION, FIELDS, PERIODS, QUARTERS, REVENUE_LABELS
 from sector_data import COMPONENT_FIELDS
 from ifrs_data import IFRS_ACCOUNTS
-from sector_profiles import GENERAL, UNKNOWN, plan_for
+from sector_profiles import plan_for
 from annual_sources import (
     DEFAULT_ROOT, current_snapshot, get_json, live_catalog, live_rows,
     snapshot_coverage, snapshot_ifrs, snapshot_pages, snapshot_rows, valid_contact,
@@ -22,6 +22,7 @@ from coverage_audit import availability_notes, by_issuer, has_coverage, live_ind
 from joint_history import JOINT_FILE, related_issuers
 import registrant_index
 import registrant_live
+import panel_ui
 from period_evidence import FISCAL_POLICY
 from snapshot_release import BASE as RELEASES, digest, file_stamp, refresh, validate
 from source_checks import VERIFICATION_POLICY
@@ -118,6 +119,26 @@ def issuer_label(row, requested, notes=None):
     if notes is not None:
         parts.extend((notes.get(row.cik), " / ".join(s for s in symbols if s != primary)))
     return " · ".join(x for x in parts if x)
+
+
+def sic_caption(rows):
+    """Only describe a selection by a SIC shared by every issuer in it."""
+    if "sic" not in rows:
+        return ""
+    codes = rows.sic.unique()
+    if len(codes) != 1:
+        return ""
+    code = str(codes[0]).strip()
+    if not re.fullmatch(r"[0-9]{1,4}", code) or not int(code):
+        return ""
+    label = f"SIC actual {code}"
+    if "sicDescription" not in rows:
+        return label
+    names = rows.sicDescription.dropna().unique()
+    if len(names) != 1 or not str(names[0]).strip():
+        return label
+    name = re.sub(r"([\\\[\]_*$<>])", r"\\\1", " ".join(str(names[0]).split()))
+    return f"{label} ({name})"
 
 
 def pick_issuers(issuers, mode, default_sample, notes, eligible=None, separate=()):
@@ -306,8 +327,7 @@ def account_pickers(coverage, total, codes):
     head, action = st.columns([2, 1], vertical_alignment="center")
     complete_label = "cuenta sin faltantes" if len(complete) == 1 else "cuentas sin faltantes"
     observation_label = "observación" if total == 1 else "observaciones"
-    profile = "" if plan.profile in (GENERAL, UNKNOWN) else f"{plan.profile} · "
-    head.caption(f"{profile}{total:,} {observation_label} por cuenta · {len(complete)} {complete_label}",
+    head.caption(f"{total:,} {observation_label} por cuenta · {len(complete)} {complete_label}",
                  help="Cada serie conserva su definición en todo el panel. La cobertura incluye cifras calculadas o con alertas.")
     with action.container(horizontal=True, horizontal_alignment="right"):
         if manual:
@@ -681,9 +701,10 @@ def render_explorer():
         [data-testid="stHeadingWithActionElements"] h1 {font-size: 2rem; letter-spacing: -.04em}
         .stMain [data-testid="stCaptionContainer"] p, .stMain .stCaptionContainer p {color: #425864}
     </style>""")
-    st.title("Estados financieros")
     st.sidebar.header("EDGAR Explorer")
-    mode = st.sidebar.radio("Seleccionar por", ["Empresa", "Industria SIC"], horizontal=True)
+    mode = st.sidebar.radio("Seleccionar por", ["Empresa", "Industria SIC", panel_ui.MODE],
+                            index=2 if st.query_params.get("modo") == "panel" else 0, key="selection_mode")
+    st.title(panel_ui.MODE if mode == panel_ui.MODE else "Estados financieros")
     contact = configured_contact()
     use_live = mode == "Empresa" and (st.query_params.get("fuente") == "sec" or bool(contact))
     root = Path(os.getenv("EDGAR_SNAPSHOT_ROOT", DEFAULT_ROOT))
@@ -697,11 +718,16 @@ def render_explorer():
             if "EDGAR_SNAPSHOT_ROOT" in os.environ:
                 st.error("No se pudo verificar la versión local de los estados financieros.")
                 return
-            if mode == "Industria SIC":
-                st.warning("El catálogo mensual de industrias no está disponible. Puedes consultar por empresa.")
+            if mode in ("Industria SIC", panel_ui.MODE):
+                st.warning("El catálogo mensual no está disponible. Puedes consultar por empresa.")
                 return
             st.info("La carga mensual no está disponible. La consulta por empresa usará la API de la SEC.")
             use_live = True
+
+    if mode == panel_ui.MODE:
+        folder, info = dataset
+        panel_ui.show_panel(folder, info, cached_issuers(folder / "issuers.parquet"))
+        return
 
     with st.sidebar:
         live = None
@@ -776,6 +802,11 @@ def render_explorer():
             requested = re.findall(r"[^,;\s]+", st.session_state.get("pasted_tickers", "").upper())
             requested = requested or (st.query_params.get("ticker", "").upper(),)
         issuers_caption = issuer_label(selected.iloc[0], requested)
+    # The profile suggests accounts. Only the SEC's current classification
+    # identifies the industry, including for annual-only foreign issuers.
+    industry = sic_caption(live if use_live else selected)
+    if industry:
+        issuers_caption += f" · {industry}"
     source = "API de la SEC" if use_live else "Carga mensual SEC"
     if not use_live and "EDGAR_SNAPSHOT_ROOT" not in os.environ:
         source = f"[{source}]({RELEASES}/tag/sec-{info['version']})"

@@ -23,7 +23,7 @@ SAMPLES = json.loads(Path(__file__).with_name("fixtures").joinpath("statement_pe
 
 
 @contextmanager
-def direct_app(ticker, year="2025", *, unavailable=False):
+def direct_app(ticker, year="2025", *, unavailable=False, classification=None):
     # AppTest sessions share Streamlit's data cache. A previous successful
     # response must never mask a network failure in an independent fixture.
     cache_data.clear()
@@ -46,7 +46,10 @@ def direct_app(ticker, year="2025", *, unavailable=False):
         sample = samples[cik]
         if "companyfacts" in url:
             return sample["companyfacts"]
-        return {"cik": cik, "filings": {"recent": sample["recent"], "files": []}}
+        result = {"cik": cik, "filings": {"recent": sample["recent"], "files": []}}
+        if classification:
+            result["sic"], result["sicDescription"] = classification
+        return result
 
     with (tempfile.TemporaryDirectory() as tmp,
           patch.dict(os.environ), patch.object(annual_sources, "DEFAULT_ROOT", Path(tmp)),
@@ -64,6 +67,31 @@ def direct_app(ticker, year="2025", *, unavailable=False):
 
 
 class AppTests(unittest.TestCase):
+    def test_show_the_sec_classification_instead_of_the_account_template(self):
+        with direct_app("TOL", "2021", classification=("6199", "Finance Services")) as app:
+            for freq in ("Anual", "Trimestral"):
+                if app.sidebar.radio[1].value != freq:
+                    app.sidebar.radio[1].set_value(freq).run()
+                self.assertFalse(app.exception or app.error)
+                labels = [c.value for c in app.caption]
+                self.assertEqual(sum("SIC actual 6199 (Finance Services)" in v for v in labels), 1)
+                self.assertFalse(any("Crédito" in v for v in labels))
+                self.assertTrue(app.get("download_button"))
+
+    def test_current_sic_requires_one_unambiguous_code(self):
+        from app import sic_caption
+
+        base = pd.DataFrame({"sic": ["6199"] * 2, "sicDescription": ["Finance Services"] * 2})
+        self.assertEqual(sic_caption(base), "SIC actual 6199 (Finance Services)")
+        for value in ("6021", "0", "0000", "", None, pd.NA):
+            self.assertEqual(sic_caption(base.assign(sic=["6199", value])), "")
+        for missing in (None, "0000", "0", " ", "-123", "12345", "6199a", pd.NA):
+            self.assertEqual(sic_caption(base.assign(sic=missing)), "")
+        self.assertEqual(sic_caption(base.assign(sicDescription=["One", "Two"])), "SIC actual 6199")
+        self.assertEqual(sic_caption(base.drop(columns="sicDescription")), "SIC actual 6199")
+        self.assertEqual(sic_caption(base.drop(columns="sic")), "")
+        self.assertEqual(sic_caption(base.iloc[:0]), "")
+
     def test_full_history_shortcut_respects_selection_and_keeps_empty_quarters(self):
         with direct_app("TOL", "2021") as app:
             self.assertTrue(any("Ejercicio fiscal 2021 · Anual" in c.value for c in app.caption))

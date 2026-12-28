@@ -160,6 +160,7 @@ class Interface:
         self.tickers = {r.cik: r.ticker.split(" / ")[0] for r in catalog.itertuples()}
         self.foreign = set(catalog[catalog.foreign_forms.notna()].cik)
         sic = catalog.sic.fillna("0").replace({"": "0", "0000": "0"})
+        self.sic_by_cik = dict(zip(catalog.cik, sic, strict=True))
         self.groups = {s: set(catalog[sic == s].cik) for s in sic.unique() if s != "0"}
         missing = sorted(catalog[sic == "0"].cik)
         for j in range(0, len(missing), 75):
@@ -196,6 +197,14 @@ class Interface:
 
     def check(self, requested, freq, individual):
         assert self.app.radio(key="frequency").value == freq
+        codes = {self.sic_by_cik[c] for c in requested}
+        labels = [c.value for c in self.app.caption if " · SIC actual " in c.value]
+        if len(codes) == 1 and "0" not in codes:
+            code, = codes
+            heading, = labels
+            assert heading.split(" · SIC actual ", 1)[1].split()[0] == code, (code, heading)
+        else:
+            assert not labels, (codes, labels)
         for selector, year in (("first_fy", "first_year"), ("last_fy", "last_year")):
             assert self.app.selectbox(key=selector).value == self.info[year]
         assert not any("Fuera del catálogo" in x.value for x in self.app.warning)

@@ -22,6 +22,7 @@ from quarter_evidence import PROOF
 from filing_identity import ANNUAL_CLOSE, FOURTH
 from joint_history import JOINT_FILE
 import registrant_index
+import panel_index
 from coverage_audit import SEARCH_FILE, coverage_index
 from financial_query import validate_revenue_confirmations
 
@@ -39,7 +40,8 @@ def file_stamp(folder, info):
     """Detect local changes during the remote refresh TTL, without rehashing on each click."""
     names = list(FILES)
     for key, name in (("presentation", INDEX_FILE), ("search_sha256", SEARCH_FILE), ("cofilers", JOINT_FILE),
-                      ("precision", PRECISION_FILE), ("registrants", registrant_index.FILE)):
+                      ("precision", PRECISION_FILE), ("registrants", registrant_index.FILE),
+                      ("series_sha256", panel_index.FILE)):
         if info.get(key):
             names.append(name)
     stats = [(folder / name).stat() for name in names]
@@ -101,6 +103,11 @@ def validate(folder, info):
                 raise ValueError("Índice de precisión incompatible.")
     elif (folder / PRECISION_FILE).exists():
         raise ValueError("El índice de precisión no está en el manifiesto.")
+    if "series_sha256" in info:
+        series = folder / panel_index.FILE
+        if digest(series) != info["series_sha256"]:
+            raise ValueError("Cambió el índice de series completas.")
+        panel_index.check_index(series, info)
     if info.get("search_sha256") and digest(folder / SEARCH_FILE) != info["search_sha256"]:
         raise ValueError("El índice de búsqueda no coincide con la versión verificada.")
     if info.get("cofilers"):
@@ -332,7 +339,13 @@ def package(root, destination):
         index = Path(tmp) / SEARCH_FILE
         coverage_index(folder).to_parquet(index, compression="zstd", index=False)
         archive.write(index, SEARCH_FILE)
-        archive.writestr("manifest.json", json.dumps({**info, "search_sha256": digest(index)}, indent=2))
+        manifest = {**info, "search_sha256": digest(index)}
+        if info.get("verification_policy", 0) >= 4 and info.get("sector_policy") == 2:
+            series = Path(tmp) / panel_index.FILE
+            panel_index.build_index(folder, info, series)
+            manifest["series_sha256"] = digest(series)
+            archive.write(series, panel_index.FILE)
+        archive.writestr("manifest.json", json.dumps(manifest, indent=2))
         for name in FILES:
             if name != "manifest.json":
                 archive.write(folder / name, name)
@@ -366,7 +379,7 @@ def install(root, bundle, pointer):
         with zipfile.ZipFile(bundle) as archive:
             for name in FILES:
                 archive.extract(name, incoming)
-            for name in (INDEX_FILE, SEARCH_FILE, JOINT_FILE, PRECISION_FILE, registrant_index.FILE):
+            for name in (INDEX_FILE, SEARCH_FILE, JOINT_FILE, PRECISION_FILE, registrant_index.FILE, panel_index.FILE):
                 if name in archive.namelist():
                     archive.extract(name, incoming)
         folder, info = current_snapshot(stage)
@@ -387,6 +400,53 @@ def install(root, bundle, pointer):
         else:
             folder.rename(target)
         os.replace(marker, root / "current.json")
+
+
+def series_file(folder, *, remote):
+    """Use the bundled index or a verified asset for a release published before bundling.
+
+    Never fetch a different cutoff, nor attempt a catalog-wide computation in Streamlit.
+    A private local snapshot makes no network requests.
+    """
+    info = json.loads((folder / "manifest.json").read_text())
+    version = info["version"]
+    target = folder / panel_index.FILE
+    if "series_sha256" in info:
+        expected = info["series_sha256"]
+        if digest(target) != expected:
+            raise ValueError("El índice de series no coincide con el manifiesto.")
+        panel_index.check_index(target, info)
+        return target, expected
+    if not remote or not re.fullmatch(r"[a-f0-9]{32}", version):
+        raise ValueError("La carga local no incluye un índice de series verificable.")
+    tag = "sec-" + version
+    response = requests.get(f"https://api.github.com/repos/mlozanoqf/edgar/releases/tags/{tag}", timeout=(6, 15))
+    response.raise_for_status()
+    release = response.json()
+    assets = [a for a in release["assets"] if a["name"] == panel_index.FILE]
+    if release["tag_name"] != tag or len(assets) != 1:
+        raise ValueError("No se ha publicado un índice para esta carga.")
+    entry = assets[0]
+    if not re.fullmatch(r"sha256:[a-f0-9]{64}", entry.get("digest") or "") or not 0 < entry["size"] <= 32 * 1024**2:
+        raise ValueError("Índice remoto sin huella verificable.")
+    expected = entry["digest"].split(":")[1]
+    if not target.is_file() or digest(target) != expected:
+        with tempfile.TemporaryDirectory(dir=folder) as tmp:
+            path = Path(tmp) / panel_index.FILE
+            url = f"{BASE}/download/{tag}/{panel_index.FILE}"
+            with requests.get(url, stream=True, timeout=(8, 30)) as download:
+                download.raise_for_status()
+                with path.open("wb") as out:
+                    for chunk in download.iter_content(512 * 1024):
+                        out.write(chunk)
+                        if out.tell() > entry["size"]:
+                            raise ValueError("El índice supera el tamaño publicado.")
+            if path.stat().st_size != entry["size"] or digest(path) != expected:
+                raise ValueError("El índice descargado no pasó la verificación.")
+            panel_index.check_index(path, info)
+            path.replace(target)
+    panel_index.check_index(target, info)
+    return target, expected
 
 
 def refresh(root):
